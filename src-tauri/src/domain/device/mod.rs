@@ -12,6 +12,7 @@ pub mod library;
 pub mod markers;
 pub mod operations;
 pub mod pack;
+pub mod pack_index;
 pub mod pack_transcode;
 pub mod profile;
 pub mod story_pack;
@@ -37,6 +38,9 @@ pub use pack::{
     PackManifest, PackValidationIssue, MAX_IMPORT_PACK_BYTES, MAX_IMPORT_PACK_FILES,
     MAX_PACK_ASSET_DEPTH, OPTIONAL_PACK_FILES, OS_CRUFT_NAMES, OS_CRUFT_PREFIX, PACK_ASSET_DIRS,
     REQUIRED_PACK_FILES,
+};
+pub use pack_index::{
+    read_device_pack_index, DeviceAssetLocation, DevicePackIndex, DevicePackIndexIssue,
 };
 pub use pack_transcode::{
     transcode_pack, StudioStoryPack, TranscodeError, TranscodedAsset, TranscodedPack,
