@@ -11,7 +11,13 @@
 //! ```
 //!
 //! The staging directory lives INSIDE `source-archives/` so the promotion
-//! `rename(2)` stays on one filesystem (atomic). A retained archive lets
+//! `rename(2)` stays on one filesystem (atomic). It holds the in-flight
+//! copy of a picked `.zip` ([`retain_source_archive`]) and, for a picked
+//! archive that is not the documented one (a 7z, a device pack in the
+//! clear), the documented archive WRITTEN from it, which is then moved into
+//! place without a second copy ([`adopt_staged_source_archive`]). Nothing in
+//! it outlives the process that put it there: the boot sweep
+//! ([`sweep_source_archive_staging`]) reclaims what a crash left. A retained archive lets
 //! "Envoyer vers la Lunii" send an imported story to a V3 WITHOUT re-picking
 //! the file: the transfer feeds this `.zip` to the proven transcode → cipher
 //! (keyed on the TARGET `.md`) → write engine. Path resolution is pure (no
@@ -79,6 +85,53 @@ pub fn retain_source_archive(
             Err(retain_error("promote"))
         }
     }
+}
+
+/// Move `staged` — an archive WRITTEN inside the store's staging area — onto
+/// the canonical `<story_id>.zip`: one `rename(2)` on one filesystem, never
+/// a copy (a pack can weigh gigabytes, and the staged file is the only one
+/// there is). The staged file is gone on success; on failure it is left to
+/// its owner, which removes it with its staging folder.
+pub fn adopt_staged_source_archive(
+    app_data_dir: &Path,
+    story_id: &str,
+    staged: &Path,
+) -> Result<PathBuf, AppError> {
+    // Only ever a file of the staging area: a path from anywhere else is a
+    // programming error, refused before anything moves.
+    if !staged.starts_with(resolve_source_archives_staging_dir(app_data_dir)) {
+        return Err(retain_error("not_staged"));
+    }
+    let promoted = resolve_source_archive_path(app_data_dir, story_id);
+    std::fs::rename(staged, &promoted).map_err(|_| retain_error("promote"))?;
+    Ok(promoted)
+}
+
+/// Best-effort sweep of the staging area: every entry of `.staging/` is an
+/// in-flight copy or conversion, and none survives the process that
+/// started it. Run at boot (nothing is in flight then), it reclaims what a
+/// crash mid-import left — a half-copied archive, or the documented archive
+/// written from a picked one, which can weigh as much as the pack. Returns
+/// how many entries it removed; a failure is silent and retried next boot.
+pub fn sweep_source_archive_staging(app_data_dir: &Path) -> u32 {
+    let Ok(entries) = std::fs::read_dir(resolve_source_archives_staging_dir(app_data_dir)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Never follow a link out of the staging area.
+        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+        let outcome = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if outcome.is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Remove the retained archive of a story, if any. Idempotent — an absent
@@ -185,6 +238,83 @@ mod tests {
         assert!(!resolve_source_archive_path(tmp.path(), STORY_ID).exists());
         // Second remove → still no-op.
         remove_source_archive(tmp.path(), STORY_ID);
+    }
+
+    #[test]
+    fn adopt_moves_a_staged_archive_into_place_without_copying_it() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (_, staging) = ensure_source_archive_store(tmp.path()).expect("ensure");
+        let folder = staging.join("documented-abc");
+        std::fs::create_dir(&folder).expect("staging folder");
+        let staged = write_zip(&folder, "pack.zip", b"PK\x03\x04written here");
+
+        let promoted = adopt_staged_source_archive(tmp.path(), STORY_ID, &staged).expect("adopt");
+        assert_eq!(promoted, resolve_source_archive_path(tmp.path(), STORY_ID));
+        assert_eq!(
+            std::fs::read(&promoted).expect("read"),
+            b"PK\x03\x04written here"
+        );
+        assert!(!staged.exists(), "moved, not copied");
+    }
+
+    #[test]
+    fn adopt_refuses_a_file_that_is_not_in_the_staging_area() {
+        let tmp = TempDir::new().expect("tempdir");
+        ensure_source_archive_store(tmp.path()).expect("ensure");
+        let elsewhere = TempDir::new().expect("elsewhere");
+        let picked = write_zip(elsewhere.path(), "pack.zip", b"the user's own file");
+
+        let err = adopt_staged_source_archive(tmp.path(), STORY_ID, &picked).expect_err("refused");
+        assert_eq!(
+            serde_json::to_value(&err).unwrap()["details"]["stage"],
+            "not_staged"
+        );
+        // The user's file is where it was, and nothing was retained.
+        assert_eq!(
+            std::fs::read(&picked).expect("read"),
+            b"the user's own file"
+        );
+        assert!(!resolve_source_archive_path(tmp.path(), STORY_ID).exists());
+    }
+
+    #[test]
+    fn the_boot_sweep_empties_the_staging_area_and_nothing_else() {
+        let tmp = TempDir::new().expect("tempdir");
+        // No store yet: nothing to sweep, nothing created.
+        assert_eq!(sweep_source_archive_staging(tmp.path()), 0);
+        assert!(!resolve_source_archives_dir(tmp.path()).exists());
+
+        // A retained archive, and what a crash mid-import left: a
+        // half-copied archive and the folder of an archive being written.
+        let src_dir = TempDir::new().expect("src");
+        let src = write_zip(src_dir.path(), "pack.zip", b"retained");
+        let retained = retain_source_archive(tmp.path(), STORY_ID, &src).expect("retain");
+        let staging = resolve_source_archives_staging_dir(tmp.path());
+        write_zip(&staging, "0197a5d0.zip.part", b"half a copy");
+        let folder = staging.join("documented-abc");
+        std::fs::create_dir(&folder).expect("staging folder");
+        write_zip(&folder, "pack.zip", b"half an archive");
+
+        assert_eq!(sweep_source_archive_staging(tmp.path()), 2);
+        assert!(staging.is_dir(), "the staging area itself stays");
+        assert_eq!(std::fs::read_dir(&staging).expect("readdir").count(), 0);
+        assert_eq!(std::fs::read(&retained).expect("read"), b"retained");
+        // Nothing left: a second sweep is a no-op.
+        assert_eq!(sweep_source_archive_staging(tmp.path()), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_boot_sweep_never_follows_a_link_out_of_the_staging_area() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (_, staging) = ensure_source_archive_store(tmp.path()).expect("ensure");
+        let outside = TempDir::new().expect("outside");
+        let kept = write_zip(outside.path(), "important.txt", b"not ours");
+        std::os::unix::fs::symlink(outside.path(), staging.join("lien")).expect("symlink");
+
+        assert_eq!(sweep_source_archive_staging(tmp.path()), 1);
+        assert!(!staging.join("lien").exists(), "the link itself is removed");
+        assert_eq!(std::fs::read(&kept).expect("read"), b"not ours");
     }
 
     #[test]

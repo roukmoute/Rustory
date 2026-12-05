@@ -21,8 +21,9 @@ pub use node_media::{
     NodeMediaError, StoredMedia, MAX_MEDIA_BYTES, NODE_MEDIA_DIR_NAME, WEB_MAX_MEDIA_BYTES,
 };
 pub use source_archive_store::{
-    ensure_source_archive_store, remove_source_archive, resolve_source_archive_path,
-    resolve_source_archives_dir, retain_source_archive, SOURCE_ARCHIVES_DIR_NAME,
+    adopt_staged_source_archive, ensure_source_archive_store, remove_source_archive,
+    resolve_source_archive_path, resolve_source_archives_dir, retain_source_archive,
+    sweep_source_archive_staging, SOURCE_ARCHIVES_DIR_NAME,
 };
 pub use transfer_artifacts::{
     AssemblyPlan, AssemblySource, SystemTransferArtifactSource, TransferArtifactSource,

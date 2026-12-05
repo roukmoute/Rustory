@@ -434,6 +434,12 @@ pub fn run() {
                 &infrastructure::filesystem::resolve_node_media_staging_dir(&app_data_dir),
             );
 
+            // Boot-time sweep of the retained-archive staging area: a crash
+            // mid-import can leave a half-copied archive there, or the
+            // archive written from a picked 7z or device pack — as heavy as
+            // the pack itself. Best effort.
+            infrastructure::filesystem::sweep_source_archive_staging(&app_data_dir);
+
             // Boot-time reconciliation of PROMOTED node media: delete any file
             // referenced by no `assets` row (a crash between commit and the GC,
             // a GC that failed, or a promote-then-refused attach). Best-effort.
