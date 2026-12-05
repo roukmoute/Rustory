@@ -851,14 +851,16 @@ ambiguous, and what blocks the import. Anything not explicitly listed is refused
 
 The **OS open channel** (a file opened through the operating system, see
 [ui-states.md#OS Open Contract](./ui-states.md)) routes into the SAME registry
-flows, by the NAME of the opened file: a `.zip` file is a structured archive
-and feeds the archive-creation review (the picker's analysis, unchanged — the
-same verdicts, the same copies, the same acceptance); any other file feeds
+flows, by the NAME of the opened file: a `.zip`, `.7z` or `.pk` file is a
+pack archive and feeds the archive-creation review (the picker's analysis,
+unchanged — the same verdicts, the same copies, the same acceptance); any
+other file feeds
 this import pipeline, gated by the same `is_supported_artifact_source_name`
 authority and producing the same verdicts and copies. The `.rustory` artifact
 stays the only DOUBLE-CLICKABLE file of the registry: a structured folder is
-not a file, and no association is declared for `.zip` — an archive reaches
-this channel through an explicit "open with Rustory" gesture or a
+not a file, and no association is declared for `.zip`, `.7z` or `.pk` — an
+archive reaches this channel through an explicit "open with Rustory" gesture
+or a
 command-line argument. The declarative REGISTRATION of Rustory as an OS
 handler for its file types (`bundle.fileAssociations`, macOS `exportedType`,
 Linux MIME) stays OUTSIDE this channel — it belongs to the
@@ -871,10 +873,11 @@ registry flows, with the same authorities and the same verdicts: a dropped
 `is_supported_artifact_source_name` gate, same findings); a dropped
 STRUCTURED FOLDER feeds the folder-creation review (the drop replaces the
 picker — the folder is the drop channel's added value, since a folder is
-not double-clickable); a dropped STRUCTURED ARCHIVE (a regular `.zip` file)
-feeds the archive-creation review the same way — the picker's analysis,
-unchanged, so a `.zip` that is not a pack gets the archive's own calm
-envelope verdict. The channel grants the registry NO new capability — same
+not double-clickable); a dropped PACK ARCHIVE (a regular file named `.zip`,
+`.7z` or `.pk`) feeds the archive-creation review the same way — the
+picker's analysis, unchanged, so an archive that is not a pack gets the
+archive's own calm envelope verdict. The channel grants the registry NO new
+capability — same
 types, new gesture. Media files (PNG/JPEG/MP3/WAV/OGG) remain **Node Media
 Source Formats** (see that section): an EDITING contract (slot-directed
 attach), never an import artifact — a dropped media receives the calm
@@ -888,6 +891,7 @@ dedicated deferred workstream.
 | Rustory story artifact | `.rustory` | `formatVersion == 1` | ✅ supported (import + export) |
 | Structured folder (`histoire.json` + referenced media) | — (a local folder) | `formatVersion == 1` | ✅ supported (creation) |
 | Structured archive (`story.json` + `assets/`, zipped) | `.zip` | `formatVersion == 1` (OUR reader-support revision — the foreign format declares none) | ✅ supported (creation + export) — creation activated 2026-07-22, the zero-dependency rationale lifted (the zip reader crate was already compiled in the tree); export added 2026-11-21 (see [Structured archive export contract](#structured-archive-export-contract)) |
+| The same pack in a 7z, and a device pack IN THE CLEAR in a zip or a 7z — both read as the structured archive above | `.zip`, `.7z`, `.pk` | none of their own (the structured archive's) | ✅ supported (creation) — added 2026-12-05 (see [Other containers and layouts](#other-containers-and-layouts-read-as-the-documented-archive)). A device pack whose tables are CIPHERED is refused with its reason, never deciphered. |
 
 ### `.rustory` v1 format contract
 
@@ -1119,7 +1123,9 @@ never asserted), with the single `MediaCount` block in place of the last two
 when the descriptor references more media than its bound. Only the bounds
 below are its own, and for each of them ONE constant governs the analysis
 verdict, the promotion and the copy that names it, so the three can never
-disagree.
+disagree. The same pack in a 7z, and the files of a device pack in the clear,
+are read AS this archive and judged by this contract (see
+[Other containers and layouts](#other-containers-and-layouts-read-as-the-documented-archive)).
 
 | Bound | Value | Why |
 | --- | --- | --- |
@@ -1182,8 +1188,10 @@ or an illustration, and nothing an archive needs depends on raising it.
 
 What the aggregate bound actually protects is the LOCAL DISK, never the
 device: at import only images are transcoded (audio is stored verbatim), and a
-structured-archive import ALSO retains the original `.zip` so the V3 send can
-reuse it without re-picking the file. One imported archive therefore costs
+structured-archive import ALSO retains the original `.zip` (for a 7z or a
+device pack in the clear: the documented archive written from it) so the V3
+send can reuse it without re-picking the file. One imported archive therefore
+costs
 roughly twice its size, durably — up to about 64 GiB at the ceiling. Device
 capacity is a separate constraint, checked at send time (see "Room on the
 device, checked before any byte"), and so are the device-pack import bounds
@@ -1323,7 +1331,7 @@ What the choice costs and what it leaves untouched:
 STILL GENERIC — bounds that are neither media-size nor media-count reasons,
 and whose refusal does not name them: a descriptor (or a manifest) over its
 byte bound and an archive over its entry count block on `Envelope` (`… ne
-contient pas de descripteur story.json lisible …`); a folder node text or
+contient pas de pack lisible …` for an archive); a folder node text or
 label over its bound (the editor's own write bounds) blocks on `Structure`.
 The first two are anti-runaway guards honest content does not reach (32 768
 entries, a 4 MiB descriptor, a 1 MiB manifest).
@@ -1332,6 +1340,133 @@ The `.rustory` artifact is unaffected: it stays a JSON document that embeds NO
 media (see its contract above), so a portable story WITH its images and sounds
 travels as a structured archive, not as a `.rustory` — which is exactly what
 the export below writes.
+
+#### Other containers and layouts, read as the documented archive
+
+The documented archive is a zip carrying `story.json` at its root. Two other
+shapes reach users just as often, and both are created as a story through the
+SAME review, the same findings and the same commit — because each is READ AS
+the documented archive, never through a second pipeline:
+
+| What is picked | How it is read |
+| --- | --- |
+| The same pack in a **7z** (`story.json` at the root of the archive; each referenced media under `assets/`, else at the root) | The descriptor verbatim, each media where the zip reader would look for it. |
+| The files of a **device pack in the clear**, in a zip or a 7z — as the tools that export a pack "plain" write them, or as the folder of a pack once deciphered | The four index files are read back into the pack's graph — the exact inverse of the layout the device send writes — and written as the descriptor of that same pack. |
+
+The CONTAINER is told by the first bytes of the file, never by its name (the
+7z signature, else the zip reader, which finds its directory wherever the file
+starts). The name only routes the gesture: `.zip`, `.7z` and `.pk` — the
+extension of the zip a pack exported in the clear is named with (`.plain.pk`)
+— are the picker's filter and the names the OS-open and drop channels send to
+this review. A zip carrying `story.json` at its root keeps its own reader,
+untouched: everything above this section describes it, and nothing of it
+changed.
+
+**A device pack in the clear.** At the root of the archive or under ONE
+folder (the pack's own, as a device names it) — never deeper, and one pack per
+archive:
+
+| File | Read as |
+| --- | --- |
+| `ni` | The stages: for each, its picture, its sound, its OK and HOME transitions (the option list entered and the entry it is entered on), its five controls. Always in the clear, on a device too. |
+| `li` or `li.plain` | The option lists, as stage indices. |
+| `ri` / `si`, or `ri.plain` / `si.plain` | The names of the pictures and of the sounds: 12-byte `NNN\XXXXXXXX` entries. Bytes past the announced entries are padding (a device pads a short table to a whole cipher block, and a tool that deciphers it keeps the padding). |
+| `rf/NNN/NAME`, `sf/NNN/NAME` — bare, or with the `.bmp` / `.mp3` a plain export adds | The media, found whatever the case of their name (a FAT volume does not tell `005feb36` from `005FEB36`). |
+| `uuid.bin` (16 bytes), optional | The pack identity. |
+| `_metadata.json`, optional | `uuid`, `title`, `description` — what the exporting tool knew of the pack. |
+| `nm`, optional | Its presence marks the night mode as available. |
+| anything else (`bt`, a thumbnail, a note) | Ignored. A device authorization file is neither read nor carried. |
+
+- **Graph.** One stage is one stage node, in the same order (a stage's index
+  IS its identity on a device); one action node per DISTINCT option list, in
+  `li` order. Laid out again by the device send, that graph gives the same
+  `ni` and the same `li`, byte for byte, whenever the option lists tile `li`
+  without a gap or an overlap (how the writers of the format lay them) —
+  otherwise the same stages, reached through the same lists, laid out
+  afresh: the send of a story created from such a pack writes the stages it
+  read. The media are carried byte for byte,
+  and a media already in the device format is sent as it is. Only the NAMES
+  of the media files on the device may differ from the original pack's: they
+  follow the rule of every send ("One file per media on the device", in the
+  matrix section above), applied to the names the documented archive gives
+  its media.
+- **Identity**, in this order: `uuid.bin`; else the folder the pack lives in,
+  when it is a UUID (with or without its hyphens, whatever its case); else the
+  `uuid` of `_metadata.json`; else an identity DERIVED from the index files
+  (the first 16 bytes of a SHA-256 over them, stamped as a version-8 UUID) —
+  so the same pack picked twice is the same pack.
+- **Title**: the `title` of `_metadata.json`; a pack that carries none is
+  named after the archive (its name minus ONE of `.plain.pk`, `.zip`, `.7z`,
+  `.pk`), and the review says so on `Title × Ambiguous`, exactly as for a
+  descriptor without a title. Its nodes are labelled `Étape N`.
+
+**A ciphered pack is named for what it is, and never deciphered.** The copy
+of a pack as a device stores it carries ciphered tables. It is recognized —
+the first entry of its picture or sound table is not an entry in the clear —
+and the verdict blocks on `Envelope × Blocking` with a copy of its own:
+`L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne
+déchiffre pas ce type de pack : choisis une archive de pack en clair.` NO KEY
+IS EVER USED on an archive — neither a key common to a device generation nor
+the key of a connected device — and no authorization file is fabricated: the
+reader is a pure function of the bytes it is given. (The device send still
+ciphers the pack it WRITES with the key of the device it writes to, as for
+any pack.)
+
+**Bounds of the look at an archive**, on top of the contract's own (the entry
+count, the descriptor, the media):
+
+| Bound | Value | What crossing it does |
+| --- | --- | --- |
+| One index file (`ni`, `li`, `ri`, `si`) | 4 MiB | The archive is not read: `Envelope × Blocking`. The largest node index walked (65 536 stages) is under 3 MiB. |
+| `uuid.bin`, `nm`, `_metadata.json` | 256 KiB each | Same. |
+| All the control files one look keeps in memory (an archive may name one under each of thousands of folders) | 32 MiB | Same. One pack's own fit in 17 MiB. |
+| What a 7z DECLARES to hold, all entries together | 33 GiB (the aggregate media bound plus 1 GiB) | Same, before any entry is decompressed. A solid 7z is decompressed THROUGH — an entry is reached through every one before it —, so the declared content is the work of one pass; a few kilobytes of 7z can declare terabytes. |
+| Memory one 7z decoder may claim for its dictionary | 512 MiB | Same. |
+
+A 7z is read with the LZMA and LZMA2 methods and the filters paired with them
+(BCJ, Delta) — what 7-Zip writes by default. An archive packed with another
+method, or protected by a password, is not read (`Envelope × Blocking`): no
+password is ever asked for.
+
+**Passes, not random access.** The entries of a solid 7z only come in
+sequence, so an archive that is not the documented one is read in whole
+passes, whatever its container:
+
+- the ANALYSIS is one pass — the control files whole (bounded as above), the
+  first 16 bytes of every other entry (what the media sniffer needs), nothing
+  extracted, nothing written;
+- the CREATION re-analyzes from zero (one pass), then writes the documented
+  archive in one more pass: `story.json` first, then every media the analysis
+  RETAINS under `assets/`, byte for byte. Each is copied to the size the
+  analysis read for it — not one byte more, and a media that turns out
+  shorter or longer fails the creation —, so what is written is exactly what
+  was weighed against the aggregate bound: a header that lies writes nothing
+  beyond it. It is written in the staging area of the retained-archive store
+  (`source-archives/.staging/` — the volume that will keep it, never the
+  system's temporary folder: a pack can weigh gigabytes), and the rest of the
+  creation reads THAT zip exactly as it reads a picked one.
+
+KNOWN ROUGH EDGE: a media the analysis leaves out — over the per-media bound,
+or neither a picture nor a sound — is not written into the documented
+archive, where a picked `.zip` keeps everything it holds. The review names it
+the same (`MediaSize × Ambiguous` or `Media × Ambiguous`) and the story is
+created without it; but a later send or export of that story finds the media
+absent from its archive (`asset_missing`) instead of naming its size
+(`asset_oversize`). Such a media cannot be sent either way.
+
+**What is retained is the documented archive**, not the picked file: at commit
+the archive written above is MOVED to `source-archives/<story_id>.zip` (one
+rename, never a second copy). The device send and the archive export of such
+a story therefore read the one format they always read; the story is sendable
+as soon as it is created; and the picked file is never modified. The
+provenance keeps the name of the picked archive (`source_format =
+'structured-archive'`). The staging folder is removed when the creation ends,
+committed or abandoned, and a boot-time sweep empties the staging area of what
+a crash left there.
+
+What is NOT read: a pack buried deeper than one folder; an archive holding
+several packs; a device pack whose tables are ciphered (above); a container
+other than zip and 7z.
 
 ### Structured archive export contract
 
@@ -1527,9 +1662,10 @@ The `.rustory` story artifact is the ONLY associated type — the single
 double-clickable file of the local-artifact registry above:
 
 - a structured folder is not a file (nothing to associate);
-- the structured archive is READ but not associated: `.zip` is a
-  general-purpose container, and no association is declared for it, so
-  Rustory is never proposed as a handler for every archive on the machine.
+- the pack archive is READ but not associated: `.zip` and `.7z` are
+  general-purpose containers and `.pk` is another tool's name for one, and no
+  association is declared for any of them, so Rustory is never proposed as a
+  handler for every archive on the machine.
   An archive handed to Rustory anyway (an explicit "open with", a
   command-line argument) is received and routed to its creation review (see
   the OS Open Contract);

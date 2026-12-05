@@ -1393,8 +1393,8 @@ At `Étape 2 sur 2`, the chosen branch alone is visible:
 - Writing: title, validation, `Retour` and `Créer`. Returning preserves the typed
   title; closing resets it. The Rust validation and successful editor navigation
   are unchanged. The title form has no import choices.
-- Import: the `.rustory`, structured-folder, `.zip` and RSS entries whose handlers
-  exist. Web is not duplicated here and unimplemented source kinds are omitted.
+- Import: the `.rustory`, structured-folder, pack-archive (`.zip`, `.7z`, `.pk`)
+  and RSS entries whose handlers exist. Web is not duplicated here and unimplemented source kinds are omitted.
   Both the header import action and the empty-library import card open this step.
   A native picker is launched only after its explicit source choice.
 - Web: address, `Retour` and `Récupérer la page`. Choosing the first-step web card
@@ -1657,13 +1657,13 @@ local library as a canonical, re-openable story. It is **distinct from the
 typed recognition verdict that may be `Partiellement exploitable`. The supported
 artifact set for THIS flow is **the `.rustory` v1 artifact only** (see
 [device-support-profile.md#Local Artifact Import Contract](./device-support-profile.md)).
-The **structured folder** and the **structured archive** (a `.zip` pack) are
-each supported by their own CREATION flow (see `Structured Folder Creation
-Contract` below, which the archive creation follows on its own aspect set) —
-different doors into the same canonical model, never an implicit extension of
-this one. A `.zip` that reaches the app through the OS-open or the drop
-channel is routed to that archive creation, never to this import (see `OS Open
-Contract` and `Drop Intent Contract`).
+The **structured folder** and the **structured archive** (a pack archive: a
+zip or a 7z) are each supported by their own CREATION flow (see `Structured
+Folder Creation Contract` below, which the archive creation follows on its own
+aspect set) — different doors into the same canonical model, never an implicit
+extension of this one. A file named `.zip`, `.7z` or `.pk` that reaches the app
+through the OS-open or the drop channel is routed to that archive creation,
+never to this import (see `OS Open Contract` and `Drop Intent Contract`).
 
 The flow is **two-phase, with no mutation before acceptance (AC1)**:
 
@@ -1859,6 +1859,23 @@ différents`), and its media summarized as counts
 (a long discarded list collapses to a count). Its bounds and its matrix live
 in
 [device-support-profile.md#Structured archive v1 format contract](./device-support-profile.md).
+
+What the archive door accepts, and what the surface shows for it:
+
+| Case | What the user meets |
+| --- | --- |
+| The entry on the import step | `Choisir une archive de pack (.zip, .7z, .pk)…`, described `Un pack communautaire, ou un pack d'appareil en clair`. The native picker is filtered on `Archive de pack` (`zip`, `7z`, `pk`); the same three names route a dropped or OS-opened file to this review. The CONTENT decides the verdict, never the name. |
+| A pack with its descriptor, in a zip or a 7z | The review above, unchanged. |
+| A device pack in the clear (a plain export, or the pack's folder), in a zip or a 7z | The SAME review — the pack is read as the documented archive, so its lines are the archive's: `Le pack de l'archive est présent et lisible.`, its structure recognized, its media counted. A pack that carries no title is named after the archive, and the `Title` line says so under `Points d'attention` (`… titre absent du pack …`), like a descriptor without a title. |
+| A device pack whose tables are ciphered (the copy of a pack as a device stores it) | `Inexploitable`, `role="alert"`; ONE `blocage réel` chip, on the `Envelope` line, with the copy that names it: `L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en clair.` Only `Abandonner` is offered. Nothing is deciphered, nothing is created. |
+| An archive that holds no pack (or several, or one over a bound of the look at it) | The archive's own envelope block: `L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair. …` |
+
+The surface adds no logic for any of these: the ciphered line is one more
+finding, rendered verbatim (the Rust verdict carries its copy). Creating from
+an archive that is not the documented one first writes that archive (see
+[device-support-profile.md#Other containers and layouts, read as the documented archive](./device-support-profile.md)):
+the progress of the accept spends its first 20 % on it, the extraction runs up
+to 30 %, the promotion to 99 % — one bar that never goes back.
 
 Per-pair FR copy: the folder flow owns the FR message of every pair of its
 matrix (fixed in `product-language.md#Change Control`). Every `Envelope`,
@@ -2430,8 +2447,8 @@ Intent state (Rust-owned, one-shot):
 Routing — by the NAME of the opened file, INTO THE EXISTING reviews, nothing
 new:
 
-- A file whose name ends in `.zip` (ASCII-case-insensitive — the
-  discriminant of the archive picker's filter) is a STRUCTURED ARCHIVE: it
+- A file whose name ends in `.zip`, `.7z` or `.pk` (ASCII-case-insensitive
+  — the discriminant of the archive picker's filter) is a PACK ARCHIVE: it
   goes through the UNCHANGED picker analysis (`analyze_structured_archive`),
   never through the `.rustory` envelope parse (which would refuse it as
   unrecognized), and settles as the `archive` verdict — the exact field set
@@ -2439,7 +2456,7 @@ new:
   injects it into the archive-creation machine (the `Création depuis une
   archive de pack` review, see `Structured Folder Creation Contract`);
   acceptance is the UNCHANGED `accept_structured_archive_creation`. The
-  CONTENT decides the verdict: a `.zip` that is not a pack gets the
+  CONTENT decides the verdict: an archive that is not a pack gets the
   archive's calm envelope verdict. A non-UTF-8 archive path cannot
   round-trip to the accept and is refused at the boundary (the folder
   flow's `non_filesystem_path` error).
@@ -2468,11 +2485,11 @@ Closed flow states:
 | --- | --- |
 | No pending intent (`none`) | TOTAL silent no-op — nothing renders, nothing announces. |
 | Artifact intent | The existing import machine: analysis → recognition report (sourceName + verdict) → explicit accept — no ambiguity about the content type. |
-| Artifact intent naming a `.zip` (`archive`) | The existing archive-creation machine (Structured Folder Creation Contract): analysis → `Création depuis une archive de pack` review → `Créer l'histoire` — the archive is read, never refused as "not a `.rustory`". |
+| Artifact intent naming a `.zip`, `.7z` or `.pk` (`archive`) | The existing archive-creation machine (Structured Folder Creation Contract): analysis → `Création depuis une archive de pack` review → `Créer l'histoire` — the archive is read, never refused as "not a `.rustory`". |
 | Several files in one gesture (`multipleFiles`) | Calm named limit: the Rust-carried frozen copy renders VERBATIM inline in the library, `role="status"` — never a toast, never a modal, never an error. The intent is consumed (no partial processing). |
 | A library flow is busy (import / creation — the primary title submission included — / RSS / transfer in flight / an ACTIVE drop channel — a drop settlement in flight or a displayed drop-fed surface, see the Drop Intent Contract) | Calm refusal: the frontend-frozen busy copy renders inline (`role="status"`) and the intent is DISCARDED — the living flow is NEVER interrupted (the user reopens the file afterwards; no queue, no hybrid state). The refusal applies to an intent ARRIVING WARM (signal); a dormant intent re-served by the library-mount pull follows the cold-start regime — its pure analysis may render its verdict beside a live flow (which re-hydrates asynchronously) without ever interrupting it. The exclusion is MUTUAL: while an OS-open read is settling (internally busy, visually silent), no sibling flow may start — the import CTA, the folder/RSS entries and the primary `Créer` submission are gated; the OS channel itself is NOT gated by its own settling — it serializes through its mono-slot queue. |
-| Unreadable file (gone, permissions, oversize) | The existing `failed` transport state (`IMPORT_FAILED` / `file_read`): the intent STAYS PENDING Rust-side, so `Réessayer` replays the SAME intent; `Fermer` discards it. A `.zip` is the exception: the archive analysis folds an archive it cannot open into its calm envelope verdict (the picker's behavior), which consumes the intent. |
-| Unsupported / invalid content | A calm CONTENT VERDICT through the existing findings envelopes (`state: blocked` — the import findings, or the archive findings for a `.zip`) — never an `AppError`, never a silent redirect: the refused file gets a VISIBLE recognition report. |
+| Unreadable file (gone, permissions, oversize) | The existing `failed` transport state (`IMPORT_FAILED` / `file_read`): the intent STAYS PENDING Rust-side, so `Réessayer` replays the SAME intent; `Fermer` discards it. A pack archive is the exception: the archive analysis folds an archive it cannot open into its calm envelope verdict (the picker's behavior), which consumes the intent. |
+| Unsupported / invalid content | A calm CONTENT VERDICT through the existing findings envelopes (`state: blocked` — the import findings, or the archive findings for a pack archive) — never an `AppError`, never a silent redirect: the refused file gets a VISIBLE recognition report. |
 
 Non-corruption (AC2, by construction): the analysis is PURE (zero mutation
 before the UNCHANGED accepts — the two-phase flows); an intent
@@ -2574,12 +2591,13 @@ Routing — by the TYPE of the dropped element, INTO THE EXISTING flows:
 - Classification happens at ANALYSIS time (not at drop time) via
   `fs::metadata` (which follows symlinks, like a picker would — the
   no-follow hardening joins the known "no-follow parity" workstream):
-  - **regular `.zip` file** (a name ending in `.zip`, ASCII-case-insensitive
-    — the discriminant of the archive picker's filter) → a STRUCTURED ARCHIVE:
+  - **regular `.zip`, `.7z` or `.pk` file** (a name ending in one of them,
+    ASCII-case-insensitive — the discriminant of the archive picker's filter)
+    → a PACK ARCHIVE:
     UTF-8 path required (the wire round-trip to the accept — otherwise the
     `non_filesystem_path` refusal, as for a folder) +
     `analyze_structured_archive` VERBATIM (the picker's analysis; the
-    CONTENT decides — a `.zip` that is not a pack gets the archive's calm
+    CONTENT decides — an archive that is not a pack gets the archive's calm
     envelope verdict) → the verdict feeds the SAME archive-creation review
     machine as the picker (see `Structured Folder Creation Contract`) — the
     drop replaces the picker, NOTHING else changes; the carried
@@ -2634,8 +2652,8 @@ Closed flow states:
 | Situation | Behavior |
 | --- | --- |
 | No pending intent (`none`) | TOTAL silent no-op — nothing renders, nothing announces. |
-| Dropped regular file (not a `.zip`) | The existing import machine (Local Artifact Import Contract): analysis → recognition report (sourceName + verdict) → explicit accept — a media/unknown file gets the calm envelope verdict, never a half-treatment. |
-| Dropped archive (a regular `.zip` file) | The existing archive-creation machine (Structured Folder Creation Contract): analysis → `Création depuis une archive de pack` review → `Créer l'histoire` — a `.zip` that is not a pack gets the calm archive envelope verdict. |
+| Dropped regular file (not a pack archive) | The existing import machine (Local Artifact Import Contract): analysis → recognition report (sourceName + verdict) → explicit accept — a media/unknown file gets the calm envelope verdict, never a half-treatment. |
+| Dropped archive (a regular `.zip`, `.7z` or `.pk` file) | The existing archive-creation machine (Structured Folder Creation Contract): analysis → `Création depuis une archive de pack` review → `Créer l'histoire` — an archive that is not a pack gets the calm archive envelope verdict. |
 | Dropped folder | The existing folder-creation machine (Structured Folder Creation Contract): analysis → `Création depuis un dossier` review → `Créer l'histoire` — a folder without a readable manifest gets the calm folder envelope verdict. |
 | Several elements in one gesture (`multipleItems`) | Calm named limit: the Rust-carried frozen copy renders VERBATIM inline in the library, `role="status"` — NOTHING is processed (neither the first nor the rest). |
 | A library flow is busy (import / creation — the primary title submission included — / RSS / transfer in flight / an OS-open settlement in flight) | Calm refusal: the frontend-frozen busy copy renders inline (`role="status"`) and the intent is DISCARDED — the living flow is NEVER interrupted. The refusal applies to an intent ARRIVING WARM (signal); a dormant intent re-served by the library-mount pull follows the cold-start regime. The cross-channel exclusion is DELIBERATELY ASYMMETRIC: the OS-open busy gate covers the drop channel whenever it is ACTIVE (a drop settlement in flight OR a displayed drop-fed surface — a drop verdict is a consumed one-shot, a dropped folder has no reopenable file, so it must never be silently replaced), while the drop gate covers a settling OS-open READ only — a displayed OS-open review stays replaceable by a newer gesture (the surfaces' "last gesture wins" doctrine, the OS Open Contract behavior unchanged: a double-clickable file can simply be reopened). NEITHER channel gates on its own settling (each serializes through its own queue). |

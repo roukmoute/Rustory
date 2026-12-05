@@ -188,6 +188,7 @@ It exists to keep the same product concepts named the same way across:
 | Structured input folder | `dossier structuré` | A local folder (`histoire.json` + referenced media) explicitly supported as a story-creation entry point; its format contract lives in [device-support-profile.md#Structured folder v1 format contract](./device-support-profile.md) | `dossier projet`, `archive`, `template` |
 | Create from a structured folder (dialog secondary entry) | `Ou démarre depuis un dossier préparé hors de Rustory` | Structured-folder entry on the import step, separate from the title form | a third bar CTA, `Importer un dossier` |
 | Pick the structured folder (action) | `Choisir un dossier…` | Opens the native folder picker for the structured-folder creation | `Parcourir`, `Browse`, `Ouvrir` |
+| Pick the pack archive (action, import step) | `Choisir une archive de pack (.zip, .7z, .pk)…`, described `Un pack communautaire, ou un pack d'appareil en clair` | Opens the native file picker (filter `Archive de pack`: `zip`, `7z`, `pk`) for the pack-archive creation. The label names the three file names the picker shows; the description names the two layouts read — a pack with its `story.json` descriptor, and the files of a device pack in the clear | `Importer un zip`, `Pack chiffré`, `Déchiffrer un pack`, `Pack officiel` |
 | Structured-folder creation surface (title) | `Création depuis un dossier` | In-context surface presenting the recognition report of an analyzed structured folder | `import`, `wizard`, `assistant` |
 | Structured-folder report — what-will-be-created header | `Ce qui sera créé` | Report group naming exactly what an accepted folder will create: the (normalized) title, the node count, the retained media and the discarded ones by basename | `résumé`, `aperçu`, `preview` |
 | Structured-folder report — created title line | `Titre : {titre}` | The normalized title the created story will carry | showing the raw pre-normalization value |
@@ -379,6 +380,7 @@ The UI should favor these labels when they are user-visible:
 | Drop hover overlay (decorative, `aria-hidden`) | `Dépose ton fichier ou ton dossier pour l'analyser` |
 | Start a story from a structured folder (dialog secondary entry) | `Ou démarre depuis un dossier préparé hors de Rustory` |
 | Pick the structured folder (action) | `Choisir un dossier…` |
+| Pick the pack archive (action) | `Choisir une archive de pack (.zip, .7z, .pk)…` |
 | Structured-folder creation surface (title) | `Création depuis un dossier` |
 | Structured-folder analysis in flight | `Analyse du dossier…` |
 | Accept the structured-folder creation (action) | `Créer l'histoire` |
@@ -551,7 +553,9 @@ One canonical FR message per `(aspect, catégorie)` pair of the
 structured-archive matrix (see
 [device-support-profile.md#Structured archive v1 format contract](./device-support-profile.md)).
 The archive flow owns the wording of its `Envelope`, `Title` and `Structure`
-pairs (they speak of a descriptor and a pack), of the `Media` pairs that speak
+pairs (they speak of a PACK: an archive carries one either as a `story.json`
+descriptor or as the files of a device pack in the clear, and a copy naming
+only the descriptor would lie about the second), of the `Media` pairs that speak
 of presence (an archive is not a folder: the PACK references files that are,
 or are not, IN THE ARCHIVE) and of the `MediaSize` and `MediaCount` pairs that
 name ITS bounds; it analyzes no `FormatVersion`. Only the `Media × ambiguïté`
@@ -563,14 +567,15 @@ a report carries.
 
 | Aspect | Catégorie | Message figé |
 | --- | --- | --- |
-| Envelope | reconnu | `Le descripteur story.json est présent et lisible.` |
-| Envelope | blocage réel | `L'archive ne contient pas de descripteur story.json lisible. Corrige l'archive puis relance l'analyse.` |
+| Envelope | reconnu | `Le pack de l'archive est présent et lisible.` |
+| Envelope | blocage réel | `L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair. Corrige l'archive puis relance l'analyse.` |
+| Envelope | blocage réel — the archive holds a CIPHERED device pack | `L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en clair.` |
 | Title | reconnu | `Le titre de l'histoire est valide.` |
-| Title | ambiguïté | `Le titre a été complété ou normalisé à la création (titre absent du descripteur ou espaces ajustés).` |
-| Title | blocage réel | `Le titre du descripteur est manquant ou n'est pas valide. Corrige l'archive puis relance l'analyse.` |
+| Title | ambiguïté | `Le titre a été complété ou normalisé à la création (titre absent du pack ou espaces ajustés).` |
+| Title | blocage réel | `Le titre du pack est manquant ou n'est pas valide. Corrige l'archive puis relance l'analyse.` |
 | Structure | reconnu | `La structure du pack est reconnue et convertie en histoire.` |
 | Structure | ambiguïté | `La structure du pack contient des références incomplètes ; l'histoire sera créée telle quelle et tu pourras corriger dans l'éditeur.` |
-| Structure | blocage réel | `La structure du descripteur est incomplète ou incohérente. Corrige l'archive puis relance l'analyse.` |
+| Structure | blocage réel | `La structure du pack est incomplète ou incohérente. Corrige l'archive puis relance l'analyse.` |
 | Media | reconnu | `Tous les fichiers audio et image référencés par le pack sont présents dans l'archive et reconnus.` |
 | Media | ambiguïté | `Certains fichiers audio ou image référencés ne sont pas utilisables (format non reconnu ou nom invalide). L'histoire sera créée sans eux ; tu pourras les ajouter dans l'éditeur.` |
 | Media | information manquante | `Certains fichiers audio ou image référencés par le pack sont introuvables dans l'archive. L'histoire sera créée sans eux ; tu pourras les ajouter dans l'éditeur.` |
@@ -578,6 +583,15 @@ a report carries.
 | MediaSize | ambiguïté | `Certains fichiers audio ou image référencés dépassent la taille autorisée (134 Mo par fichier). L'histoire sera créée sans eux ; pour les garder, remplace-les dans l'archive par des fichiers plus légers puis relance l'analyse.` |
 | MediaSize | blocage réel | `Les fichiers audio et image référencés dépassent ensemble la taille autorisée (34,4 Go). Allège l'archive (moins de médias ou des fichiers plus légers) puis relance l'analyse.` |
 | MediaCount | blocage réel | `Les fichiers audio et image référencés dépassent le nombre autorisé (8192 fichiers différents). Réduis le nombre de médias de l'archive (par exemple en répartissant le pack sur plusieurs archives) puis relance l'analyse.` |
+
+The second `Envelope × blocage réel` line is the ONE copy of this table that
+is not chosen by its pair alone: the finding carries it (see
+[device-support-profile.md#Other containers and layouts, read as the documented archive](./device-support-profile.md)).
+It says what the archive IS (a pack as a device stores it), what Rustory does
+not do with it (it is never deciphered) and the gesture left (pick a pack in
+the clear) — never `Corrige l'archive`, which would ask for an edit nobody can
+make. It blocks, so it only ever renders in the review: a blocked verdict is
+never stored.
 
 The `Media × reconnu` and `Media × information manquante` copies name what
 REFERENCES the files (the pack) and where they are, or are not (the archive)
