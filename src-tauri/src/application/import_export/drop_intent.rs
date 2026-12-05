@@ -221,10 +221,10 @@ fn analyze_pending_drop_with(
             Ok(meta) if meta.is_dir() => {
                 analyze_dropped_folder(state, generation, &path, &analyze_folder)
             }
-            // A `.zip` FILE is a structured archive (the community pack):
+            // A `.zip`, `.7z` or `.pk` FILE is a pack archive:
             // routed to the archive analysis, never to the `.rustory`
             // envelope parse (which would refuse it as unrecognized).
-            Ok(meta) if meta.is_file() && is_zip_archive_path(&path) => {
+            Ok(meta) if meta.is_file() && is_pack_archive_path(&path) => {
                 analyze_dropped_archive(state, generation, &path, &analyze_archive)
             }
             Ok(meta) if meta.is_file() => analyze_dropped_file(state, generation, &path, &read),
@@ -327,14 +327,25 @@ fn analyze_dropped_folder(
     ))
 }
 
-/// True iff the dropped file NAMES itself a zip archive (ASCII-case
+/// The extensions a pack archive is picked, dropped or opened under — the
+/// zip and the 7z containers, and the `.pk` the tools that export a device
+/// pack in the clear name their zip with. ONE list: the picker's dialog
+/// filter is built from it.
+pub(crate) const PACK_ARCHIVE_EXTENSIONS: [&str; 3] = ["zip", "7z", "pk"];
+
+/// True iff the dropped file NAMES itself a pack archive (ASCII-case
 /// extension check — the exact discriminant of the picker's dialog
-/// filter). The archive analysis then judges the CONTENT: a mislabeled
-/// file settles as a calm envelope-blocked verdict, never a transport lie.
-pub(crate) fn is_zip_archive_path(path: &Path) -> bool {
+/// filter). The archive analysis then judges the CONTENT, never the name:
+/// a mislabeled file settles as a calm envelope-blocked verdict, never a
+/// transport lie.
+pub(crate) fn is_pack_archive_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        .is_some_and(|ext| {
+            PACK_ARCHIVE_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
 }
 
 /// Settle a dropped structured ARCHIVE: UTF-8 wire path + the unchanged
@@ -987,6 +998,70 @@ mod tests {
         }
         // One-shot: the intent was consumed by the settlement.
         assert!(state.peek().is_none());
+    }
+
+    /// A dropped 7z, or the `.pk` a pack exported in the clear is named,
+    /// is a pack archive too: routed to the archive analysis, whatever the
+    /// case of its extension, and judged on its content.
+    #[test]
+    fn a_dropped_7z_or_pk_settles_as_an_archive_verdict() {
+        use crate::application::import_export::pack_archive::test_support::{
+            device_entries, menu_pack, plain_export_entries, write_7z, write_zip,
+        };
+        let dir = TempDir::new().expect("tempdir");
+        let pack = menu_pack();
+        let sevenz = dir.path().join("Le pack du grenier.7Z");
+        write_7z(&sevenz, &device_entries(&pack, ""), true);
+        let plain = dir.path().join("Les Bestioles.29F4E954.plain.pk");
+        write_zip(&plain, &plain_export_entries(&pack, Some("Les Bestioles")));
+
+        for (path, name) in [
+            (&sevenz, "Le pack du grenier.7Z"),
+            (&plain, "Les Bestioles.29F4E954.plain.pk"),
+        ] {
+            let state = DropIntentState::new();
+            assert!(state.offer_dropped(vec![path.clone()]));
+            let dto = analyze_pending_drop(&state).expect("analyze");
+            match &dto {
+                DropAnalysisDto::Archive {
+                    archive_name,
+                    archive_path,
+                    creatable_summary,
+                    ..
+                } => {
+                    assert_eq!(archive_name, name);
+                    assert_eq!(archive_path, path.to_str().expect("utf-8"));
+                    assert!(creatable_summary.is_some(), "{name}");
+                }
+                other => panic!("expected an archive settlement, got {other:?}"),
+            }
+            assert!(state.peek().is_none());
+        }
+    }
+
+    #[test]
+    fn a_pack_archive_is_told_by_its_extension_whatever_its_case() {
+        for name in [
+            "pack.zip",
+            "pack.ZIP",
+            "pack.7z",
+            "pack.7Z",
+            "Les Bestioles.29F4E954.plain.pk",
+            "pack.Pk",
+        ] {
+            assert!(is_pack_archive_path(Path::new(name)), "{name}");
+        }
+        for name in [
+            "histoire.rustory",
+            "pack.rar",
+            "pack.tar.gz",
+            "pack.zip.txt",
+            "pack",
+            "zip",
+            ".7z",
+        ] {
+            assert!(!is_pack_archive_path(Path::new(name)), "{name}");
+        }
     }
 
     /// A mislabeled `.zip` (not a zip at all) stays the ARCHIVE channel's

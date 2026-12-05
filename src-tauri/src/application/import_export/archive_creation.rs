@@ -1,8 +1,19 @@
-//! Structured-archive (.zip pack) creation application service.
+//! Structured-archive (pack archive) creation application service.
 //!
-//! The zip I/O shell around the pure domain analysis
+//! The archive I/O shell around the pure domain analysis
 //! (`analyze_structured_archive_components`) — phase for phase the folder
-//! flow's shape:
+//! flow's shape. The DOCUMENTED archive is a zip carrying `story.json` and
+//! its `assets/`: it is read here, entry by entry, as it always was. Any
+//! other archive that holds a pack — the same pack in a 7z, or the files of
+//! a device pack in the clear, in a zip or a 7z — is READ AS the documented
+//! one ([`pack_archive`](super::pack_archive)): looked at in one bounded
+//! pass for the analysis, and written as the documented archive when the
+//! story is created, so that everything downstream (the extraction below,
+//! the retention, the device send) keeps ONE format to read. A device pack
+//! whose tables are ciphered is refused with its reason; nothing is ever
+//! deciphered.
+//!
+//! The phases:
 //!
 //! 1. [`analyze_structured_archive`] — bounded reads only, ZERO mutation
 //!    and ZERO extraction: the descriptor entry (`story.json`) is read
@@ -11,6 +22,7 @@
 //!    problem (unreadable zip, descriptor absent / oversize / malformed…)
 //!    is a typed VERDICT; only transport crosses as an error.
 //! 2. [`prepare_structured_archive_creation`] — RE-ANALYZES from zero,
+//!    writes the documented archive first when the picked one is not it,
 //!    extracts each retained entry into a bounded TEMPORARY directory
 //!    (sober basenames only — validated before any path join), then hands
 //!    the promotion / wiring / serialization to the SHARED tail
@@ -33,17 +45,21 @@ use std::path::Path;
 
 use crate::domain::import::{
     analyze_structured_archive_components, archive_referenced_media, is_artifact_checksum,
-    is_supported_folder_source_name, MediaProbe, StructuredFolderAnalysis, MAX_ARCHIVE_MEDIA_BYTES,
-    MAX_ARCHIVE_TOTAL_MEDIA_BYTES, STRUCTURED_ARCHIVE_ASSETS_PREFIX,
-    STRUCTURED_ARCHIVE_FORMAT_VERSION, STRUCTURED_ARCHIVE_STORY_JSON_NAME,
+    is_supported_folder_source_name, MediaProbe, RecognitionAspect, RecognitionFinding,
+    StructuredFolderAnalysis, MAX_ARCHIVE_MEDIA_BYTES, MAX_ARCHIVE_TOTAL_MEDIA_BYTES,
+    STRUCTURED_ARCHIVE_ASSETS_PREFIX, STRUCTURED_ARCHIVE_FORMAT_VERSION,
+    STRUCTURED_ARCHIVE_STORY_JSON_NAME,
 };
 use crate::domain::shared::AppError;
 use crate::domain::story::content_checksum_bytes;
 use crate::infrastructure::db::DbHandle;
-use crate::infrastructure::filesystem::{sniff_media, WEB_MAX_MEDIA_BYTES};
+use crate::infrastructure::filesystem::{
+    ensure_source_archive_store, sniff_media, WEB_MAX_MEDIA_BYTES,
+};
 use crate::ipc::dto::import_export::archive_import_report_dto;
 use crate::ipc::dto::StoryCardDto;
 
+use super::pack_archive::{open_picked_archive, ConvertedArchive, PickedArchive};
 use super::structured_creation::{
     commit_structured_creation, compensate_structured_creation, folder_kind,
     prepare_from_creatable, CreationProvenance, MediaBounds, PrepareFailure, PreparedCreation,
@@ -68,13 +84,21 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 32_768;
 /// Bytes read by the media PROBE — the sniffer's longest magic-byte need.
 const MEDIA_SNIFF_BYTES: usize = 16;
 
-/// Import progress splits into two MEASURABLE segments so a big pack never
+/// Import progress splits into MEASURABLE segments so a big pack never
 /// looks frozen: extracting every retained media from the zip fills
 /// 0 → [`EXTRACT_SEGMENT`] %, then promoting them (transcoding images /
 /// copying audio into the store — the heavy step) fills up to
-/// [`PROMOTE_SEGMENT_END`] %. 100 % is the committed terminal.
+/// [`PROMOTE_SEGMENT_END`] %. 100 % is the committed terminal. An archive
+/// that is first written as the documented one spends the head of the
+/// extraction segment on that pass: 0 → [`CONVERT_SEGMENT`] %.
+const CONVERT_SEGMENT: u8 = 20;
 const EXTRACT_SEGMENT: u8 = 30;
 const PROMOTE_SEGMENT_END: u8 = 99;
+
+/// The verdict copy of a device pack whose tables are ciphered (frozen in
+/// `product-language.md#Structured-archive recognition copy`): what the
+/// archive is, what Rustory does not do with it, and the next gesture.
+pub const CIPHERED_PACK_MESSAGE: &str = "L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en clair.";
 
 /// The application-level outcome of analyzing a picked archive: the typed
 /// domain verdict + the provenance facts the accept phase re-derives.
@@ -94,6 +118,15 @@ pub struct ArchiveCreationOutcome {
 /// provenance source is an honest TRANSPORT refusal; every archive-STATE
 /// problem is a typed verdict.
 pub fn analyze_structured_archive(archive_path: &Path) -> Result<ArchiveCreationOutcome, AppError> {
+    analyze_picked_archive(archive_path).map(|(outcome, _converted)| outcome)
+}
+
+/// [`analyze_structured_archive`], plus what it takes to write the
+/// documented archive when the picked one is not it (`None` for the
+/// documented archive itself, and for an archive that blocks).
+fn analyze_picked_archive(
+    archive_path: &Path,
+) -> Result<(ArchiveCreationOutcome, Option<ConvertedArchive>), AppError> {
     let archive_name = archive_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -103,7 +136,74 @@ pub fn analyze_structured_archive(archive_path: &Path) -> Result<ArchiveCreation
         return Err(archive_name_unusable_error());
     }
     let fallback_title = archive_stem(&archive_name);
+    let blocked = |analysis: StructuredFolderAnalysis, archive_name: String| {
+        Ok((
+            ArchiveCreationOutcome {
+                analysis,
+                archive_name,
+                descriptor_checksum: None,
+            },
+            None,
+        ))
+    };
 
+    match open_picked_archive(archive_path) {
+        PickedArchive::Unreadable => {
+            blocked(StructuredFolderAnalysis::envelope_blocked(), archive_name)
+        }
+        PickedArchive::CipheredPack => blocked(ciphered_pack_analysis(), archive_name),
+        PickedArchive::Documented => {
+            analyze_documented_archive(archive_path, archive_name, &fallback_title)
+                .map(|outcome| (outcome, None))
+        }
+        PickedArchive::Converted(converted) => {
+            // The same analysis over the same facts — the descriptor and a
+            // probe per referenced media —, taken from the one pass that
+            // looked at the archive.
+            let descriptor_checksum = Some(content_checksum_bytes(&converted.story_json));
+            let probes: BTreeMap<String, MediaProbe> =
+                archive_referenced_media(&converted.story_json)
+                    .into_iter()
+                    .map(|(basename, _kind)| {
+                        let probe = converted.probe(&basename);
+                        (basename, probe)
+                    })
+                    .collect();
+            let analysis = analyze_structured_archive_components(
+                Some(&converted.story_json),
+                &probes,
+                Some(&fallback_title),
+            );
+            Ok((
+                ArchiveCreationOutcome {
+                    analysis,
+                    archive_name,
+                    descriptor_checksum,
+                },
+                Some(converted),
+            ))
+        }
+    }
+}
+
+/// The verdict for a device pack whose tables are ciphered: the envelope
+/// blocks, with the copy that says what the archive is.
+fn ciphered_pack_analysis() -> StructuredFolderAnalysis {
+    let mut analysis = StructuredFolderAnalysis::envelope_blocked();
+    analysis.findings = vec![RecognitionFinding::blocking_with_message(
+        RecognitionAspect::Envelope,
+        CIPHERED_PACK_MESSAGE.to_string(),
+    )];
+    analysis
+}
+
+/// The analysis of the DOCUMENTED archive (a zip carrying `story.json` at
+/// its root), read entry by entry straight from the zip.
+fn analyze_documented_archive(
+    archive_path: &Path,
+    archive_name: String,
+    fallback_title: &str,
+) -> Result<ArchiveCreationOutcome, AppError> {
     let Some(mut archive) = open_archive_bounded(archive_path) else {
         return Ok(ArchiveCreationOutcome {
             analysis: StructuredFolderAnalysis::envelope_blocked(),
@@ -126,11 +226,8 @@ pub fn analyze_structured_archive(archive_path: &Path) -> Result<ArchiveCreation
         }
     }
 
-    let analysis = analyze_structured_archive_components(
-        story_json.as_deref(),
-        &probes,
-        Some(&fallback_title),
-    );
+    let analysis =
+        analyze_structured_archive_components(story_json.as_deref(), &probes, Some(fallback_title));
 
     Ok(ArchiveCreationOutcome {
         analysis,
@@ -151,7 +248,8 @@ pub fn prepare_structured_archive_creation(
         return Err(PrepareFailure::bare(invalid_archive_path_error()));
     }
 
-    let outcome = analyze_structured_archive(archive_path).map_err(PrepareFailure::bare)?;
+    let (outcome, converted) =
+        analyze_picked_archive(archive_path).map_err(PrepareFailure::bare)?;
     let Some(creatable) = outcome.analysis.creatable.clone() else {
         return Err(PrepareFailure::bare(revalidation_error()));
     };
@@ -171,13 +269,49 @@ pub fn prepare_structured_archive_creation(
         )));
     }
 
+    // An archive that is not the documented one is first WRITTEN as it —
+    // one pass over the picked archive, into the staging area of the store
+    // that will retain it (the same volume, never the system's temporary
+    // folder: a pack can weigh gigabytes). From here on the documented
+    // archive is the only thing read, and the one retained at commit.
+    let documented = match &converted {
+        None => None,
+        Some(converted) => {
+            let (_, store_staging) =
+                ensure_source_archive_store(app_data_dir).map_err(PrepareFailure::bare)?;
+            let staging = tempfile::Builder::new()
+                .prefix("documented-")
+                .tempdir_in(&store_staging)
+                .map_err(|_| PrepareFailure::bare(archive_read_error("staging_dir")))?;
+            let path = staging.path().join("pack.zip");
+            converted
+                .write_documented_archive(archive_path, &path, &|done, total| {
+                    if total > 0 {
+                        let pct = (done as f32 / total as f32) * CONVERT_SEGMENT as f32;
+                        on_progress((pct.round() as u8).min(CONVERT_SEGMENT));
+                    }
+                })
+                .map_err(|_| PrepareFailure::bare(archive_read_error("conversion")))?;
+            Some((staging, path))
+        }
+    };
+    let reading_path = documented
+        .as_ref()
+        .map_or(archive_path, |(_, path)| path.as_path());
+    // Where the extraction starts on the progress scale.
+    let extract_from = if documented.is_some() {
+        CONVERT_SEGMENT
+    } else {
+        0
+    };
+
     // Bounded extraction of every DISTINCT retained basename into a
     // temporary directory: the promotion then reads REGULAR files exactly
     // like the folder flow. Basenames are sober by construction (the
     // domain never retains a non-sober one), so the join cannot traverse.
     let staging =
         tempfile::tempdir().map_err(|_| PrepareFailure::bare(archive_read_error("staging_dir")))?;
-    let Some(mut archive) = open_archive_bounded(archive_path) else {
+    let Some(mut archive) = open_archive_bounded(reading_path) else {
         return Err(PrepareFailure::bare(revalidation_error()));
     };
     let total_media = creatable
@@ -196,11 +330,12 @@ pub fn prepare_structured_archive_creation(
         std::fs::write(staging.path().join(&retained.basename), bytes)
             .map_err(|_| PrepareFailure::bare(archive_read_error("staging_write")))?;
         if total_media > 0 {
-            let pct =
-                ((extracted.len() as f32 / total_media as f32) * EXTRACT_SEGMENT as f32).round();
-            on_progress((pct as u8).min(EXTRACT_SEGMENT));
+            let span = (EXTRACT_SEGMENT - extract_from) as f32;
+            let pct = extract_from as f32 + (extracted.len() as f32 / total_media as f32) * span;
+            on_progress((pct.round() as u8).min(EXTRACT_SEGMENT));
         }
     }
+    drop(archive);
 
     let prepared = prepare_from_creatable(
         app_data_dir,
@@ -230,11 +365,18 @@ pub fn prepare_structured_archive_creation(
             }
         },
     )?;
-    // Retain the ORIGINAL `.zip` at commit: it carries the device-format
+    // Retain the pack archive at commit: it carries the device-format
     // `story.json` + assets the V3 send engine needs, which the canonical
     // import above discards. This is what lets "Envoyer vers la Lunii" send
-    // this story to a Lunii V3 without re-picking the file.
-    Ok(prepared.with_retained_source_archive(archive_path))
+    // this story to a Lunii V3 without re-picking the file. The ORIGINAL
+    // `.zip` when it is the documented archive; else the documented archive
+    // written from it above, whose staging folder lives until the commit.
+    Ok(match documented {
+        None => prepared.with_retained_source_archive(archive_path),
+        Some((documented_staging, path)) => {
+            prepared.with_documented_source_archive(documented_staging, path)
+        }
+    })
     // `staging` drops here — the promotion copied what it needed into the
     // content-addressed store.
 }
@@ -356,16 +498,24 @@ fn probe_archive_entry(archive: &mut zip::ZipArchive<std::fs::File>, basename: &
     }
 }
 
-/// The archive's stem — its sober basename minus a single trailing `.zip`
-/// (any ASCII case): the honest fallback title of a descriptor without
-/// one. The suffix match guarantees the last 4 chars are ASCII
-/// `[.][Zz][Ii][Pp]`, so the byte slice below cannot split a char.
+/// The extensions a pack archive is picked under, longest first: the zip
+/// and the 7z containers, and the `.pk` (`.plain.pk`) the tools that export
+/// a device pack in the clear name their zip with.
+pub(crate) const PACK_ARCHIVE_SUFFIXES: [&str; 4] = [".plain.pk", ".zip", ".7z", ".pk"];
+
+/// The archive's stem — its sober basename minus ONE trailing archive
+/// extension (any ASCII case): the honest fallback title of a pack that
+/// carries none. A suffix is ASCII, so cutting it off the end of the name
+/// cannot split a character.
 fn archive_stem(archive_name: &str) -> String {
-    if archive_name.to_lowercase().ends_with(".zip") && archive_name.len() > 4 {
-        archive_name[..archive_name.len() - 4].to_string()
-    } else {
-        archive_name.to_string()
-    }
+    let folded = archive_name.to_ascii_lowercase();
+    PACK_ARCHIVE_SUFFIXES
+        .iter()
+        .find(|suffix| folded.ends_with(*suffix) && archive_name.len() > suffix.len())
+        .map_or_else(
+            || archive_name.to_string(),
+            |suffix| archive_name[..archive_name.len() - suffix.len()].to_string(),
+        )
 }
 
 fn archive_name_unusable_error() -> AppError {
@@ -762,11 +912,11 @@ mod tests {
         };
         assert_eq!(
             message_of(crate::ipc::dto::ImportAspectDto::Envelope),
-            "Le descripteur story.json est présent et lisible."
+            "Le pack de l'archive est présent et lisible."
         );
         assert_eq!(
             message_of(crate::ipc::dto::ImportAspectDto::Title),
-            "Le titre a été complété ou normalisé à la création (titre absent du descripteur ou espaces ajustés)."
+            "Le titre a été complété ou normalisé à la création (titre absent du pack ou espaces ajustés)."
         );
         assert_eq!(
             message_of(crate::ipc::dto::ImportAspectDto::Media),
@@ -1427,6 +1577,379 @@ mod tests {
         let outcome = analyze_structured_archive(&zip_path).expect("analyze");
         let creatable = outcome.analysis.creatable.expect("creatable");
         assert_eq!(creatable.title, "Histoire du soir");
+    }
+
+    // ===== archives that are not the documented one =====
+
+    use crate::application::import_export::pack_archive::test_support::{
+        declare_size, device_entries, menu_pack, plain_export_entries, read_zip, scrambled,
+        write_7z, write_zip as write_entries, PACK_UUID,
+    };
+    use crate::domain::device::{transcode_pack, StudioStoryPack};
+    use crate::infrastructure::filesystem::resolve_source_archive_path;
+
+    fn app_data(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let app_data_dir = dir.path().join("appdata");
+        std::fs::create_dir_all(&app_data_dir).expect("appdata");
+        app_data_dir
+    }
+
+    /// The canonical structure of story `id`.
+    fn structure_of(handle: &DbHandle, id: &str) -> serde_json::Value {
+        let json: String = handle
+            .conn()
+            .query_row(
+                "SELECT structure_json FROM stories WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .expect("structure");
+        serde_json::from_str(&json).expect("json")
+    }
+
+    /// The destinations of the options of node `index`.
+    fn targets(structure: &serde_json::Value, index: usize) -> Vec<String> {
+        structure["nodes"][index]["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .map(|option| option["target"].as_str().expect("target").to_string())
+            .collect()
+    }
+
+    /// What is left in the staging area of the retained archives.
+    fn staging_residue(app_data_dir: &std::path::Path) -> usize {
+        std::fs::read_dir(app_data_dir.join("source-archives").join(".staging"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_pack_exported_in_the_clear_is_created_as_a_story_and_retained_as_the_documented_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_data_dir = app_data(&dir);
+        let pack = menu_pack();
+        let path = dir.path().join("Les Bestioles.29F4E954.plain.pk");
+        write_entries(&path, &plain_export_entries(&pack, Some("Les Bestioles")));
+        let picked_bytes = std::fs::read(&path).expect("picked archive");
+
+        // The analysis: a pack like any other — nothing to review.
+        let outcome = analyze_structured_archive(&path).expect("analyze");
+        assert_eq!(outcome.archive_name, "Les Bestioles.29F4E954.plain.pk");
+        assert_eq!(
+            outcome.analysis.quality,
+            crate::domain::import::RecognitionQuality::Clean
+        );
+        assert!(outcome.descriptor_checksum.is_some());
+
+        let mut handle = fresh_db();
+        let card =
+            accept_structured_archive_creation(&mut handle, &app_data_dir, &path).expect("accept");
+        assert_eq!(card.title, "Les Bestioles");
+        assert!(card.import_report.is_none(), "nothing to review");
+        assert!(card.sendable, "sendable from its retained archive");
+
+        // The story: one node per stage, the start node the pack itself,
+        // and the wheels of the pack as the options of its nodes.
+        let structure = structure_of(&handle, &card.id);
+        let nodes = structure["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 6);
+        assert_eq!(structure["startNodeId"], PACK_UUID);
+        let id = |index: usize| nodes[index]["id"].as_str().expect("id").to_string();
+        assert_eq!(
+            targets(&structure, 0),
+            vec![id(1)],
+            "the cover leads to the question"
+        );
+        assert_eq!(
+            targets(&structure, 1),
+            vec![id(2), id(3)],
+            "the question opens the wheel"
+        );
+        assert_eq!(targets(&structure, 2), vec![id(4)]);
+        assert_eq!(
+            targets(&structure, 4),
+            vec![id(2), id(3)],
+            "a story returns to the wheel"
+        );
+        assert_eq!(nodes[0]["label"], "Étape 1");
+        // Every stage's media is in the library.
+        assert!(nodes.iter().all(|node| node["audioAssetId"].is_string()));
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|node| node["imageAssetId"].is_string())
+                .count(),
+            3
+        );
+        let assets: i64 = handle
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE story_id = ?1",
+                [&card.id],
+                |r| r.get(0),
+            )
+            .expect("assets");
+        assert_eq!(assets, 9);
+        // The provenance names the archive that was picked.
+        let (source_format, source_name): (String, String) = handle
+            .conn()
+            .query_row(
+                "SELECT source_format, source_name FROM story_local_imports WHERE story_id = ?1",
+                [&card.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("provenance");
+        assert_eq!(source_format, "structured-archive");
+        assert_eq!(source_name, "Les Bestioles.29F4E954.plain.pk");
+
+        // What is retained is the DOCUMENTED archive of that pack: a zip
+        // with its descriptor, whose graph lays out as the same pack.
+        let retained = resolve_source_archive_path(&app_data_dir, &card.id);
+        let entries = read_zip(&retained);
+        assert_eq!(entries.len(), 10, "the descriptor and nine media");
+        let read: StudioStoryPack = serde_json::from_slice(&entries["story.json"]).expect("pack");
+        let laid_out = transcode_pack(&read).expect("transcode");
+        assert_eq!(laid_out.ni, pack.ni);
+        assert_eq!(laid_out.li, pack.li);
+        // Nothing is left behind, and the picked archive is untouched.
+        assert_eq!(staging_residue(&app_data_dir), 0);
+        assert_eq!(std::fs::read(&path).expect("picked archive"), picked_bytes);
+    }
+
+    #[test]
+    fn a_device_pack_in_the_clear_packed_as_7z_is_created_under_the_name_of_its_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_data_dir = app_data(&dir);
+        let pack = menu_pack();
+        let path = dir.path().join("Le pack du grenier.7z");
+        write_7z(
+            &path,
+            &device_entries(&pack, &format!("{PACK_UUID}/")),
+            true,
+        );
+
+        // The pack carries no title: the story takes the archive's name,
+        // and the review says so.
+        let outcome = analyze_structured_archive(&path).expect("analyze");
+        let ArchiveCreationAnalysisDto::Analyzed {
+            findings, quality, ..
+        } = ArchiveCreationAnalysisDto::analyzed(
+            &outcome.analysis,
+            outcome.archive_name.clone(),
+            "/chemin".into(),
+        )
+        else {
+            panic!("analyzed");
+        };
+        assert_eq!(quality, ImportQualityDto::Partial);
+        let title = findings
+            .iter()
+            .find(|finding| finding.aspect == ImportAspectDto::Title)
+            .expect("title finding");
+        assert_eq!(title.category, ImportCategoryDto::Ambiguous);
+        assert_eq!(
+            title.message,
+            "Le titre a été complété ou normalisé à la création (titre absent du pack ou espaces ajustés)."
+        );
+        let envelope = &findings[0];
+        assert_eq!(envelope.aspect, ImportAspectDto::Envelope);
+        assert_eq!(
+            envelope.message,
+            "Le pack de l'archive est présent et lisible."
+        );
+
+        let mut handle = fresh_db();
+        let progress = std::cell::RefCell::new(Vec::<u8>::new());
+        let prepared = prepare_structured_archive_creation(&app_data_dir, &path, &|pct| {
+            progress.borrow_mut().push(pct)
+        })
+        .expect("prepare");
+        let card =
+            commit_structured_creation(&mut handle, &app_data_dir, prepared).expect("commit");
+        assert_eq!(card.title, "Le pack du grenier");
+        assert!(card.sendable);
+        let structure = structure_of(&handle, &card.id);
+        assert_eq!(structure["nodes"].as_array().expect("nodes").len(), 6);
+        assert_eq!(structure["startNodeId"], PACK_UUID);
+        // The progress never goes back, from the conversion to the promotion.
+        let progress = progress.borrow();
+        assert!(!progress.is_empty());
+        assert!(progress.windows(2).all(|w| w[0] <= w[1]), "{progress:?}");
+        assert!(progress.iter().all(|pct| *pct <= 99));
+
+        let entries = read_zip(&resolve_source_archive_path(&app_data_dir, &card.id));
+        let read: StudioStoryPack = serde_json::from_slice(&entries["story.json"]).expect("pack");
+        assert_eq!(transcode_pack(&read).expect("transcode").ni, pack.ni);
+        assert_eq!(staging_residue(&app_data_dir), 0);
+    }
+
+    #[test]
+    fn a_pack_with_its_descriptor_packed_as_7z_is_created_like_its_zip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_data_dir = app_data(&dir);
+        let path = dir.path().join("Mon pack.7z");
+        write_7z(
+            &path,
+            &[
+                ("assets/cover.png".to_string(), png_bytes()),
+                ("assets/intro.mp3".to_string(), MP3_BYTES.to_vec()),
+                (
+                    "story.json".to_string(),
+                    CLEAN_STORY_JSON.as_bytes().to_vec(),
+                ),
+            ],
+            true,
+        );
+
+        let mut handle = fresh_db();
+        let card =
+            accept_structured_archive_creation(&mut handle, &app_data_dir, &path).expect("accept");
+        assert_eq!(card.title, "Le pack du smoke");
+        assert!(card.import_report.is_none());
+        let structure = structure_of(&handle, &card.id);
+        assert_eq!(structure["nodes"].as_array().expect("nodes").len(), 2);
+        assert!(structure["nodes"][0]["imageAssetId"].is_string());
+        assert!(structure["nodes"][0]["audioAssetId"].is_string());
+
+        // Retained as the zip the documented archive is: the descriptor
+        // verbatim, its media byte for byte.
+        let entries = read_zip(&resolve_source_archive_path(&app_data_dir, &card.id));
+        assert_eq!(entries["story.json"], CLEAN_STORY_JSON.as_bytes());
+        assert_eq!(entries["assets/cover.png"], png_bytes());
+        assert_eq!(entries["assets/intro.mp3"], MP3_BYTES);
+        assert_eq!(entries.len(), 3);
+    }
+
+    #[test]
+    fn a_ciphered_device_pack_blocks_with_its_reason_and_creates_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_data_dir = app_data(&dir);
+        let ciphered = scrambled(device_entries(&menu_pack(), &format!("{PACK_UUID}/")));
+        let zip_path = dir.path().join("pack-chiffre.zip");
+        write_entries(&zip_path, &ciphered);
+        let sevenz_path = dir.path().join("pack-chiffre.7z");
+        write_7z(&sevenz_path, &ciphered, true);
+
+        let mut handle = fresh_db();
+        for path in [&zip_path, &sevenz_path] {
+            let outcome = analyze_structured_archive(path).expect("analyze");
+            assert!(outcome.analysis.creatable.is_none());
+            assert!(outcome.descriptor_checksum.is_none());
+            let ArchiveCreationAnalysisDto::Analyzed {
+                findings,
+                quality,
+                state,
+                creatable_summary,
+                ..
+            } = ArchiveCreationAnalysisDto::analyzed(
+                &outcome.analysis,
+                outcome.archive_name.clone(),
+                "/chemin".into(),
+            )
+            else {
+                panic!("analyzed");
+            };
+            assert_eq!(quality, ImportQualityDto::Unusable);
+            assert_eq!(state, ImportStateDto::Blocked);
+            assert!(creatable_summary.is_none());
+            // ONE finding, which says what the archive is.
+            assert_eq!(
+                findings,
+                vec![ImportFindingDto {
+                    aspect: ImportAspectDto::Envelope,
+                    category: ImportCategoryDto::Blocking,
+                    message: "L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en clair.".into(),
+                }]
+            );
+
+            // The acceptance refuses it too, and leaves nothing behind.
+            let err = accept_structured_archive_creation(&mut handle, &app_data_dir, path)
+                .expect_err("refused");
+            assert_eq!(err.code, crate::domain::shared::AppErrorCode::ImportFailed);
+        }
+        let stories: i64 = handle
+            .conn()
+            .query_row("SELECT COUNT(*) FROM stories", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(stories, 0);
+        assert!(!app_data_dir.join("source-archives").exists());
+        assert!(!app_data_dir.join("node-media").exists());
+    }
+
+    #[test]
+    fn an_archive_whose_media_is_not_the_size_it_declares_creates_nothing_and_leaves_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_data_dir = app_data(&dir);
+        let path = dir.path().join("menteur.zip");
+        write_entries(&path, &device_entries(&menu_pack(), ""));
+        declare_size(&path, "sf/000/BBBB0001", 600);
+
+        // The review reads the pack as it declares itself; the creation
+        // then meets a media that is not the size it was judged on.
+        let outcome = analyze_structured_archive(&path).expect("analyze");
+        assert!(outcome.analysis.creatable.is_some());
+        let mut handle = fresh_db();
+        let err = accept_structured_archive_creation(&mut handle, &app_data_dir, &path)
+            .expect_err("refused");
+        assert_eq!(err.code, crate::domain::shared::AppErrorCode::ImportFailed);
+
+        let stories: i64 = handle
+            .conn()
+            .query_row("SELECT COUNT(*) FROM stories", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(stories, 0);
+        // The archive that was being written is gone with its folder, and
+        // nothing was retained.
+        assert_eq!(staging_residue(&app_data_dir), 0);
+        let retained = std::fs::read_dir(app_data_dir.join("source-archives"))
+            .expect("store")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != ".staging")
+            .count();
+        assert_eq!(retained, 0);
+        assert!(!app_data_dir.join("node-media").exists());
+    }
+
+    #[test]
+    fn an_archive_without_any_pack_blocks_on_its_envelope_whatever_its_container() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("photos.7z");
+        write_7z(&path, &[("photo.png".to_string(), png_bytes())], false);
+        let outcome = analyze_structured_archive(&path).expect("analyze");
+        let ArchiveCreationAnalysisDto::Analyzed { findings, .. } =
+            ArchiveCreationAnalysisDto::analyzed(
+                &outcome.analysis,
+                "photos.7z".into(),
+                "/c".into(),
+            )
+        else {
+            panic!("analyzed");
+        };
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].category, ImportCategoryDto::Blocking);
+        assert_eq!(
+            findings[0].message,
+            "L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair. Corrige l'archive puis relance l'analyse."
+        );
+    }
+
+    #[test]
+    fn the_fallback_title_drops_one_archive_extension_whatever_its_case() {
+        for (name, stem) in [
+            ("Histoire du soir.zip", "Histoire du soir"),
+            ("Histoire du soir.ZIP", "Histoire du soir"),
+            ("7+ Le pack.7z", "7+ Le pack"),
+            ("Les Bestioles.29F4E954.plain.pk", "Les Bestioles.29F4E954"),
+            ("Les Bestioles.PK", "Les Bestioles"),
+            ("Écoutons.7Z", "Écoutons"),
+            // One extension only, and never the whole name.
+            ("pack.zip.zip", "pack.zip"),
+            (".zip", ".zip"),
+            ("sans-extension", "sans-extension"),
+        ] {
+            assert_eq!(archive_stem(name), stem, "{name}");
+        }
     }
 }
 

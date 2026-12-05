@@ -5,6 +5,7 @@ pub mod drop_intent;
 pub mod export;
 pub mod import;
 pub mod os_open;
+pub(crate) mod pack_archive;
 pub mod rss_creation;
 pub mod structured_creation;
 pub mod web_episode_extraction;

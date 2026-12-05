@@ -392,16 +392,16 @@ describe("<CreateStoryDialog />", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("Choisir une archive de pack (.zip)… closes the dialog THEN hands over to the archive flow", async () => {
+  it("Choisir une archive de pack (.zip, .7z, .pk)… closes the dialog THEN hands over to the archive flow", async () => {
     const user = userEvent.setup();
     const onCreateFromArchiveRequest = vi.fn();
     const { onClose } = renderImportDialog({ onCreateFromArchiveRequest });
     expect(
-      screen.getByText("Une archive de pack au format communautaire"),
+      screen.getByText("Un pack communautaire, ou un pack d'appareil en clair"),
     ).toBeInTheDocument();
     await user.click(
       screen.getByRole("button", {
-        name: "Choisir une archive de pack (.zip)…",
+        name: "Choisir une archive de pack (.zip, .7z, .pk)…",
       }),
     );
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -422,7 +422,7 @@ describe("<CreateStoryDialog />", () => {
       isCreateFromArchiveUnavailable: true,
     });
     const archiveButton = screen.getByRole("button", {
-      name: "Choisir une archive de pack (.zip)…",
+      name: "Choisir une archive de pack (.zip, .7z, .pk)…",
     });
     expect(archiveButton).toHaveAttribute("aria-disabled", "true");
     await user.click(archiveButton);
@@ -434,7 +434,7 @@ describe("<CreateStoryDialog />", () => {
     renderImportDialog();
     expect(
       screen.queryByRole("button", {
-        name: "Choisir une archive de pack (.zip)…",
+        name: "Choisir une archive de pack (.zip, .7z, .pk)…",
       }),
     ).not.toBeInTheDocument();
   });

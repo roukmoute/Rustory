@@ -744,15 +744,16 @@ pub async fn accept_structured_creation(
     .map_err(|_| structured_creation::spawn_blocking_join_error())?
 }
 
-/// Name shown by the system dialog's filter for the structured-archive
-/// picker (the community `.zip` pack).
+/// Name shown by the system dialog's filter for the pack-archive picker
+/// (a zip or a 7z; `.pk` is the zip a pack exported in the clear is named).
 const ARCHIVE_DIALOG_FILTER_NAME: &str = "Archive de pack";
 
-/// Pick + analyze a structured archive for creation (phase 1). Bounded
-/// reads only, ZERO mutation, ZERO extraction; a user-cancelled dialog is
-/// the calm `cancelled` verdict; every archive-state problem (unreadable
-/// zip, descriptor absent / malformed, media missing…) is the typed
-/// verdict DTO. The returned `archivePath` exists ONLY to be passed back
+/// Pick + analyze a pack archive for creation (phase 1). Bounded reads
+/// only, ZERO mutation, ZERO extraction; a user-cancelled dialog is the
+/// calm `cancelled` verdict; every archive-state problem (unreadable
+/// archive, no pack in it, a ciphered device pack, descriptor malformed,
+/// media missing…) is the typed verdict DTO. The returned `archivePath`
+/// exists ONLY to be passed back
 /// to `accept_structured_archive_creation` — never rendered, persisted or
 /// logged (PII).
 #[tauri::command]
@@ -761,7 +762,10 @@ pub async fn analyze_structured_archive_for_creation(
 ) -> Result<ArchiveCreationAnalysisDto, AppError> {
     let (tx, mut rx) = async_runtime::channel::<Option<FilePath>>(1);
     file_dialog(&app)
-        .add_filter(ARCHIVE_DIALOG_FILTER_NAME, &["zip"])
+        .add_filter(
+            ARCHIVE_DIALOG_FILTER_NAME,
+            &import_export::drop_intent::PACK_ARCHIVE_EXTENSIONS,
+        )
         .pick_file(move |path| {
             let _ = tx.try_send(path);
         });

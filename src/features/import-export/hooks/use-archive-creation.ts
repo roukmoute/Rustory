@@ -47,7 +47,7 @@ export interface UseArchiveCreation {
   origin: ArchiveCreationOrigin;
   /** Phase of the current `failed` status — `null` outside `failed`. */
   failedPhase: ArchiveCreationFailedPhase | null;
-  /** Open the native FILE picker (owned by Rust, `.zip` filter) and
+  /** Open the native FILE picker (owned by Rust; `.zip`, `.7z`, `.pk`) and
    *  analyze the chosen archive. A cancelled dialog is a silent no-op. */
   pickAndAnalyze(): Promise<void>;
   /** Inject an ALREADY-SETTLED external verdict (drop / OS-open) into the

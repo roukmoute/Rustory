@@ -680,11 +680,11 @@ mod tests {
         };
         assert_eq!(
             message_of(crate::ipc::dto::ImportAspectDto::Envelope),
-            "Le descripteur story.json est présent et lisible."
+            "Le pack de l'archive est présent et lisible."
         );
         assert_eq!(
             message_of(crate::ipc::dto::ImportAspectDto::Title),
-            "Le titre a été complété ou normalisé à la création (titre absent du descripteur ou espaces ajustés)."
+            "Le titre a été complété ou normalisé à la création (titre absent du pack ou espaces ajustés)."
         );
         assert_eq!(
             message_of(crate::ipc::dto::ImportAspectDto::Structure),

@@ -1040,7 +1040,7 @@ fn an_archive_referencing_8193_media_blocks_on_their_number_and_names_the_limit_
                 {
                     "aspect": "envelope",
                     "category": "recognized",
-                    "message": "Le descripteur story.json est présent et lisible.",
+                    "message": "Le pack de l'archive est présent et lisible.",
                 },
                 {
                     "aspect": "title",

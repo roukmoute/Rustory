@@ -175,7 +175,7 @@ describe("CreateStoryDialog two-step flow", () => {
     for (const label of [
       "Choisir un fichier .rustory…",
       "Choisir un dossier…",
-      "Choisir une archive de pack (.zip)…",
+      "Choisir une archive de pack (.zip, .7z, .pk)…",
       "Démarrer depuis une source externe (RSS)",
     ]) {
       const button = screen.getByRole("button", { name: label });
@@ -275,7 +275,7 @@ describe("CreateStoryDialog two-step flow", () => {
     ).toEqual([
       "Choisir un fichier .rustory…",
       "Choisir un dossier…",
-      "Choisir une archive de pack (.zip)…",
+      "Choisir une archive de pack (.zip, .7z, .pk)…",
       "Démarrer depuis une source externe (RSS)",
       "Retour",
     ]);

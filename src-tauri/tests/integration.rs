@@ -18,6 +18,9 @@ mod story_choice_send;
 #[path = "integration/pack_asset_names.rs"]
 mod pack_asset_names;
 
+#[path = "integration/pack_archive_import.rs"]
+mod pack_archive_import;
+
 #[path = "integration/story_drafts_migration.rs"]
 mod story_drafts_migration;
 

@@ -418,9 +418,10 @@ export async function acceptStructuredCreation(
 }
 
 /**
- * Pick + analyze a structured ARCHIVE (the community `.zip` pack) for
- * creation (phase 1). Same discipline as the folder flow: transport
- * rejects, functional verdicts resolve, drift rejects.
+ * Pick + analyze a pack ARCHIVE (a zip or a 7z: the community pack, or a
+ * device pack in the clear) for creation (phase 1). Same discipline as the
+ * folder flow: transport rejects, functional verdicts resolve, drift
+ * rejects.
  */
 export async function analyzeStructuredArchiveForCreation(): Promise<ArchiveCreationAnalysis> {
   let raw: unknown;

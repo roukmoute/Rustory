@@ -174,7 +174,10 @@ const OFFICIAL_LOCAL_ARTIFACTS: &[LocalArtifactLine] = &[
     // library story is written back to this same artifact, media
     // included, so it can be shared with another library or another
     // pack tool. `format_version` is OUR reader-support revision — the
-    // foreign format declares none itself.
+    // foreign format declares none itself. Since 2026-12-05 the same
+    // creation also reads the pack in a 7z and the files of a device pack
+    // in the clear (zip or 7z): both are read AS this artifact, so they
+    // are no line of their own.
     LocalArtifactLine {
         kind: LocalArtifactKind::StructuredArchive,
         format_version: Some(1),

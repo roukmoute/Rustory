@@ -258,7 +258,7 @@ describe("isLibraryOverviewDto guard", () => {
               {
                 aspect: "envelope",
                 category: "recognized",
-                message: "Le descripteur story.json est présent et lisible.",
+                message: "Le pack de l'archive est présent et lisible.",
               },
               {
                 aspect: "media",
@@ -293,7 +293,7 @@ describe("isLibraryOverviewDto guard", () => {
               {
                 aspect: "envelope",
                 category: "recognized",
-                message: "Le descripteur story.json est présent et lisible.",
+                message: "Le pack de l'archive est présent et lisible.",
               },
               {
                 aspect: "media",

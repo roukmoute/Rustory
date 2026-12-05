@@ -27,7 +27,7 @@ const ARCHIVE_ANALYZED_CLEAN = {
     {
       aspect: "envelope" as const,
       category: "recognized" as const,
-      message: "Le descripteur story.json est présent et lisible.",
+      message: "Le pack de l'archive est présent et lisible.",
     },
     {
       aspect: "title" as const,
@@ -71,7 +71,7 @@ const ARCHIVE_ANALYZED_BLOCKED = {
       aspect: "envelope" as const,
       category: "blocking" as const,
       message:
-        "L'archive ne contient pas de descripteur story.json lisible. Corrige l'archive puis relance l'analyse.",
+        "L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair. Corrige l'archive puis relance l'analyse.",
     },
   ],
   archiveName: "casse.zip",

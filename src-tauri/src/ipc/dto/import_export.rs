@@ -1034,14 +1034,19 @@ impl ImportFindingDto {
     }
 
     /// The structured-ARCHIVE variant: same discriminants, the archive
-    /// per-pair FR copy ([`structured_archive_finding_message`]).
+    /// per-pair FR copy ([`structured_archive_finding_message`]) — unless
+    /// the finding carries a copy of its own, which then says what the
+    /// pair alone cannot (an archive that holds a CIPHERED device pack is
+    /// an envelope block like any other, with another reason).
     pub fn from_archive_domain(finding: &RecognitionFinding) -> Self {
         let aspect = aspect_dto(finding.aspect);
         let category = category_dto(finding.category);
         Self {
             aspect,
             category,
-            message: structured_archive_finding_message(aspect, category).to_string(),
+            message: finding.message.clone().unwrap_or_else(|| {
+                structured_archive_finding_message(aspect, category).to_string()
+            }),
         }
     }
 
@@ -1324,9 +1329,12 @@ pub fn structured_folder_finding_message(
 }
 
 /// The structured-ARCHIVE per-pair FR copy (frozen in
-/// `product-language.md#Structured-archive recognition copy`): the community
-/// pack's `story.json` descriptor wording, the `media` pairs that speak of
-/// presence — an archive is not a folder: its PACK references files that
+/// `product-language.md#Structured-archive recognition copy`): the PACK
+/// wording — an archive carries a pack either as a `story.json` descriptor
+/// or as the files of a device pack in the clear, and a copy that named
+/// only the first would lie about the second —, the `media` pairs that
+/// speak of presence — an archive is not a folder: its PACK references
+/// files that
 /// are, or are not, IN THE ARCHIVE —, the `media` ambiguity (never a size
 /// reason here) and the `mediaSize` and `mediaCount` pairs that name ITS
 /// bounds. Every other pair delegates to the shared table. Used by the
@@ -1340,15 +1348,15 @@ pub fn structured_archive_finding_message(
     use ImportAspectDto as A;
     use ImportCategoryDto as C;
     match (aspect, category) {
-        (A::Envelope, C::Recognized) => "Le descripteur story.json est présent et lisible.",
+        (A::Envelope, C::Recognized) => "Le pack de l'archive est présent et lisible.",
         (A::Envelope, C::Ambiguous | C::Missing | C::Blocking) => {
-            "L'archive ne contient pas de descripteur story.json lisible. Corrige l'archive puis relance l'analyse."
+            "L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair. Corrige l'archive puis relance l'analyse."
         }
         (A::Title, C::Ambiguous) => {
-            "Le titre a été complété ou normalisé à la création (titre absent du descripteur ou espaces ajustés)."
+            "Le titre a été complété ou normalisé à la création (titre absent du pack ou espaces ajustés)."
         }
         (A::Title, C::Missing | C::Blocking) => {
-            "Le titre du descripteur est manquant ou n'est pas valide. Corrige l'archive puis relance l'analyse."
+            "Le titre du pack est manquant ou n'est pas valide. Corrige l'archive puis relance l'analyse."
         }
         (A::Structure, C::Recognized) => {
             "La structure du pack est reconnue et convertie en histoire."
@@ -1357,7 +1365,7 @@ pub fn structured_archive_finding_message(
             "La structure du pack contient des références incomplètes ; l'histoire sera créée telle quelle et tu pourras corriger dans l'éditeur."
         }
         (A::Structure, C::Missing | C::Blocking) => {
-            "La structure du descripteur est incomplète ou incohérente. Corrige l'archive puis relance l'analyse."
+            "La structure du pack est incomplète ou incohérente. Corrige l'archive puis relance l'analyse."
         }
         (A::Media, C::Recognized) => {
             "Tous les fichiers audio et image référencés par le pack sont présents dans l'archive et reconnus."
@@ -1588,6 +1596,31 @@ impl ImportArtifactAnalysisDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_archive_finding_keeps_a_copy_of_its_own_and_else_takes_the_one_of_its_pair() {
+        let own = RecognitionFinding::blocking_with_message(
+            crate::domain::import::RecognitionAspect::Envelope,
+            "Une raison que la paire ne dit pas.".to_string(),
+        );
+        assert_eq!(
+            ImportFindingDto::from_archive_domain(&own),
+            ImportFindingDto {
+                aspect: ImportAspectDto::Envelope,
+                category: ImportCategoryDto::Blocking,
+                message: "Une raison que la paire ne dit pas.".into(),
+            }
+        );
+        let plain =
+            RecognitionFinding::blocking(crate::domain::import::RecognitionAspect::Envelope);
+        assert_eq!(
+            ImportFindingDto::from_archive_domain(&plain).message,
+            structured_archive_finding_message(
+                ImportAspectDto::Envelope,
+                ImportCategoryDto::Blocking
+            )
+        );
+    }
 
     #[test]
     fn export_story_dialog_input_accepts_canonical_camel_case_payload() {
@@ -2379,7 +2412,7 @@ mod tests {
         assert!(
             archive_import_findings_from_summary(LEGACY_ARCHIVE_SUMMARY)[0]
                 .message
-                .contains("descripteur")
+                .contains("pack de l'archive")
         );
     }
 

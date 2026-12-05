@@ -213,7 +213,7 @@ fn analyze_pending_intent_with(
             // (the accept round-trips it): a non-UTF-8 path cannot cross
             // verbatim and is refused at the boundary (the folder-drop
             // doctrine).
-            OsOpenIntent::Artifact(path) if super::drop_intent::is_zip_archive_path(&path) => {
+            OsOpenIntent::Artifact(path) if super::drop_intent::is_pack_archive_path(&path) => {
                 let Some(archive_path) = path.to_str().map(str::to_string) else {
                     let still_current = matches!(
                         state.peek(),
@@ -727,6 +727,37 @@ mod tests {
             other => panic!("expected an archive settlement, got {other:?}"),
         }
         // One-shot: the intent was consumed by the settlement.
+        assert!(state.peek().is_none());
+    }
+
+    /// An OS-opened 7z is a pack archive too — here the files of a device
+    /// pack in the clear, named after the archive.
+    #[test]
+    fn an_os_opened_7z_settles_as_an_archive_verdict() {
+        use crate::application::import_export::pack_archive::test_support::{
+            device_entries, menu_pack, write_7z,
+        };
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("Le pack du grenier.7z");
+        write_7z(&path, &device_entries(&menu_pack(), ""), true);
+
+        let state = OsOpenState::new();
+        assert!(state.offer(&[path.clone().into_os_string()], tmp.path()));
+        let dto = analyze_pending_intent(&state).expect("analyze");
+        match &dto {
+            OsOpenAnalysisDto::Archive {
+                archive_name,
+                archive_path,
+                creatable_summary,
+                ..
+            } => {
+                assert_eq!(archive_name, "Le pack du grenier.7z");
+                assert_eq!(archive_path, path.to_str().expect("utf-8"));
+                let summary = creatable_summary.as_ref().expect("creatable");
+                assert_eq!(summary.title, "Le pack du grenier");
+            }
+            other => panic!("expected an archive settlement, got {other:?}"),
+        }
         assert!(state.peek().is_none());
     }
 }

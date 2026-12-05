@@ -1353,7 +1353,7 @@ describe("<LibraryRoute />", () => {
         {
           aspect: "envelope",
           category: "recognized",
-          message: "Le descripteur story.json est présent et lisible.",
+          message: "Le pack de l'archive est présent et lisible.",
         },
       ],
       creatableSummary: {
@@ -1375,7 +1375,7 @@ describe("<LibraryRoute />", () => {
     await selectCreationStep(user, "import");
     await user.click(
       screen.getByRole("button", {
-        name: "Choisir une archive de pack (.zip)…",
+        name: "Choisir une archive de pack (.zip, .7z, .pk)…",
       }),
     );
 
@@ -1411,7 +1411,7 @@ describe("<LibraryRoute />", () => {
         {
           aspect: "envelope",
           category: "recognized",
-          message: "Le descripteur story.json est présent et lisible.",
+          message: "Le pack de l'archive est présent et lisible.",
         },
       ],
       creatableSummary: {
@@ -1460,7 +1460,7 @@ describe("<LibraryRoute />", () => {
         {
           aspect: "envelope",
           category: "recognized",
-          message: "Le descripteur story.json est présent et lisible.",
+          message: "Le pack de l'archive est présent et lisible.",
         },
       ],
       creatableSummary: {
@@ -1778,7 +1778,7 @@ describe("<LibraryRoute />", () => {
       ).toEqual([
         "Choisir un fichier .rustory…",
         "Choisir un dossier…",
-        "Choisir une archive de pack (.zip)…",
+        "Choisir une archive de pack (.zip, .7z, .pk)…",
         "Démarrer depuis une source externe (RSS)",
         "Retour",
       ]);

@@ -374,10 +374,11 @@ export function LibraryRoute(): React.JSX.Element {
     }
   }, [structuredCreationStatusKind, invalidate]);
 
-  // Structured-ARCHIVE creation flow (community .zip pack → new canonical
+  // Pack-ARCHIVE creation flow (a pack in a zip or a 7z — with its
+  // descriptor, or the files of a device pack in the clear → new canonical
   // story). USER-TRIGGERED from the creation dialog's archive entry
-  // ("Choisir une archive de pack (.zip)…"). Picker-only channel — the
-  // drop/os-open routing of archives is a separate extension.
+  // ("Choisir une archive de pack (.zip, .7z, .pk)…"). Picker-only channel
+  // — the drop/os-open routing of archives is a separate extension.
   const archiveCreation = useArchiveCreation();
   // The shareable-archive export of a library story. Strictly read-only on
   // the library: it never invalidates the overview, whatever its outcome.
@@ -766,7 +767,7 @@ export function LibraryRoute(): React.JSX.Element {
     // A fresh intent replaces a lingering calm limit.
     setOsOpenNotice(null);
     if (outcome.kind === "archive") {
-      // An OS-opened `.zip` lands in the archive-creation machine (the
+      // An OS-opened pack archive lands in the archive-creation machine (the
       // import machine already stepped aside inside the hook if it showed
       // an earlier OS-open surface). A commit in flight DECLINES the
       // injection: render the calm busy copy — the one-shot verdict

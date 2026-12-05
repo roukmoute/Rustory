@@ -452,7 +452,7 @@ export function CreateStoryDialog({
                   <Button
                     variant="secondary"
                     className="create-story-dialog__card"
-                    aria-label="Choisir une archive de pack (.zip)…"
+                    aria-label="Choisir une archive de pack (.zip, .7z, .pk)…"
                     onClick={() =>
                       handOver(
                         onCreateFromArchiveRequest,
@@ -470,8 +470,8 @@ export function CreateStoryDialog({
                         : undefined
                     }
                   >
-                    <strong>Choisir une archive de pack (.zip)…</strong>
-                    <span>Une archive de pack au format communautaire</span>
+                    <strong>Choisir une archive de pack (.zip, .7z, .pk)…</strong>
+                    <span>Un pack communautaire, ou un pack d'appareil en clair</span>
                   </Button>
                   {isCreateFromArchiveUnavailable && (
                     <p

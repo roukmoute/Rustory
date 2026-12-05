@@ -960,7 +960,7 @@ const ARCHIVE_FINDINGS_CLEAN = [
   {
     aspect: "envelope",
     category: "recognized",
-    message: "Le descripteur story.json est présent et lisible.",
+    message: "Le pack de l'archive est présent et lisible.",
   },
   {
     aspect: "title",
@@ -1009,7 +1009,7 @@ const ARCHIVE_ANALYZED_BLOCKED = {
     {
       aspect: "envelope",
       category: "blocking",
-      message: "L'archive ne contient pas de descripteur story.json lisible.",
+      message: "L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair.",
     },
   ],
   archiveName: "casse.zip",
@@ -1168,7 +1168,7 @@ describe("isArchiveCreationAnalysis", () => {
         {
           aspect: "structure",
           category: "blocking",
-          message: "La structure du descripteur est incomplète ou incohérente.",
+          message: "La structure du pack est incomplète ou incohérente.",
         },
         ARCHIVE_FINDINGS_CLEAN[3],
         ARCHIVE_FINDINGS_CLEAN[4],

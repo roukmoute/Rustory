@@ -435,8 +435,10 @@ export interface AcceptStructuredCreationInput {
 }
 
 /** Tagged outcome of `analyze_structured_archive_for_creation` — the
- *  folder verdict's exact shape with the archive identity fields (the
- *  community `.zip` pack: `story.json` + `assets/`). */
+ *  folder verdict's exact shape with the archive identity fields. The
+ *  archive is a pack in a zip or a 7z: the community pack (`story.json` +
+ *  `assets/`), or the files of a device pack in the clear. A device pack
+ *  whose tables are ciphered blocks on its envelope, with its own copy. */
 export type ArchiveCreationAnalysis =
   | {
       kind: "analyzed";

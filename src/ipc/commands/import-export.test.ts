@@ -617,7 +617,7 @@ const ARCHIVE_ANALYZED_SIZE_LEFT_OUT = {
     {
       aspect: "envelope",
       category: "recognized",
-      message: "Le descripteur story.json est présent et lisible.",
+      message: "Le pack de l'archive est présent et lisible.",
     },
     { aspect: "title", category: "recognized", message: "Titre valide." },
     {

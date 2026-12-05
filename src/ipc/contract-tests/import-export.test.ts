@@ -76,7 +76,7 @@ const ARCHIVE_OVER_ITS_MEDIA_COUNT = {
     {
       aspect: "envelope",
       category: "recognized",
-      message: "Le descripteur story.json est présent et lisible.",
+      message: "Le pack de l'archive est présent et lisible.",
     },
     {
       aspect: "title",

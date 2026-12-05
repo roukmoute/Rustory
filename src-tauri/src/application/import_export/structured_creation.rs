@@ -154,12 +154,29 @@ pub struct PreparedCreation {
     /// what [`compensate_structured_creation`] reclaims if the commit
     /// never lands.
     promoted: Vec<(String, String)>,
-    /// The ORIGINAL source `.zip` to retain (device-format `story.json` +
-    /// assets) so the story can later be sent to a Lunii V3 WITHOUT
-    /// re-picking the file. `Some` only for the structured-ARCHIVE flow —
-    /// the folder/rss/rustory flows carry no such archive (`None`), and the
+    /// The pack archive to retain (device-format `story.json` + assets) so
+    /// the story can later be sent to a Lunii V3 WITHOUT re-picking the
+    /// file. `Some` only for the structured-ARCHIVE flow — the
+    /// folder/rss/rustory flows carry no such archive (`None`), and the
     /// retention is a no-op for them.
-    source_archive_to_retain: Option<PathBuf>,
+    source_archive_to_retain: Option<SourceArchive>,
+}
+
+/// The pack archive a creation retains at commit.
+#[derive(Debug)]
+enum SourceArchive {
+    /// The `.zip` the user picked, left where it is: COPIED into the store.
+    Picked(PathBuf),
+    /// An archive WRITTEN for this creation inside the store's staging area
+    /// (a picked archive that is not the documented one): MOVED into place,
+    /// never copied a second time.
+    Written {
+        /// The folder that holds the archive — never read, held for its
+        /// drop: it is removed with this value, and the archive with it if
+        /// the creation was abandoned before the commit.
+        _staging: tempfile::TempDir,
+        path: PathBuf,
+    },
 }
 
 impl PreparedCreation {
@@ -167,7 +184,23 @@ impl PreparedCreation {
     /// becomes sendable to a Lunii V3 without re-picking the file. Only the
     /// structured-archive flow calls this.
     pub(crate) fn with_retained_source_archive(mut self, archive_path: &Path) -> Self {
-        self.source_archive_to_retain = Some(archive_path.to_path_buf());
+        self.source_archive_to_retain = Some(SourceArchive::Picked(archive_path.to_path_buf()));
+        self
+    }
+
+    /// Mark the documented archive WRITTEN from the picked one as the one
+    /// to retain: `archive_path` lives in `staging`, a folder of the
+    /// retained-archive store's staging area, which this value keeps alive
+    /// until the commit moved the archive into the store.
+    pub(crate) fn with_documented_source_archive(
+        mut self,
+        staging: tempfile::TempDir,
+        archive_path: PathBuf,
+    ) -> Self {
+        self.source_archive_to_retain = Some(SourceArchive::Written {
+            _staging: staging,
+            path: archive_path,
+        });
         self
     }
 }
@@ -539,27 +572,40 @@ pub fn commit_structured_creation(
         return Err(err);
     }
 
-    // The story is committed. If this creation carried a source `.zip`
+    // The story is committed. If this creation carried a pack archive
     // (structured-archive flow), retain it now so "Envoyer vers la Lunii"
-    // can send this story to a Lunii V3 later. BEST-EFFORT and DEGRADING:
-    // a retention failure (e.g. disk full) never undoes the successful
-    // import — the story is simply not V3-sendable (flag stays 0) until a
-    // re-import. On success the flag flips to 1 in its own small UPDATE.
+    // can send this story to a Lunii V3 later: the picked `.zip` is copied
+    // into the store, an archive written for this creation is moved there.
+    // BEST-EFFORT and DEGRADING: a retention failure (e.g. disk full) never
+    // undoes the successful import — the story is simply not V3-sendable
+    // (flag stays 0) until a re-import. On success the flag flips to 1 in
+    // its own small UPDATE.
     let mut sendable_archive = false;
-    if let Some(archive_path) = prepared.source_archive_to_retain.as_deref() {
-        if crate::infrastructure::filesystem::retain_source_archive(
-            app_data_dir,
-            &story_id,
-            archive_path,
-        )
-        .is_ok()
-        {
-            let updated = db.conn().execute(
-                "UPDATE story_local_imports SET source_archive_retained = 1 WHERE story_id = ?1",
-                rusqlite::params![&story_id],
-            );
-            sendable_archive = updated.is_ok();
+    let retained = match &prepared.source_archive_to_retain {
+        None => false,
+        Some(SourceArchive::Picked(archive_path)) => {
+            crate::infrastructure::filesystem::retain_source_archive(
+                app_data_dir,
+                &story_id,
+                archive_path,
+            )
+            .is_ok()
         }
+        Some(SourceArchive::Written { path, .. }) => {
+            crate::infrastructure::filesystem::adopt_staged_source_archive(
+                app_data_dir,
+                &story_id,
+                path,
+            )
+            .is_ok()
+        }
+    };
+    if retained {
+        let updated = db.conn().execute(
+            "UPDATE story_local_imports SET source_archive_retained = 1 WHERE story_id = ?1",
+            rusqlite::params![&story_id],
+        );
+        sendable_archive = updated.is_ok();
     }
 
     let import_report = (prepared.import_report)(&prepared.findings);
