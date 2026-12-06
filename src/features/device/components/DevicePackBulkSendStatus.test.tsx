@@ -99,6 +99,26 @@ describe("<DevicePackBulkSendStatus />", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it("carries no close button when the window that shows it is its reading", () => {
+    render(
+      <DevicePackBulkSendStatus
+        status={{
+          kind: "done",
+          total: 1,
+          sent: 1,
+          upToDate: 0,
+          failed: 0,
+          notSent: 0,
+          results: [{ kind: "sent", story: FIRST, packUuid: "p1" }],
+          stoppedBy: null,
+        }}
+        onStop={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("1 envoyée sur la Lunii")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
   it("counts apart the stories the device already held, each with its own chip", () => {
     renderStatus({
       kind: "done",

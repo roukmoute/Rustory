@@ -5497,13 +5497,249 @@ describe("<LibraryRoute />", () => {
     expect(within(details).getByText("La lune")).toBeInTheDocument();
     expect(within(details).queryByText("La mer")).not.toBeInTheDocument();
 
+    // Nothing failed: the batch carries no close button of its own, and
+    // closing the window is the reading of it — no result left waiting.
+    expect(
+      within(details).queryByRole("button", {
+        name: "Fermer le compte rendu de transfert",
+      }),
+    ).not.toBeInTheDocument();
+    closeTransferDetails();
+    expect(
+      screen.queryByText("Résultat du transfert disponible"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Voir le transfert" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the outcome of a batch in which a story failed until it is dismissed", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "s1", title: "Le soleil", sendable: true },
+        { id: "s2", title: "La lune", sendable: true },
+      ],
+    });
+    mockDevice.mockResolvedValue({
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    mockSendPack
+      .mockRejectedValueOnce({
+        code: "DEVICE_WRITE_FAILED",
+        message: "Envoi impossible: cette histoire n'a pas de son.",
+        userAction: "Ajoute un son à l'histoire puis réessaie.",
+        details: { source: "pack_invalid" },
+      })
+      .mockResolvedValueOnce({
+        packUuid: "abababab-abab-abab-abab-00000000000a",
+        imageCount: 1,
+        audioCount: 2,
+        deviceIdentifier: "11111111111111111111111111111111",
+      });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    await user.keyboard("{Control>}");
+    await user.click(screen.getByRole("button", { name: /la lune/i }));
+    await user.keyboard("{/Control}");
     await user.click(
-      within(details).getByRole("button", {
+      await screen.findByRole("button", {
+        name: "Ajouter 2 histoires à la Lunii",
+      }),
+    );
+    const details = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      await within(details).findByText(
+        "1 envoyée sur la Lunii, 1 en échec",
+      ),
+    ).toBeInTheDocument();
+
+    // A failure is not read by closing a window: the outcome stays one
+    // click away, with its own gesture to dismiss it.
+    closeTransferDetails();
+    expect(
+      screen.getByText("Résultat du transfert disponible"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Voir le transfert" }));
+    const reopened = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      within(reopened).getByText("1 envoyée sur la Lunii, 1 en échec"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(reopened).getByRole("button", {
         name: "Fermer le compte rendu de transfert",
       }),
     );
     expect(
-      within(details).getByText("Aucun transfert en cours."),
+      screen.queryByText("Résultat du transfert disponible"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("reads a story's send by closing the transfer details that showed it sent", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue({
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    mockSendPack.mockResolvedValue({
+      packUuid: "abababab-abab-abab-abab-00000000000a",
+      imageCount: 1,
+      audioCount: 2,
+      deviceIdentifier: "11111111111111111111111111111111",
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const send = within(bar).getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    const details = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      await within(details).findByText("Pack envoyé sur l'appareil."),
+    ).toBeInTheDocument();
+    // A send that went well carries no close button of its own: the cross
+    // is the only button of the window.
+    expect(
+      within(details)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Fermer les détails"]);
+
+    // Closing the window is the reading of the send: no result left
+    // waiting, and the next send is not held back.
+    closeTransferDetails();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Résultat du transfert disponible"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Voir le transfert" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(bar).queryByText(
+        "Consulte le résultat du transfert dans Détails.",
+      ),
+    ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+  });
+
+  it("reads a story's send by a click outside the transfer details", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue({
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    mockSendPack.mockResolvedValue({
+      packUuid: "abababab-abab-abab-abab-00000000000a",
+      imageCount: 1,
+      audioCount: 2,
+      deviceIdentifier: "11111111111111111111111111111111",
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const send = screen.getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    const details = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    await within(details).findByText("Pack envoyé sur l'appareil.");
+
+    giveDialogBox(details);
+    fireEvent.mouseDown(details, { clientX: 20, clientY: 20 });
+    fireEvent.click(details, { clientX: 20, clientY: 20 });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Résultat du transfert disponible"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps a failed send and its gestures when the transfer details are closed", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue({
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    mockSendPack.mockRejectedValue({
+      code: "DEVICE_WRITE_FAILED",
+      message: "Envoi impossible: l'appareil a refusé l'écriture.",
+      userAction: "Vérifie que l'appareil est bien connecté puis réessaie.",
+      details: { source: "write_rejected" },
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const send = screen.getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    const details = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      await within(details).findByText(
+        "Envoi impossible: l'appareil a refusé l'écriture.",
+      ),
+    ).toBeInTheDocument();
+
+    // A failure is not read by closing a window.
+    closeTransferDetails();
+    expect(
+      screen.getByText("Résultat du transfert disponible"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Voir le transfert" }));
+    expect(
+      within(
+        screen.getByRole("dialog", { name: "Détails du transfert" }),
+      ).getByText("Envoi impossible: l'appareil a refusé l'écriture."),
     ).toBeInTheDocument();
   });
 
@@ -5627,6 +5863,118 @@ describe("<LibraryRoute />", () => {
     expect(screen.getAllByRole("dialog")).toEqual([panel]);
     expect(
       await within(panel).findByRole("progressbar"),
+    ).toBeInTheDocument();
+  });
+
+  it("reads a story's send by closing the selection details that followed it", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue({
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    });
+    // The device lists the pack once it is sent: the panel keeps a `sent`
+    // terminal only for a device that holds the pack.
+    mockDeviceLibrary.mockResolvedValue({
+      ...readableTwo,
+      stories: [
+        ...readableTwo.stories,
+        {
+          ...readableTwo.stories[0],
+          uuid: "abababab-abab-abab-abab-00000000000a",
+          shortId: "0000000A",
+        },
+      ],
+    });
+    mockSendPack.mockResolvedValue({
+      packUuid: "abababab-abab-abab-abab-00000000000a",
+      imageCount: 1,
+      audioCount: 2,
+      deviceIdentifier: supportedV3.deviceIdentifier,
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const panel = openDetails();
+    const send = within(panel).getByRole("button", {
+      name: /envoyer vers la lunii/i,
+    });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    expect(
+      await within(panel).findByText("Pack envoyé sur l'appareil."),
+    ).toBeInTheDocument();
+    // Inside the decision panel the report keeps its own gesture: it brings
+    // the panel back to the story's state without closing the window.
+    expect(
+      within(panel).getByRole("button", {
+        name: "Fermer le compte rendu d'envoi",
+      }),
+    ).toBeInTheDocument();
+
+    // Closing the window that showed the send is the reading of it.
+    await user.click(
+      within(panel).getByRole("button", { name: "Fermer les détails" }),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Résultat du transfert disponible"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Consulte le résultat du transfert dans Détails."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps a failed send when the selection details that followed it are closed", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue({
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    mockSendPack.mockRejectedValue({
+      code: "DEVICE_WRITE_FAILED",
+      message: "Envoi impossible: l'appareil a refusé l'écriture.",
+      userAction: "Vérifie que l'appareil est bien connecté puis réessaie.",
+      details: { source: "write_rejected" },
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const panel = openDetails();
+    const send = within(panel).getByRole("button", {
+      name: /envoyer vers la lunii/i,
+    });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    expect(
+      await within(panel).findByText(
+        "Envoi impossible: l'appareil a refusé l'écriture.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(panel).getByRole("button", { name: "Fermer les détails" }),
+    );
+    expect(
+      screen.getByText("Résultat du transfert disponible"),
     ).toBeInTheDocument();
   });
 
@@ -7271,92 +7619,123 @@ describe("<LibraryRoute />", () => {
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
   });
 
-  it.each(["verified", "error"] as const)(
-    "dismisses the %s native transfer report independently of selection",
-    async (terminal) => {
-      const user = userEvent.setup();
-      mockGet.mockResolvedValue({
-        stories: [{ id: "s1", title: "Le soleil", transferable: true }],
-      });
-      mockDevice.mockResolvedValue(writableOrigine);
-      mockStoryValidation.mockResolvedValue(presumedTransferableValidation);
-      renderLibrary();
-      await user.click(
-        await screen.findByRole("button", { name: "Le soleil" }),
-      );
-      const send = screen.getByRole("button", { name: "Ajouter à la Lunii" });
-      await waitFor(() =>
-        expect(send).not.toHaveAttribute("aria-disabled", "true"),
-      );
-      if (terminal === "verified") {
-        mockReadTransfer.mockResolvedValue({
-          kind: "verified",
-          story: { id: "s1", title: "Le soleil" },
-          deviceIdentifier: writableOrigine.deviceIdentifier,
-          summary: {
-            changed: "« Le soleil » est maintenant sur la Lunii.",
-            unchanged: "Les autres histoires sont inchangées.",
-          },
-        });
-      } else {
-        mockStartTransfer.mockRejectedValue({
-          code: "TRANSFER_FAILED",
-          message: "Le transfert n'a pas pu démarrer.",
-          userAction: "Vérifie la connexion puis réessaie.",
-          details: null,
-        });
-      }
-      await user.click(send);
-      await screen.findByText("Résultat du transfert disponible");
-      // The send opened its details; closing them and clearing the
-      // selection leaves the report one click away.
-      closeTransferDetails();
-      await user.click(
-        screen.getByRole("button", { name: "Effacer la sélection" }),
-      );
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-      await user.click(
-        screen.getByRole("button", { name: "Voir le transfert" }),
-      );
-      const report = screen.getByRole("dialog", {
-        name: "Détails du transfert",
-      });
-      expect(report).toHaveTextContent(
-        terminal === "verified"
-          ? "« Le soleil » est maintenant sur la Lunii."
-          : "Le transfert n'a pas pu démarrer.",
-      );
-      await user.click(
-        within(report).getByRole("button", {
-          name: "Fermer le compte rendu de transfert",
-        }),
-      );
-      await waitFor(() =>
-        expect(mockDiscardTransferOutcome).toHaveBeenCalledWith({
-          storyId: "s1",
-        }),
-      );
-      expect(
-        screen.queryByText("Résultat du transfert disponible"),
-      ).not.toBeInTheDocument();
-      expect(
-        within(report).getByText("Aucun transfert en cours."),
-      ).toBeInTheDocument();
-      // Nothing left to act on: the cross is the dialog's only button.
-      expect(
-        within(report)
-          .getAllByRole("button")
-          .map((button) => button.getAttribute("aria-label")),
-      ).toEqual(["Fermer les détails"]);
-      await user.click(
-        within(report).getByRole("button", { name: "Fermer les détails" }),
-      );
-      expect(
-        screen.getByRole("button", { name: /^Le soleil/ }),
-      ).toHaveAttribute("aria-pressed", "false");
-      expect(mockStartTransfer).toHaveBeenCalledTimes(1);
-    },
-  );
+  it("reads a verified native transfer by closing the details that showed it", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", transferable: true }],
+    });
+    mockDevice.mockResolvedValue(writableOrigine);
+    mockStoryValidation.mockResolvedValue(presumedTransferableValidation);
+    renderLibrary();
+    await user.click(await screen.findByRole("button", { name: "Le soleil" }));
+    const send = screen.getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    mockReadTransfer.mockResolvedValue({
+      kind: "verified",
+      story: { id: "s1", title: "Le soleil" },
+      deviceIdentifier: writableOrigine.deviceIdentifier,
+      summary: {
+        changed: "« Le soleil » est maintenant sur la Lunii.",
+        unchanged: "Les autres histoires sont inchangées.",
+      },
+    });
+    await user.click(send);
+    await screen.findByText("Résultat du transfert disponible");
+    const report = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(report).toHaveTextContent(
+      "« Le soleil » est maintenant sur la Lunii.",
+    );
+    // A transfer that went well carries no close button of its own.
+    expect(
+      within(report)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Fermer les détails"]);
+
+    closeTransferDetails();
+    // Read: the remembered outcome is purged, nothing is left waiting.
+    await waitFor(() =>
+      expect(mockDiscardTransferOutcome).toHaveBeenCalledWith({
+        storyId: "s1",
+      }),
+    );
+    expect(
+      screen.queryByText("Résultat du transfert disponible"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Voir le transfert" }),
+    ).not.toBeInTheDocument();
+    expect(mockStartTransfer).toHaveBeenCalledTimes(1);
+  });
+
+  it("dismisses a native transfer that could not start independently of selection", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", transferable: true }],
+    });
+    mockDevice.mockResolvedValue(writableOrigine);
+    mockStoryValidation.mockResolvedValue(presumedTransferableValidation);
+    renderLibrary();
+    await user.click(await screen.findByRole("button", { name: "Le soleil" }));
+    const send = screen.getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    mockStartTransfer.mockRejectedValue({
+      code: "TRANSFER_FAILED",
+      message: "Le transfert n'a pas pu démarrer.",
+      userAction: "Vérifie la connexion puis réessaie.",
+      details: null,
+    });
+    await user.click(send);
+    await screen.findByText("Résultat du transfert disponible");
+    // The send opened its details; a failure is not read by closing them:
+    // closing them and clearing the selection leaves the report one click
+    // away.
+    closeTransferDetails();
+    await user.click(
+      screen.getByRole("button", { name: "Effacer la sélection" }),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Voir le transfert" }));
+    const report = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(report).toHaveTextContent("Le transfert n'a pas pu démarrer.");
+    await user.click(
+      within(report).getByRole("button", {
+        name: "Fermer le compte rendu de transfert",
+      }),
+    );
+    await waitFor(() =>
+      expect(mockDiscardTransferOutcome).toHaveBeenCalledWith({
+        storyId: "s1",
+      }),
+    );
+    expect(
+      screen.queryByText("Résultat du transfert disponible"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(report).getByText("Aucun transfert en cours."),
+    ).toBeInTheDocument();
+    // Nothing left to act on: the cross is the dialog's only button.
+    expect(
+      within(report)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Fermer les détails"]);
+    await user.click(
+      within(report).getByRole("button", { name: "Fermer les détails" }),
+    );
+    expect(
+      screen.getByRole("button", { name: /^Le soleil/ }),
+    ).toHaveAttribute("aria-pressed", "false");
+    expect(mockStartTransfer).toHaveBeenCalledTimes(1);
+  });
 
   // --- Durable transfer memory: re-hydration / relaunch / abandon ---
 

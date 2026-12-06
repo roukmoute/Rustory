@@ -16,8 +16,10 @@ export interface DevicePackBulkSendStatusProps {
   deviceFamily?: SupportedFamilyDto | null;
   /** Stop once the story in progress is settled. */
   onStop: () => void;
-  /** Dismiss the settled batch (`Fermer le compte rendu de transfert`). */
-  onDismiss: () => void;
+  /** Dismiss the settled batch (`Fermer le compte rendu de transfert`).
+   *  Absent when closing the window that shows the batch is its reading: a
+   *  batch that left nothing to look into. */
+  onDismiss?: () => void;
 }
 
 /** `sur la Lunii` for a Lunii, `sur l'appareil` for another family. */
@@ -104,9 +106,11 @@ export function DevicePackBulkSendStatus({
           <ResultRow key={result.story.id} result={result} />
         ))}
       </ul>
-      <Button variant="quiet" onClick={onDismiss}>
-        Fermer le compte rendu de transfert
-      </Button>
+      {onDismiss ? (
+        <Button variant="quiet" onClick={onDismiss}>
+          Fermer le compte rendu de transfert
+        </Button>
+      ) : null}
     </div>
   );
 }

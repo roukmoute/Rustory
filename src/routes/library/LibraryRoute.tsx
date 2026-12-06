@@ -1638,7 +1638,35 @@ export function LibraryRoute(): React.JSX.Element {
     deviceBulkDelete.status.kind === "deleting";
   const deviceMutationInFlight =
     otherDeviceMutationInFlight || deviceReorder.status.kind === "saving";
-  const closeDetails = (): void => setDetailsOpen(false);
+  // A send that settled as a SUCCESS leaves nothing to decide: closing the
+  // window that shows it is the reading of it — no result left waiting, no
+  // send held back until a second gesture. A failure keeps its own gestures
+  // (`Relancer`, `Abandonner`, `Fermer le compte rendu de transfert`), and a
+  // send in flight is never touched: closing a window never ends a job.
+  const bulkSendSettledWell =
+    devicePackBulkSend.status.kind === "done" &&
+    devicePackBulkSend.status.failed === 0 &&
+    devicePackBulkSend.status.notSent === 0;
+  const closeOperationDetails = (): void => {
+    if (operationDetails === "transfer") {
+      if (storyTransfer.state.kind === "verified") storyTransfer.dismiss();
+      if (devicePackSend.status.kind === "sent") devicePackSend.dismissStatus();
+      if (bulkSendSettledWell) devicePackBulkSend.dismiss();
+    }
+    setOperationDetails(null);
+  };
+  const closeDetails = (): void => {
+    // The selection details follow the send of their one story.
+    if (
+      activeSection !== "device" &&
+      (panelTransferView.kind === "sent" ||
+        panelTransferView.kind === "upToDate" ||
+        panelTransferView.kind === "verified")
+    ) {
+      handleDismissTransfer();
+    }
+    setDetailsOpen(false);
+  };
 
   // Operation views follow the hook's original target, independent of selection
   // and of the device currently plugged in. Closing UI never dismisses a job.
@@ -2424,7 +2452,7 @@ export function LibraryRoute(): React.JSX.Element {
               : "Détails de la copie"
           }
           closeLabel="Fermer les détails"
-          onClose={() => setOperationDetails(null)}
+          onClose={closeOperationDetails}
         >
           {operationDetails === "transfer" ? (
             <>
@@ -2439,8 +2467,9 @@ export function LibraryRoute(): React.JSX.Element {
                     }
                     onDismissTransfer={storyTransfer.dismiss}
                   />
-                  {(trackedTransferView.kind === "verified" ||
-                    trackedTransferView.kind === "error") && (
+                  {/* A success is read by closing the window; a transport
+                      failure is dismissed by its own gesture. */}
+                  {trackedTransferView.kind === "error" && (
                     <Button variant="quiet" onClick={storyTransfer.dismiss}>
                       Fermer le compte rendu de transfert
                     </Button>
@@ -2455,14 +2484,21 @@ export function LibraryRoute(): React.JSX.Element {
                   onRetryTransfer={
                     sendableDeviceId ? retryTrackedArchive : undefined
                   }
-                  onDismissTransfer={devicePackSend.dismissStatus}
+                  onDismissTransfer={
+                    trackedArchiveView.kind === "sent" ||
+                    trackedArchiveView.kind === "upToDate"
+                      ? undefined
+                      : devicePackSend.dismissStatus
+                  }
                 />
               )}
               <DevicePackBulkSendStatusPanel
                 status={devicePackBulkSend.status}
                 deviceFamily={deviceFamily}
                 onStop={devicePackBulkSend.requestStop}
-                onDismiss={devicePackBulkSend.dismiss}
+                onDismiss={
+                  bulkSendSettledWell ? undefined : devicePackBulkSend.dismiss
+                }
               />
               {!trackedTransferView &&
                 !trackedArchiveView &&
