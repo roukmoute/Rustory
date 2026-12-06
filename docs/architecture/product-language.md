@@ -791,7 +791,9 @@ flow's defensive rendering, but only the RSS flow ever emits it.
   `Fermer la fenêtre` on any other dialog. The name is the cross's tooltip and
   accessible name, never a text button inside the dialog. A bare `Fermer` stays
   the word of the notices and reports a dialog shows, which it dismisses
-  without closing the dialog.
+  without closing the dialog. A send that went well is the exception in
+  `Détails du transfert`: it carries no `Fermer` — closing the window reads
+  it.
 - `Reprendre` opens the existing story editor. It does not imply an unsaved draft.
 - `Affichage en cartes` / `Affichage en liste` change presentation only.
 - `Catalogue officiel` names the catalogue maintenance panel in `Aide et réglages`,

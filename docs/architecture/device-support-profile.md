@@ -819,7 +819,9 @@ device byte — when ALL of this holds, checked at the moment of the send:
    the files of the remembered manifest — same paths, same sizes
    (`DeviceV3PackWriter::holds_pack`: names and sizes only, no file content is
    read; a link or a special file in the folder is never followed and answers
-   "not held").
+   "not held"; the files an operating system drops in a folder it browsed —
+   macOS `._<name>` and `.DS_Store`, Windows `Thumbs.db` and `desktop.ini` —
+   are not counted: the device ignores them).
 
 Anything else and the send goes ahead: the story changed, the device lost or
 gained a file, the pack was delisted, it is another device, the story was
@@ -827,11 +829,17 @@ sent before sends were remembered, or the local record cannot be read (a
 record that cannot be read is a record that is not there — the send never
 fails, and never skips, on a broken local store).
 
-The device inventory stamps a pack `upToDate` from the first two facts (the
-remembered fingerprint equals the story's fingerprint now) and the presence
-of its payload folder; the library uses the stamp to withhold the send
-before the click (see [ui-states.md](./ui-states.md)). The stamp is a hint
-for the screen; the send's own check is the authority.
+The device inventory stamps a pack `upToDate` on the SAME three facts
+(`application::device::send_record::packs_held_as_sent`): the library uses
+the stamp to withhold the send before the click (see
+[ui-states.md](./ui-states.md)), so the stamp must never say more than the
+send would. A pack the device lost a file of, whose file changed size, that
+gained a file or that another tool rewrote is NOT stamped: the story is
+offered for sending, and the send puts it back. The stamp costs one
+directory walk per pack sent from this library and unchanged since (names
+and sizes only), run after the library read and off the async runtime; a
+walk that cannot run stamps nothing. The send's own check stays the
+authority at the moment of the write.
 
 `SEND_PIPELINE_VERSION` is part of every fingerprint. It MUST be bumped
 whenever the same source would be written differently (graph transcoding,

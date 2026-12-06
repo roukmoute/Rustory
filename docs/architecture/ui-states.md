@@ -264,9 +264,21 @@ progress/results visible independently of selection and screen.
   for a batch wherever it starts. A single story sent from `Détails de la
   sélection` stays followed there, where its transfer already shows; a batch
   started from them replaces them with `Détails du transfert`, never stacked.
-  Closing the transfer details stops nothing: the operation notice and `Voir
-  le transfert` stay. A gesture that starts no send opens nothing, and so does
-  a selection.
+  Closing the transfer details stops nothing: while the send runs, the
+  operation notice and `Voir le transfert` stay. A gesture that starts no send
+  opens nothing, and so does a selection.
+- Closing the window that shows a send which settled as a SUCCESS is the
+  reading of it: the report is dismissed with the window (cross, click
+  outside or `Échap`), no `Résultat du transfert disponible` is left waiting
+  and the next send is not held back. It holds for `Détails du transfert` —
+  a story `envoyée sur la Lunii` or `déjà à jour`, a `transférée et vérifiée`
+  transfer, a batch in which nothing failed and nothing was left unsent — and
+  for `Détails de la sélection` when they show the send of their one story.
+  In `Détails du transfert` such a report carries no close button of its own.
+  A send that did NOT go well is never read by closing a window: it stays
+  one click away with its own gestures (`Relancer`, `Abandonner`,
+  `Réessayer`, `Fermer le compte rendu de transfert`), and so does a batch
+  in which a story failed or was not sent.
 - Switching between `/library`, `/drafts` and `/device` keeps their shared route controller
   and operation hooks mounted. It preserves both independent selections and
   their existing pruning rules; browser Back/Forward restores the matching screen.
@@ -772,7 +784,7 @@ cannot tell a selection gap from a missing device apart):
 | loading | The preview read is in flight | `ProgressIndicator` (calm) + `Comparaison en cours…` |
 | ready — new | The selected story's pack is NOT on the device (no device pack is tied to the story, or none of the packs tied to it is in the inventory) | `Nouvelle sur l'appareil` chip + `Cette histoire serait ajoutée à l'appareil.` + the unchanged-count line |
 | ready — replace | The selected story's pack IS on the device (a pack tied to the story is in the inventory) and the story changed since it was sent there — or it is not known to be the same | `Déjà présente sur l'appareil` chip + `Déjà présente sur l'appareil — un envoi la remplacerait.` + the unchanged-count line |
-| ready — up to date | The selected story's pack IS on the device AND the device inventory stamps it `upToDate`: unchanged since its send to this very device, payload folder present | `À jour sur l'appareil` chip + `Déjà à jour sur l'appareil — un envoi n'y changerait rien.` + `Pour la renvoyer quand même, supprime-la d'abord de l'appareil.` + the unchanged-count line. The send CTA is disabled with `Envoi inutile: déjà à jour sur la Lunii` |
+| ready — up to date | The selected story's pack IS on the device AND the device inventory stamps it `upToDate`: unchanged since its send to this very device, and still there file for file | `À jour sur l'appareil` chip + `Déjà à jour sur l'appareil — un envoi n'y changerait rien.` + `Pour la renvoyer quand même, supprime-la d'abord de l'appareil.` + the unchanged-count line. The send CTA is disabled with `Envoi inutile: déjà à jour sur la Lunii` |
 | device changed during comparison | A readable device WAS detected, but the authoritative re-read no longer resolves to it (unplugged / swapped, or the `ready` payload's identifiers don't match the request) | Recoverable `role="alert"` — `L'appareil a changé pendant la comparaison.` + next gesture + a `Réessayer` CTA. NOT the "branche une Lunii" hint, which would contradict the just-detected device. |
 | error | The preview read failed (FS error, timeout, local store unavailable, selected story vanished) | In-context message (cause + impact + next gesture), `role="alert"` + `Réessayer`, **never a toast**. The local library and the device inventory stay intact. |
 
@@ -1138,13 +1150,16 @@ twice and independently (see
 [device-support-profile.md#A story the device already holds is not sent again](./device-support-profile.md)):
 
 - BEFORE the click, the device inventory stamps each of its packs `upToDate`
-  when the local story it was sent from is unchanged since. The library then
-  withholds the send of that story (`Envoi inutile: déjà à jour sur la
-  Lunii`), the comparison reads `À jour sur l'appareil`, and a batch leaves
-  the story out.
-- AT the send, `send_pack_to_device` re-decides from the device itself — it
-  also checks that the device still holds every file the remembered send
-  wrote — and answers `alreadyUpToDate: true` without a single device write.
+  when the local story it was sent from is unchanged since AND the device
+  still holds every file the remembered send wrote (same names, same sizes).
+  The library then withholds the send of that story (`Envoi inutile: déjà à
+  jour sur la Lunii`), the comparison reads `À jour sur l'appareil`, and a
+  batch leaves the story out. A pack the device lost a file of, or that
+  something else rewrote, is not stamped: its story is offered for sending,
+  as a replacement.
+- AT the send, `send_pack_to_device` re-decides from the device itself, on
+  the same facts, and answers `alreadyUpToDate: true` without a single
+  device write.
   The transfer status then reads `déjà à jour sur la Lunii` / `Rien à
   renvoyer : l'appareil a déjà cette histoire telle qu'elle est.`, never the
   words of a transfer that happened.
@@ -1167,7 +1182,7 @@ clicked): it is the order the new stories take on the device.
 | --- | --- |
 | Before the click | The label names the count. `{n}` leaves out the stories the device already holds as they are. Under the bar, only when it applies: `{j} déjà à jour sur la Lunii, elles ne seront pas renvoyées` (nothing to send), `{k} déjà sur la Lunii, elles seront remplacées` (on the device but changed since — the update-without-a-modal rule above, said for a batch) and `{m} ne peuvent pas être envoyées` (selected stories that cannot become a pack are left out — their own reason stays on their card). No story sendable: the action is disabled with `Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée`. Every sendable story already on the device as it is: disabled with `Envoi inutile: les histoires sélectionnées sont déjà à jour sur la Lunii`. A device that takes one story at a time (writable V1/V2): disabled with `Envoi indisponible: sélection multiple`. No device: the device's own reason. The `Détails de la sélection` dialog shows the SAME gate: its send CTA starts the batch, or carries the batch's reason — never a `sélection multiple` beside a bar that offers to send them all. |
 | While it runs | `Détails du transfert` opens with the gesture that starts the batch. The operation notice reads `Envoi en cours… {done} / {total}`; `Voir le transfert` reopens `Détails du transfert`, which shows the batch's bar, the story in progress with its percent, and `Arrêter après cette histoire` — the send in flight is NEVER interrupted, the next stories are simply not started. Every other device action is gated like during a single send. |
-| When it settled | `Résultat du transfert disponible`; the details show ONE line — `{n} envoyées sur la Lunii`, followed by `, {j} déjà à jour`, `, {m} en échec` and `, {k} non envoyées` when they apply — then each story with `envoyée`, `déjà à jour` (Rust found the device already holding it at the moment of the send: nothing was written, and the batch went on), `échec` (and the refusal Rust worded, verbatim) or `non envoyée`. `Fermer le compte rendu de transfert` dismisses it. The device and its inventory are re-read ONCE, when the batch settled; the `Sur la Lunii` stamps follow. |
+| When it settled | `Résultat du transfert disponible`; the details show ONE line — `{n} envoyées sur la Lunii`, followed by `, {j} déjà à jour`, `, {m} en échec` and `, {k} non envoyées` when they apply — then each story with `envoyée`, `déjà à jour` (Rust found the device already holding it at the moment of the send: nothing was written, and the batch went on), `échec` (and the refusal Rust worded, verbatim) or `non envoyée`. A batch in which nothing failed and nothing was left unsent is dismissed by closing the window that shows it; otherwise `Fermer le compte rendu de transfert` dismisses it. The device and its inventory are re-read ONCE, when the batch settled; the `Sur la Lunii` stamps follow. |
 
 One story's own refusal (no audio, a media that cannot be converted, not
 enough room for THAT story) never aborts the batch: the next story is sent.
