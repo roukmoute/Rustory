@@ -27,6 +27,7 @@ import {
   analyzeArtifactForImport,
   analyzeDropRequest,
   analyzeOsOpenRequest,
+  analyzeStructuredArchiveAt,
   analyzeStructuredArchiveForCreation,
   analyzeStructuredFolderForCreation,
   discardDropRequest,
@@ -345,7 +346,7 @@ describe("analyzeOsOpenRequest", () => {
     const limit = {
       kind: "multipleFiles",
       message:
-        "Rustory ouvre un fichier à la fois. Rouvre chaque fichier séparément.",
+        "Rustory ouvre plusieurs fichiers ensemble seulement si ce sont tous des archives de pack. Rouvre les autres fichiers un par un.",
     };
     vi.mocked(invoke).mockResolvedValueOnce(limit);
     expect(await analyzeOsOpenRequest()).toEqual(limit);
@@ -433,7 +434,7 @@ describe("analyzeDropRequest", () => {
     const limit = {
       kind: "multipleItems",
       message:
-        "Rustory traite un seul élément déposé à la fois. Dépose chaque élément séparément.",
+        "Rustory traite plusieurs éléments déposés ensemble seulement si ce sont tous des archives de pack. Dépose les autres éléments un par un.",
     };
     vi.mocked(invoke).mockResolvedValueOnce(limit);
     expect(await analyzeDropRequest()).toEqual(limit);
@@ -1206,5 +1207,82 @@ describe("acceptWebPodcastCreation", () => {
     )) as WebCreationContractDriftError;
     expect(err).toBeInstanceOf(WebCreationContractDriftError);
     expect(err.raw).toBe(raw);
+  });
+});
+
+// SEVERAL pack archives handed in one gesture: the batch is a list, and
+// each archive is then analyzed on its own.
+describe("a batch of pack archives", () => {
+  const BATCH = {
+    kind: "archives",
+    archives: [
+      { kind: "archive", archiveName: "a.zip", archivePath: "/home/moi/a.zip" },
+      { kind: "archive", archiveName: "b.7z", archivePath: "/home/moi/b.7z" },
+    ],
+  };
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+  });
+
+  it("is resolved as-is by the picker, the drop and the OS-open facades", async () => {
+    vi.mocked(invoke).mockResolvedValue(BATCH);
+    await expect(analyzeStructuredArchiveForCreation()).resolves.toEqual(BATCH);
+    await expect(analyzeDropRequest()).resolves.toEqual(BATCH);
+    await expect(analyzeOsOpenRequest()).resolves.toEqual(BATCH);
+  });
+
+  it("is a drift when it holds a single archive", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      kind: "archives",
+      archives: BATCH.archives.slice(0, 1),
+    });
+    await expect(analyzeStructuredArchiveForCreation()).rejects.toBeInstanceOf(
+      StructuredCreationContractDriftError,
+    );
+  });
+
+  it("analyzes ONE archive of the batch through its own command, by its pointer", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(ARCHIVE_ANALYZED_SIZE_LEFT_OUT);
+    const verdict = await analyzeStructuredArchiveAt({
+      archivePath: "/home/moi/a.zip",
+    });
+    expect(invoke).toHaveBeenCalledWith("analyze_structured_archive_at", {
+      input: { archivePath: "/home/moi/a.zip" },
+    });
+    expect(verdict).toEqual(ARCHIVE_ANALYZED_SIZE_LEFT_OUT);
+  });
+
+  it("refuses anything but an analyzed verdict for one archive of a batch", async () => {
+    // The per-archive analysis opens no dialog and lists no batch: a
+    // `cancelled` or an `archives` answer is a drift, like a broken shape.
+    for (const raw of [{ kind: "cancelled" }, BATCH, { kind: "analyzed" }]) {
+      vi.mocked(invoke).mockResolvedValueOnce(raw);
+      const err = (await analyzeStructuredArchiveAt({
+        archivePath: "/home/moi/a.zip",
+      }).then(
+        () => {
+          throw new Error("expected rejection");
+        },
+        (e: unknown) => e,
+      )) as StructuredCreationContractDriftError;
+      expect(err).toBeInstanceOf(StructuredCreationContractDriftError);
+      expect(err.raw).toEqual(raw);
+    }
+  });
+
+  it("normalizes the read failure of one archive into an AppError", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce({
+      code: "IMPORT_FAILED",
+      message: "Import impossible: fichier illisible.",
+      userAction: "Vérifie que le fichier existe, puis réessaie.",
+      details: { source: "file_read", stage: "metadata" },
+    });
+    await expect(
+      analyzeStructuredArchiveAt({ archivePath: "/home/moi/parti.zip" }),
+    ).rejects.toMatchObject({
+      code: "IMPORT_FAILED",
+      message: "Import impossible: fichier illisible.",
+    });
   });
 });

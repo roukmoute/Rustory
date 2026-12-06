@@ -43,6 +43,7 @@ import {
 } from "../../features/library/components/LuniiDecisionPanel";
 import { useStoryTransfer } from "../../features/transfer";
 import { CreateFromArchiveSurface } from "../../features/import-export/components/CreateFromArchiveSurface";
+import { CreateFromArchivesSurface } from "../../features/import-export/components/CreateFromArchivesSurface";
 import { DropAnalyzingOverlay } from "../../features/import-export/components/DropAnalyzingOverlay";
 import { CreateFromFolderSurface } from "../../features/import-export/components/CreateFromFolderSurface";
 import { CreateFromRssSurface } from "../../features/import-export/components/CreateFromRssSurface";
@@ -54,6 +55,7 @@ import {
   discardOsOpenRequest,
   readContentSourcePolicy,
 } from "../../ipc/commands/import-export";
+import { useArchiveBatchCreation } from "../../features/import-export/hooks/use-archive-batch-creation";
 import { useArchiveCreation } from "../../features/import-export/hooks/use-archive-creation";
 import { useRssCreation } from "../../features/import-export/hooks/use-rss-creation";
 import { useStoryArchiveExport } from "../../features/import-export/hooks/use-story-archive-export";
@@ -377,21 +379,61 @@ export function LibraryRoute(): React.JSX.Element {
   // Pack-ARCHIVE creation flow (a pack in a zip or a 7z — with its
   // descriptor, or the files of a device pack in the clear → new canonical
   // story). USER-TRIGGERED from the creation dialog's archive entry
-  // ("Choisir une archive de pack (.zip, .7z, .pk)…"). Picker-only channel
-  // — the drop/os-open routing of archives is a separate extension.
+  // ("Choisir une archive de pack (.zip, .7z, .pk)…"), or fed by an
+  // archive dropped on the window or opened through the OS.
   const archiveCreation = useArchiveCreation();
+  // SEVERAL pack archives handed in one gesture — picked together in the
+  // archive dialog, dropped together, opened together — are a BATCH: each
+  // archive is analyzed, ONE acceptance creates every story that can be,
+  // one after the other. The overview is re-read as each story lands.
+  const archiveBatch = useArchiveBatchCreation({ onStoryCreated: invalidate });
   // The shareable-archive export of a library story. Strictly read-only on
   // the library: it never invalidates the overview, whatever its outcome.
   const archiveExport = useStoryArchiveExport();
+  // One flag for both archive machines: a batch being analyzed or created
+  // is an archive creation in flight like any other, and gates the same
+  // entries and the same arriving intents.
   const isCreateFromArchiveBusy =
     archiveCreation.status.kind === "analyzing" ||
-    archiveCreation.status.kind === "creating";
+    archiveCreation.status.kind === "creating" ||
+    archiveBatch.status.kind === "analyzing" ||
+    archiveBatch.status.kind === "creating";
   const archiveCreationStatusKind = archiveCreation.status.kind;
   useEffect(() => {
     if (archiveCreationStatusKind === "created") {
       invalidate();
     }
   }, [archiveCreationStatusKind, invalidate]);
+
+  // The archive dialog lets several archives be picked: one lands in the
+  // single machine (inside the hook), several come back as a batch for the
+  // batch machine. A batch the machine declines (it is busy) cannot happen
+  // here — the entry is inert while it is.
+  const startArchiveBatch = archiveBatch.start;
+  const handlePickArchives = async (): Promise<void> => {
+    const batch = await archiveCreation.pickAndAnalyze();
+    if (batch) startArchiveBatch(batch, "picker");
+  };
+
+  // The terminal gestures of a batch fed by an external channel also drop
+  // what is left of that channel's intent, like the single archive's.
+  const releaseExternalArchiveBatch = (): void => {
+    if (archiveBatch.origin === "drop") {
+      storyImport.invalidateDropSettlements();
+      void discardDropRequest().catch(() => {});
+    } else if (archiveBatch.origin === "osOpen") {
+      storyImport.invalidateDropSettlements();
+      void discardOsOpenRequest().catch(() => {});
+    }
+  };
+  const handleArchiveBatchAbandon = (): void => {
+    releaseExternalArchiveBatch();
+    archiveBatch.abandon();
+  };
+  const handleArchiveBatchDismiss = (): void => {
+    releaseExternalArchiveBatch();
+    archiveBatch.dismiss();
+  };
 
   const handleArchiveRetry = (): void => {
     if (archiveCreation.failedPhase === "accept") {
@@ -748,7 +790,14 @@ export function LibraryRoute(): React.JSX.Element {
 
   const analyzeFromOsOpen = storyImport.analyzeFromOsOpen;
   const injectExternalArchiveVerdict = archiveCreation.injectExternalVerdict;
-  const clearExternalArchiveReview = archiveCreation.clearExternalReview;
+  const clearExternalSingleArchiveReview = archiveCreation.clearExternalReview;
+  const clearExternalArchiveBatch = archiveBatch.clearExternal;
+  // An archive surface fed by an EARLIER external settlement steps aside
+  // for the newest gesture — the single archive's and the batch's alike.
+  const clearExternalArchiveReview = useCallback((): void => {
+    clearExternalSingleArchiveReview();
+    clearExternalArchiveBatch();
+  }, [clearExternalSingleArchiveReview, clearExternalArchiveBatch]);
   const handleOsOpenIntent = useCallback(async (): Promise<void> => {
     const outcome = await analyzeFromOsOpen();
     if (!osOpenMountedRef.current) return;
@@ -772,7 +821,19 @@ export function LibraryRoute(): React.JSX.Element {
       // an earlier OS-open surface). A commit in flight DECLINES the
       // injection: render the calm busy copy — the one-shot verdict
       // cannot be re-served; the user re-opens the file afterwards.
+      clearExternalArchiveBatch();
       if (!injectExternalArchiveVerdict(outcome.verdict, "osOpen")) {
+        setOsOpenNotice(OS_OPEN_BUSY_NOTICE);
+      }
+      return;
+    }
+    if (outcome.kind === "archives") {
+      // SEVERAL pack archives opened together land in the batch machine;
+      // a single-archive surface fed by an earlier external settlement
+      // steps aside. A batch being analyzed or created DECLINES the newer
+      // one: the calm busy copy (the list cannot be re-served).
+      clearExternalSingleArchiveReview();
+      if (!startArchiveBatch(outcome.archives, "osOpen")) {
         setOsOpenNotice(OS_OPEN_BUSY_NOTICE);
       }
       return;
@@ -786,6 +847,9 @@ export function LibraryRoute(): React.JSX.Element {
     analyzeFromOsOpen,
     injectExternalArchiveVerdict,
     clearExternalArchiveReview,
+    clearExternalSingleArchiveReview,
+    clearExternalArchiveBatch,
+    startArchiveBatch,
   ]);
 
   // One-shot pull at mount. The Rust-side one-shot take makes the
@@ -828,7 +892,9 @@ export function LibraryRoute(): React.JSX.Element {
         structuredCreation.status.kind === "failed")) ||
     (archiveCreation.origin === "drop" &&
       (archiveCreation.status.kind === "review" ||
-        archiveCreation.status.kind === "failed"));
+        archiveCreation.status.kind === "failed")) ||
+    // A dropped batch under review is a consumed one-shot list too.
+    (archiveBatch.origin === "drop" && archiveBatch.status.kind === "review");
   const isOsOpenBlockedByLiveFlow =
     storyImport.status.kind === "analyzing" ||
     storyImport.status.kind === "importing" ||
@@ -924,7 +990,20 @@ export function LibraryRoute(): React.JSX.Element {
       // doctrine verbatim (siblings step aside, a mid-commit machine
       // declines into the calm busy copy).
       clearDropFolderReview();
+      clearExternalArchiveBatch();
       if (!injectExternalArchiveVerdict(outcome.verdict, "drop")) {
+        setDropNotice(DROP_BUSY_NOTICE);
+      }
+      return;
+    }
+    if (outcome.kind === "archives") {
+      // …or, for SEVERAL pack archives dropped together, in the batch
+      // machine — the same doctrine: the single-item surfaces fed by an
+      // earlier external settlement step aside, a batch being analyzed or
+      // created declines into the calm busy copy.
+      clearDropFolderReview();
+      clearExternalSingleArchiveReview();
+      if (!startArchiveBatch(outcome.archives, "drop")) {
         setDropNotice(DROP_BUSY_NOTICE);
       }
       return;
@@ -942,6 +1021,9 @@ export function LibraryRoute(): React.JSX.Element {
     clearDropFolderReview,
     injectExternalArchiveVerdict,
     clearExternalArchiveReview,
+    clearExternalSingleArchiveReview,
+    clearExternalArchiveBatch,
+    startArchiveBatch,
   ]);
 
   // One-shot pull at mount. The Rust-side one-shot take makes the
@@ -1633,6 +1715,15 @@ export function LibraryRoute(): React.JSX.Element {
         onRetry={handleArchiveRetry}
         onDismiss={handleArchiveDismiss}
       />
+      <CreateFromArchivesSurface
+        status={archiveBatch.status}
+        onAccept={() => {
+          void archiveBatch.acceptCreation();
+        }}
+        onAbandon={handleArchiveBatchAbandon}
+        onStop={archiveBatch.requestStop}
+        onDismiss={handleArchiveBatchDismiss}
+      />
       <CreateFromRssSurface
         open={isRssCreationOpen}
         status={rssCreation.status}
@@ -2151,7 +2242,7 @@ export function LibraryRoute(): React.JSX.Element {
           isWebCreationActive
         }
         onCreateFromArchiveRequest={() => {
-          void archiveCreation.pickAndAnalyze();
+          void handlePickArchives();
         }}
         isCreateFromArchiveUnavailable={
           isImportBusy ||

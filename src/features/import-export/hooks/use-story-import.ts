@@ -11,6 +11,7 @@ import type { AppError } from "../../../shared/errors/app-error";
 import { toAppError } from "../../../shared/errors/app-error";
 import type {
   AcceptArtifactImportInput,
+  ArchiveBatchEntry,
   DropAnalysis,
   ImportArtifactAnalysis,
   OsOpenAnalysis,
@@ -53,6 +54,10 @@ export type OsOpenAnalyzeOutcome =
   | { kind: "multipleFiles"; message: string }
   | { kind: "review" }
   | { kind: "archive"; verdict: OsOpenArchiveVerdict }
+  /** SEVERAL pack archives opened together: the batch, handed to the
+   *  library for the batch-creation machine — this machine never carries
+   *  it. */
+  | { kind: "archives"; archives: ArchiveBatchEntry[] }
   | { kind: "failed" };
 
 /** The OS-open channel's `archive` wire verdict — the exact field set of
@@ -80,6 +85,9 @@ export type DropAnalyzeOutcome =
   | { kind: "review" }
   | { kind: "folder"; verdict: DropFolderVerdict }
   | { kind: "archive"; verdict: DropArchiveVerdict }
+  /** SEVERAL pack archives dropped together: the batch, handed to the
+   *  library for the batch-creation machine. */
+  | { kind: "archives"; archives: ArchiveBatchEntry[] }
   | { kind: "failed" };
 
 export interface UseStoryImport {
@@ -298,6 +306,19 @@ export function useStoryImport(): UseStoryImport {
           }
           return { kind: "archive", verdict };
         }
+        if (verdict.kind === "archives") {
+          // A batch belongs to ITS own machine (the route feeds it) — the
+          // same step-aside discipline as the single archive above.
+          if (
+            originRef.current === "osOpen" &&
+            statusRef.current.kind !== "idle"
+          ) {
+            reviewVerdictRef.current = null;
+            setStatus({ kind: "idle" });
+            setFailedPhase(null);
+          }
+          return { kind: "archives", archives: verdict.archives };
+        }
         setOrigin("osOpen");
         setStatus({ kind: "review", verdict });
         setFailedPhase(null);
@@ -401,6 +422,19 @@ export function useStoryImport(): UseStoryImport {
             setFailedPhase(null);
           }
           return { kind: "archive", verdict };
+        }
+        if (verdict.kind === "archives") {
+          // A batch belongs to ITS own machine (the route feeds it) — the
+          // same step-aside discipline again.
+          if (
+            originRef.current === "drop" &&
+            statusRef.current.kind !== "idle"
+          ) {
+            reviewVerdictRef.current = null;
+            setStatus({ kind: "idle" });
+            setFailedPhase(null);
+          }
+          return { kind: "archives", archives: verdict.archives };
         }
         // A dropped FILE: the exact field set of the dialog verdict under
         // its own tag — re-tagged into the SAME review machine.

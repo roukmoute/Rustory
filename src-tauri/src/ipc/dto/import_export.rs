@@ -208,12 +208,47 @@ pub struct AcceptArtifactImportInputDto {
 
 // ===== OS open channel (a file opened through the operating system) =====
 
-/// Frozen calm-limit copy when one OS gesture hands SEVERAL files at once
-/// (`product-language.md`): the intent is consumed, nothing is partially
-/// processed, and the frontend renders this Rust-carried copy VERBATIM
-/// (`role="status"` — never a toast, never an error).
+/// Frozen calm-limit copy when one OS gesture hands SEVERAL files that are
+/// not all pack archives (`product-language.md`): the intent is consumed,
+/// nothing is partially processed, and the frontend renders this
+/// Rust-carried copy VERBATIM (`role="status"` — never a toast, never an
+/// error). Several PACK ARCHIVES in one gesture are a batch, not a limit.
 pub const OS_OPEN_MULTIPLE_FILES_MESSAGE: &str =
-    "Rustory ouvre un fichier à la fois. Rouvre chaque fichier séparément.";
+    "Rustory ouvre plusieurs fichiers ensemble seulement si ce sont tous des archives de pack. Rouvre les autres fichiers un par un.";
+
+/// Frozen calm-limit copy when one OS gesture hands MORE pack archives than
+/// a batch holds (`MAX_ARCHIVE_BATCH_ITEMS`): nothing is processed. It names
+/// the bound and the gesture left.
+pub const OS_OPEN_TOO_MANY_ARCHIVES_MESSAGE: &str =
+    "Rustory ouvre au plus 100 archives de pack à la fois. Ouvre-les en plusieurs fois.";
+
+/// One element of a BATCH of pack archives — several archives picked,
+/// dropped or opened in ONE gesture. The batch is a LIST: nothing is read
+/// when it is handed over; each archive is then analyzed on its own
+/// (`analyze_structured_archive_at`) and created on its own
+/// (`accept_structured_archive_creation`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ArchiveBatchEntryDto {
+    /// An archive to analyze.
+    #[serde(rename_all = "camelCase")]
+    Archive {
+        /// The archive's basename — the only name the surface renders.
+        archive_name: String,
+        /// The absolute path of the archive, carried ONLY to be passed back
+        /// to the analysis and to the accept — NEVER rendered, persisted or
+        /// logged (PII); both re-read the archive.
+        archive_path: String,
+    },
+    /// An element that cannot be handed to the analysis at all (its path
+    /// cannot cross the wire verbatim): listed with its reason, never
+    /// dropped silently.
+    #[serde(rename_all = "camelCase")]
+    Unreadable {
+        archive_name: String,
+        message: String,
+    },
+}
 
 /// Tagged outcome of `analyze_os_open_request` (the OS open channel — see
 /// `ui-states.md#OS Open Contract`). `none` is the TOTAL silent no-op (no
@@ -261,6 +296,13 @@ pub enum OsOpenAnalysisDto {
         /// rendered, persisted or logged (PII); the accept re-analyzes.
         archive_path: String,
     },
+    /// SEVERAL pack archives opened in ONE gesture: the batch, as the list
+    /// of the archives to analyze — the library routes it to the
+    /// batch-creation machine.
+    #[serde(rename_all = "camelCase")]
+    Archives {
+        archives: Vec<ArchiveBatchEntryDto>,
+    },
 }
 
 impl OsOpenAnalysisDto {
@@ -268,6 +310,14 @@ impl OsOpenAnalysisDto {
     pub fn multiple_files() -> Self {
         Self::MultipleFiles {
             message: OS_OPEN_MULTIPLE_FILES_MESSAGE.to_string(),
+        }
+    }
+
+    /// The calm limit of a gesture handing more pack archives than a batch
+    /// holds — the `multipleFiles` wire variant, with its own frozen copy.
+    pub fn too_many_archives() -> Self {
+        Self::MultipleFiles {
+            message: OS_OPEN_TOO_MANY_ARCHIVES_MESSAGE.to_string(),
         }
     }
 
@@ -441,6 +491,13 @@ pub enum ArchiveCreationAnalysisDto {
         /// grants it no authority (it re-analyzes the archive from zero).
         archive_path: String,
     },
+    /// SEVERAL archives picked in the same dialog: the batch, as the list
+    /// of the archives to analyze — nothing is read yet. Also the shape a
+    /// batch dropped or opened through the OS takes under its own tag.
+    #[serde(rename_all = "camelCase")]
+    Archives {
+        archives: Vec<ArchiveBatchEntryDto>,
+    },
     Cancelled,
 }
 
@@ -490,16 +547,33 @@ pub struct AcceptArchiveCreationInputDto {
     pub archive_path: String,
 }
 
+/// Input accepted by the `analyze_structured_archive_at` Tauri command:
+/// the path of ONE archive of a batch, as its batch entry carried it — a
+/// POINTER, never an authority (the analysis reads the archive itself).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnalyzeArchiveAtInputDto {
+    pub archive_path: String,
+}
+
 // ===== Drop channel (a file or folder dropped on the window) =====
 
-/// Frozen calm-limit copy when one drop gesture hands SEVERAL elements at
-/// once (`product-language.md`): the intent is consumed, NOTHING is
-/// processed (neither the first element nor the rest), and the frontend
-/// renders this Rust-carried copy VERBATIM (`role="status"` — never a
-/// toast, never an error). A SISTER literal of the OS-open multi-file
-/// copy, deliberately distinct (reopening ≠ dropping).
+/// Frozen calm-limit copy when one drop gesture hands SEVERAL elements
+/// that are not all pack archives (`product-language.md`): the intent is
+/// consumed, NOTHING is processed (neither the first element nor the
+/// rest), and the frontend renders this Rust-carried copy VERBATIM
+/// (`role="status"` — never a toast, never an error). Several PACK
+/// ARCHIVES in one gesture are a batch, not a limit. A SISTER literal of
+/// the OS-open multi-file copy, deliberately distinct (reopening ≠
+/// dropping).
 pub const DROP_MULTIPLE_ITEMS_MESSAGE: &str =
-    "Rustory traite un seul élément déposé à la fois. Dépose chaque élément séparément.";
+    "Rustory traite plusieurs éléments déposés ensemble seulement si ce sont tous des archives de pack. Dépose les autres éléments un par un.";
+
+/// Frozen calm-limit copy when one drop gesture hands MORE pack archives
+/// than a batch holds (`MAX_ARCHIVE_BATCH_ITEMS`): nothing is processed. It
+/// names the bound and the gesture left.
+pub const DROP_TOO_MANY_ARCHIVES_MESSAGE: &str =
+    "Rustory traite au plus 100 archives de pack à la fois. Dépose-les en plusieurs fois.";
 
 /// Tagged outcome of `analyze_drop_request` (the drop channel — see
 /// `ui-states.md#Drop Intent Contract`). `none` is the TOTAL silent no-op
@@ -569,6 +643,13 @@ pub enum DropAnalysisDto {
         /// rendered, persisted or logged (PII); the accept re-analyzes.
         archive_path: String,
     },
+    /// SEVERAL pack archives dropped in ONE gesture: the batch, as the list
+    /// of the archives to analyze — the library routes it to the
+    /// batch-creation machine.
+    #[serde(rename_all = "camelCase")]
+    Archives {
+        archives: Vec<ArchiveBatchEntryDto>,
+    },
 }
 
 impl DropAnalysisDto {
@@ -576,6 +657,14 @@ impl DropAnalysisDto {
     pub fn multiple_items() -> Self {
         Self::MultipleItems {
             message: DROP_MULTIPLE_ITEMS_MESSAGE.to_string(),
+        }
+    }
+
+    /// The calm limit of a gesture handing more pack archives than a batch
+    /// holds — the `multipleItems` wire variant, with its own frozen copy.
+    pub fn too_many_archives() -> Self {
+        Self::MultipleItems {
+            message: DROP_TOO_MANY_ARCHIVES_MESSAGE.to_string(),
         }
     }
 

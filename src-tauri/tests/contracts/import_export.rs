@@ -5,12 +5,63 @@ use rustory_lib::ipc::dto::import_export::{
     import_findings_from_summary, rss_import_findings_from_summary,
 };
 use rustory_lib::ipc::dto::{
-    AcceptArtifactImportInputDto, AcceptStructuredCreationInputDto, ArchiveCreationAnalysisDto,
-    DropAnalysisDto, ExportStoryArchiveOutcomeDto, ExportStoryDialogInputDto,
-    ExportStoryDialogOutcomeDto, ImportArtifactAnalysisDto, ImportAspectDto, ImportCategoryDto,
-    ImportFindingDto, ImportQualityDto, ImportStateDto, ImportableContentDto, OsOpenAnalysisDto,
+    AcceptArtifactImportInputDto, AcceptStructuredCreationInputDto, AnalyzeArchiveAtInputDto,
+    ArchiveBatchEntryDto, ArchiveCreationAnalysisDto, DropAnalysisDto,
+    ExportStoryArchiveOutcomeDto, ExportStoryDialogInputDto, ExportStoryDialogOutcomeDto,
+    ImportArtifactAnalysisDto, ImportAspectDto, ImportCategoryDto, ImportFindingDto,
+    ImportQualityDto, ImportStateDto, ImportableContentDto, OsOpenAnalysisDto,
     StructuredCreationAnalysisDto,
 };
+
+#[test]
+fn several_picked_archives_are_a_tagged_list_none_of_them_analyzed() {
+    let v = serde_json::to_value(ArchiveCreationAnalysisDto::Archives {
+        archives: vec![
+            ArchiveBatchEntryDto::Archive {
+                archive_name: "a.zip".into(),
+                archive_path: "/home/moi/a.zip".into(),
+            },
+            ArchiveBatchEntryDto::Archive {
+                archive_name: "b.7z".into(),
+                archive_path: "/home/moi/b.7z".into(),
+            },
+        ],
+    })
+    .expect("ser");
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "kind": "archives",
+            "archives": [
+                { "kind": "archive", "archiveName": "a.zip", "archivePath": "/home/moi/a.zip" },
+                { "kind": "archive", "archiveName": "b.7z", "archivePath": "/home/moi/b.7z" },
+            ],
+        })
+    );
+}
+
+#[test]
+fn the_analysis_of_one_archive_of_a_batch_takes_its_path_and_nothing_else() {
+    let dto: AnalyzeArchiveAtInputDto = serde_json::from_value(serde_json::json!({
+        "archivePath": "/home/moi/a.zip",
+    }))
+    .expect("deser");
+    assert_eq!(dto.archive_path, "/home/moi/a.zip");
+    // Strict: a snake_case key or an extra field is refused.
+    assert!(
+        serde_json::from_value::<AnalyzeArchiveAtInputDto>(serde_json::json!({
+            "archive_path": "/home/moi/a.zip",
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<AnalyzeArchiveAtInputDto>(serde_json::json!({
+            "archivePath": "/home/moi/a.zip",
+            "force": true,
+        }))
+        .is_err()
+    );
+}
 
 #[test]
 fn export_story_dialog_input_accepts_canonical_camel_case_payload() {

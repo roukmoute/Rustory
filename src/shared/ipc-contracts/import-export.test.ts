@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  isArchiveBatchEntries,
   isArchiveCreationAnalysis,
   isContentSourceEntry,
   isContentSourcePolicy,
@@ -537,7 +538,7 @@ describe("isOsOpenAnalysis", () => {
   const MULTIPLE_FILES: OsOpenAnalysis = {
     kind: "multipleFiles",
     message:
-      "Rustory ouvre un fichier à la fois. Rouvre chaque fichier séparément.",
+      "Rustory ouvre plusieurs fichiers ensemble seulement si ce sont tous des archives de pack. Rouvre les autres fichiers un par un.",
   };
 
   it("accepts a none payload with only the kind discriminant", () => {
@@ -1898,7 +1899,7 @@ const DROP_FOLDER_BLOCKED: DropAnalysis = {
 const DROP_MULTIPLE_ITEMS: DropAnalysis = {
   kind: "multipleItems",
   message:
-    "Rustory traite un seul élément déposé à la fois. Dépose chaque élément séparément.",
+    "Rustory traite plusieurs éléments déposés ensemble seulement si ce sont tous des archives de pack. Dépose les autres éléments un par un.",
 };
 
 describe("isDropAnalysis", () => {
@@ -1981,4 +1982,61 @@ describe("isDropAnalysis", () => {
       expect(isDropAnalysis(value)).toBe(false);
     },
   );
+});
+
+// A BATCH of pack archives — several archives picked, dropped or opened in
+// one gesture — is the same list under the three channels' own tags.
+describe("a batch of pack archives", () => {
+  const ENTRIES = [
+    { kind: "archive", archiveName: "a.zip", archivePath: "/home/moi/a.zip" },
+    { kind: "archive", archiveName: "b.7z", archivePath: "/home/moi/b.7z" },
+    {
+      kind: "unreadable",
+      archiveName: "c.zip",
+      message:
+        "Création impossible: le système a renvoyé un emplacement non local.",
+    },
+  ];
+
+  it("accepts the list of a batch: archives to analyze and elements that cannot be", () => {
+    expect(isArchiveBatchEntries(ENTRIES)).toBe(true);
+    expect(isArchiveBatchEntries(ENTRIES.slice(0, 2))).toBe(true);
+  });
+
+  it("rejects a list that is not a batch (fail-closed)", () => {
+    // One archive is the single flow, never a batch.
+    expect(isArchiveBatchEntries(ENTRIES.slice(0, 1))).toBe(false);
+    expect(isArchiveBatchEntries([])).toBe(false);
+    expect(isArchiveBatchEntries("a.zip")).toBe(false);
+    expect(isArchiveBatchEntries(undefined)).toBe(false);
+  });
+
+  it.each([
+    ["an entry of an unknown kind", { kind: "folder", archiveName: "a", archivePath: "/a" }],
+    ["an archive without its name", { kind: "archive", archiveName: "", archivePath: "/a" }],
+    ["an archive without its path", { kind: "archive", archiveName: "a.zip" }],
+    ["an archive with an empty path", { kind: "archive", archiveName: "a.zip", archivePath: "" }],
+    ["an archive that also carries a reason", { kind: "archive", archiveName: "a.zip", archivePath: "/a", message: "x" }],
+    ["an unreadable element without its reason", { kind: "unreadable", archiveName: "a.zip", message: "" }],
+    ["an unreadable element that carries a path", { kind: "unreadable", archiveName: "a.zip", message: "x", archivePath: "/a" }],
+    ["a bare string", "a.zip"],
+    ["null", null],
+  ])("rejects a batch holding %s", (_label, entry) => {
+    expect(isArchiveBatchEntries([ENTRIES[0], entry])).toBe(false);
+  });
+
+  it("is the `archives` kind of the picker, the drop and the OS-open verdicts", () => {
+    const batch = { kind: "archives", archives: ENTRIES };
+    expect(isArchiveCreationAnalysis(batch)).toBe(true);
+    expect(isDropAnalysis(batch)).toBe(true);
+    expect(isOsOpenAnalysis(batch)).toBe(true);
+  });
+
+  it("is refused by every channel when it carries extra fields or a broken list", () => {
+    for (const guard of [isArchiveCreationAnalysis, isDropAnalysis, isOsOpenAnalysis]) {
+      expect(guard({ kind: "archives", archives: ENTRIES, leaked: 1 })).toBe(false);
+      expect(guard({ kind: "archives" })).toBe(false);
+      expect(guard({ kind: "archives", archives: ENTRIES.slice(0, 1) })).toBe(false);
+    }
+  });
 });

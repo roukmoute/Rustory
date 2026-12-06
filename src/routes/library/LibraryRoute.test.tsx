@@ -35,6 +35,7 @@ const mockDiscardTransferOutcome = vi.fn();
 const mockSubscribeJobEvents = vi.fn();
 const mockAnalyzeFolder = vi.fn();
 const mockAnalyzeArchive = vi.fn();
+const mockAnalyzeArchiveAt = vi.fn();
 const mockAcceptArchive = vi.fn();
 const mockAcceptFolder = vi.fn();
 const mockAnalyzeArtifact = vi.fn();
@@ -289,6 +290,7 @@ vi.mock("../../ipc/commands/import-export", async () => {
     analyzeStructuredFolderForCreation: () => mockAnalyzeFolder(),
     acceptStructuredCreation: (input: unknown) => mockAcceptFolder(input),
     analyzeStructuredArchiveForCreation: () => mockAnalyzeArchive(),
+    analyzeStructuredArchiveAt: (input: unknown) => mockAnalyzeArchiveAt(input),
     acceptStructuredArchiveCreation: (input: unknown) =>
       mockAcceptArchive(input),
     analyzeArtifactForImport: () => mockAnalyzeArtifact(),
@@ -512,6 +514,7 @@ describe("<LibraryRoute />", () => {
     // Default: the archive analysis is user-triggered too.
     mockAnalyzeArchive.mockReset();
     mockAnalyzeArchive.mockResolvedValue({ kind: "cancelled" });
+    mockAnalyzeArchiveAt.mockReset();
     mockAcceptArchive.mockReset();
     mockAcceptArchive.mockResolvedValue({
       id: "0197a5d0-0000-7000-8000-0000000000ee",
@@ -1394,6 +1397,273 @@ describe("<LibraryRoute />", () => {
     // The overview re-read surfaces the fresh card.
     expect(
       await screen.findByRole("button", { name: /le pack du soir/i }),
+    ).toBeInTheDocument();
+  });
+
+  // ----- SEVERAL pack archives in one gesture: the batch -----
+
+  /** The verdict `analyze_structured_archive_at` gives one archive of a
+   *  batch: creatable under `title`, or holding no pack when `title` is
+   *  null. */
+  function batchVerdict(archiveName: string, title: string | null) {
+    return {
+      kind: "analyzed",
+      quality: title === null ? "unusable" : "clean",
+      state: title === null ? "blocked" : "recognized",
+      findings: [
+        title === null
+          ? {
+              aspect: "envelope",
+              category: "blocking",
+              message:
+                "L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair. Corrige l'archive puis relance l'analyse.",
+            }
+          : {
+              aspect: "envelope",
+              category: "recognized",
+              message: "Le pack de l'archive est présent et lisible.",
+            },
+      ],
+      ...(title === null
+        ? {}
+        : {
+            creatableSummary: {
+              title,
+              nodeCount: 3,
+              retainedMedia: ["cover.png"],
+              discardedMedia: [],
+            },
+          }),
+      archiveName,
+      archivePath: `/home/user/${archiveName}`,
+    };
+  }
+
+  function batchEntries(...names: string[]) {
+    return names.map((archiveName) => ({
+      kind: "archive",
+      archiveName,
+      archivePath: `/home/user/${archiveName}`,
+    }));
+  }
+
+  it("creates a story from each of SEVERAL picked archives: one review, ONE acceptance, fresh cards", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValueOnce({ stories: [] });
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "b-1", title: "Le premier" },
+        { id: "b-2", title: "Le second" },
+      ],
+    });
+    mockAnalyzeArchive.mockResolvedValueOnce({
+      kind: "archives",
+      archives: batchEntries("Le premier.zip", "Le second.7z", "photos.zip"),
+    });
+    mockAnalyzeArchiveAt
+      .mockResolvedValueOnce(batchVerdict("Le premier.zip", "Le premier"))
+      .mockResolvedValueOnce(batchVerdict("Le second.7z", "Le second"))
+      .mockResolvedValueOnce(batchVerdict("photos.zip", null));
+    mockAcceptArchive
+      .mockResolvedValueOnce({ id: "b-1", title: "Le premier" })
+      .mockResolvedValueOnce({ id: "b-2", title: "Le second" });
+    renderLibrary();
+    await screen.findByRole("heading", { name: /par quoi veux-tu commencer/i });
+
+    await user.click(
+      screen.getAllByRole("button", { name: /^créer une histoire$/i })[0],
+    );
+    await selectCreationStep(user, "import");
+    await user.click(
+      screen.getByRole("button", {
+        name: "Choisir une archive de pack (.zip, .7z, .pk)…",
+      }),
+    );
+
+    // The batch has its own surface; the single-archive one stays idle.
+    const surface = await screen.findByRole("region", {
+      name: "Création depuis plusieurs archives de pack",
+    });
+    expect(
+      screen.queryByRole("region", {
+        name: "Création depuis une archive de pack",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      await within(surface).findByText(
+        "2 histoires seront créées. 1 archive ne peut pas être importée.",
+      ),
+    ).toBeInTheDocument();
+    // Each archive was analyzed on its own, in the order picked.
+    expect(mockAnalyzeArchiveAt.mock.calls.map(([input]) => input)).toEqual([
+      { archivePath: "/home/user/Le premier.zip" },
+      { archivePath: "/home/user/Le second.7z" },
+      { archivePath: "/home/user/photos.zip" },
+    ]);
+    // Nothing is created before the ONE acceptance.
+    expect(mockAcceptArchive).not.toHaveBeenCalled();
+
+    await user.click(
+      within(surface).getByRole("button", { name: "Créer les 2 histoires" }),
+    );
+    expect(
+      await within(surface).findByText(
+        "2 histoires créées dans ta bibliothèque",
+        { selector: "span, .ds-state-chip *" },
+      ),
+    ).toBeInTheDocument();
+    expect(mockAcceptArchive.mock.calls.map(([input]) => input)).toEqual([
+      { archivePath: "/home/user/Le premier.zip" },
+      { archivePath: "/home/user/Le second.7z" },
+    ]);
+    // The overview re-reads surface the fresh cards.
+    expect(
+      await screen.findByRole("button", { name: /le premier/i }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: /le second/i }),
+    ).toBeInTheDocument();
+
+    await user.click(within(surface).getByRole("button", { name: "Fermer" }));
+    expect(
+      screen.queryByRole("region", {
+        name: "Création depuis plusieurs archives de pack",
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("routes SEVERAL dropped archives into the batch review, and abandoning creates nothing", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockAnalyzeDrop.mockResolvedValueOnce({
+      kind: "archives",
+      archives: batchEntries("a.zip", "b.zip"),
+    });
+    mockAnalyzeArchiveAt
+      .mockResolvedValueOnce(batchVerdict("a.zip", "Histoire A"))
+      .mockResolvedValueOnce(batchVerdict("b.zip", "Histoire B"));
+    renderLibrary();
+
+    // The mount pull hands the dropped batch straight to its surface.
+    const surface = await screen.findByRole("region", {
+      name: "Création depuis plusieurs archives de pack",
+    });
+    expect(
+      await within(surface).findByRole("button", {
+        name: "Créer les 2 histoires",
+      }),
+    ).toBeInTheDocument();
+
+    await user.click(within(surface).getByRole("button", { name: "Abandonner" }));
+    expect(
+      screen.queryByRole("region", {
+        name: "Création depuis plusieurs archives de pack",
+      }),
+    ).not.toBeInTheDocument();
+    expect(mockAcceptArchive).not.toHaveBeenCalled();
+    // The terminal gesture of a drop-fed batch also clears the channel.
+    expect(mockDiscardDrop).toHaveBeenCalled();
+  });
+
+  it("routes SEVERAL OS-opened archives into the batch review", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    mockAnalyzeOsOpen.mockResolvedValueOnce({
+      kind: "archives",
+      archives: batchEntries("a.zip", "b.7z"),
+    });
+    mockAnalyzeArchiveAt
+      .mockResolvedValueOnce(batchVerdict("a.zip", "Histoire A"))
+      .mockResolvedValueOnce(batchVerdict("b.7z", null));
+    renderLibrary();
+
+    const surface = await screen.findByRole("region", {
+      name: "Création depuis plusieurs archives de pack",
+    });
+    expect(
+      await within(surface).findByText(
+        "1 histoire sera créée. 1 archive ne peut pas être importée.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(surface).getByRole("button", { name: "Créer l'histoire" }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the import entries inert, with the reason, while a batch is analyzed", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockAnalyzeDrop.mockResolvedValueOnce({
+      kind: "archives",
+      archives: batchEntries("a.zip", "b.zip"),
+    });
+    // The first analysis never settles: the batch stays in flight.
+    mockAnalyzeArchiveAt.mockImplementation(() => new Promise(() => {}));
+    renderLibrary();
+    await screen.findByRole("progressbar", {
+      name: "Analyse des archives… 0 / 2",
+    });
+
+    await user.click(
+      screen.getAllByRole("button", { name: /^créer une histoire$/i })[0],
+    );
+    await selectCreationStep(user, "import");
+    const entry = screen.getByRole("button", {
+      name: "Choisir une archive de pack (.zip, .7z, .pk)…",
+    });
+    expect(entry).toHaveAttribute("aria-disabled", "true");
+    await user.click(entry);
+    // An inert entry opens no picker.
+    expect(mockAnalyzeArchive).not.toHaveBeenCalled();
+    expect(
+      screen.getAllByText(
+        "Une opération est déjà en cours. Termine-la avant de continuer.",
+      ).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("declines an archive dropped while a batch is being created, with the calm busy copy", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockAnalyzeDrop.mockResolvedValueOnce({
+      kind: "archives",
+      archives: batchEntries("a.zip", "b.zip"),
+    });
+    mockAnalyzeArchiveAt
+      .mockResolvedValueOnce(batchVerdict("a.zip", "Histoire A"))
+      .mockResolvedValueOnce(batchVerdict("b.zip", "Histoire B"));
+    // The first creation never settles: the batch stays in flight.
+    mockAcceptArchive.mockImplementation(() => new Promise(() => {}));
+    renderLibrary();
+    const surface = await screen.findByRole("region", {
+      name: "Création depuis plusieurs archives de pack",
+    });
+    await user.click(
+      await within(surface).findByRole("button", {
+        name: "Créer les 2 histoires",
+      }),
+    );
+    await within(surface).findByRole("progressbar", {
+      name: "Import en cours… 0 / 2",
+    });
+
+    // A new drop arrives: the living batch is never interrupted.
+    mockDiscardDrop.mockClear();
+    act(() => {
+      useDropShell.getState().raiseSignal();
+    });
+    // The calm copy lands in the persistent live region and in its panel.
+    expect(
+      (
+        await screen.findAllByText(
+          "Une opération est déjà en cours dans la bibliothèque. Termine-la, puis dépose à nouveau ton fichier ou ton dossier.",
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(mockDiscardDrop).toHaveBeenCalled();
+    expect(
+      within(surface).getByRole("progressbar", {
+        name: "Import en cours… 0 / 2",
+      }),
     ).toBeInTheDocument();
   });
 
@@ -6244,7 +6514,7 @@ describe("<LibraryRoute />", () => {
   };
 
   const OS_OPEN_MULTIPLE_FILES_COPY =
-    "Rustory ouvre un fichier à la fois. Rouvre chaque fichier séparément.";
+    "Rustory ouvre plusieurs fichiers ensemble seulement si ce sont tous des archives de pack. Rouvre les autres fichiers un par un.";
   const OS_OPEN_BUSY_COPY =
     "Une opération est déjà en cours dans la bibliothèque. Termine-la, puis rouvre le fichier.";
 
@@ -6770,7 +7040,7 @@ describe("<LibraryRoute />", () => {
   };
 
   const DROP_MULTIPLE_ITEMS_COPY =
-    "Rustory traite un seul élément déposé à la fois. Dépose chaque élément séparément.";
+    "Rustory traite plusieurs éléments déposés ensemble seulement si ce sont tous des archives de pack. Dépose les autres éléments un par un.";
   const DROP_BUSY_COPY =
     "Une opération est déjà en cours dans la bibliothèque. Termine-la, puis dépose à nouveau ton fichier ou ton dossier.";
 

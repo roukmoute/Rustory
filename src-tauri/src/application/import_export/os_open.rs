@@ -8,8 +8,12 @@
 //!   crosses the IPC boundary — the frontend pulls a typed VERDICT through
 //!   [`analyze_pending_intent`] and only ever sees the file's basename.
 //! - ONE pending intent at a time; a newer offer REPLACES it (the user's
-//!   last gesture wins). Several files in ONE gesture become a single
-//!   `MultipleFiles` intent — never a partial processing.
+//!   last gesture wins). Several files in ONE gesture are a BATCH when
+//!   every one is named as a pack archive (the drop channel's rule,
+//!   shared): the list is handed over and each archive is then analyzed
+//!   and created on its own. Any other several-file gesture (or more
+//!   archives than a batch holds) becomes a single calm-limit intent —
+//!   never a partial processing.
 //! - Every offer stamps a monotonic GENERATION, and consumption is a
 //!   compare-and-take ([`OsOpenState::take_if`]): a settling analysis
 //!   claims exactly the generation it read, so a read that finishes AFTER
@@ -33,6 +37,7 @@ use std::sync::Mutex;
 use crate::domain::shared::AppError;
 use crate::ipc::dto::import_export::OsOpenAnalysisDto;
 
+use super::drop_intent::SeveralElements;
 use super::import::{analyze_artifact, read_artifact_bounded};
 
 /// One pending OS-open intent, as filtered from the raw OS arguments.
@@ -41,11 +46,18 @@ pub enum OsOpenIntent {
     /// Exactly one file candidate — the artifact to route into the
     /// existing import review.
     Artifact(PathBuf),
-    /// Several file candidates in ONE gesture — a calm named limit;
-    /// nothing is partially processed. The count names the gesture's size
-    /// (asserted by the filtering tests) — the wire verdict carries the
-    /// frozen copy alone.
+    /// Several file candidates in ONE gesture that are not all pack
+    /// archives — a calm named limit; nothing is partially processed. The
+    /// count names the gesture's size (asserted by the filtering tests) —
+    /// the wire verdict carries the frozen copy alone.
     MultipleFiles(usize),
+    /// Several PACK ARCHIVES in one gesture (every candidate named as one,
+    /// within the batch bound) — a batch: each archive is then analyzed
+    /// and created on its own. None is read at offer time.
+    Archives(Vec<PathBuf>),
+    /// More pack archives in one gesture than a batch holds — a calm named
+    /// limit; nothing is processed.
+    TooManyArchives(usize),
 }
 
 /// The (at most one) pending intent plus the monotonic generation of the
@@ -95,8 +107,11 @@ impl OsOpenState {
     ///   living process's);
     /// - 0 candidates → no-op (a pending intent survives);
     /// - 1 candidate → [`OsOpenIntent::Artifact`];
-    /// - ≥ 2 candidates → [`OsOpenIntent::MultipleFiles`] (no partial
-    ///   processing).
+    /// - ≥ 2 candidates → a batch when every one is named as a pack
+    ///   archive ([`OsOpenIntent::Archives`], or
+    ///   [`OsOpenIntent::TooManyArchives`] beyond the batch bound — the
+    ///   drop channel's rule, shared), else
+    ///   [`OsOpenIntent::MultipleFiles`] (no partial processing).
     pub fn offer(&self, args: &[OsString], cwd: &Path) -> bool {
         let mut candidates: Vec<PathBuf> = args
             .iter()
@@ -114,7 +129,11 @@ impl OsOpenState {
         let intent = match candidates.len() {
             0 => return false,
             1 => OsOpenIntent::Artifact(candidates.remove(0)),
-            n => OsOpenIntent::MultipleFiles(n),
+            _ => match super::drop_intent::classify_several(candidates) {
+                SeveralElements::Archives(archives) => OsOpenIntent::Archives(archives),
+                SeveralElements::TooManyArchives(count) => OsOpenIntent::TooManyArchives(count),
+                SeveralElements::Mixed(count) => OsOpenIntent::MultipleFiles(count),
+            },
         };
         let mut slot = self.lock();
         slot.generation += 1;
@@ -205,6 +224,23 @@ fn analyze_pending_intent_with(
                 }
                 // A newer gesture replaced it between peek and claim —
                 // analyze THAT one instead.
+                continue;
+            }
+            OsOpenIntent::TooManyArchives(_) => {
+                if state.take_if(generation) {
+                    return Ok(OsOpenAnalysisDto::too_many_archives());
+                }
+                continue;
+            }
+            // A batch is a LIST: nothing is read here (each archive is
+            // analyzed on its own afterwards), so this settlement cannot
+            // fail.
+            OsOpenIntent::Archives(archives) => {
+                if state.take_if(generation) {
+                    return Ok(OsOpenAnalysisDto::Archives {
+                        archives: super::drop_intent::archive_batch_entries(&archives),
+                    });
+                }
                 continue;
             }
             // An OS-opened `.zip` is a structured archive (the community
@@ -353,6 +389,74 @@ mod tests {
         assert!(offered);
         let (_, intent) = state.peek().expect("intent present");
         assert_eq!(intent, OsOpenIntent::MultipleFiles(3));
+    }
+
+    #[test]
+    fn offer_with_several_pack_archives_yields_a_batch_resolved_against_the_cwd() {
+        let state = OsOpenState::new();
+        let offered = state.offer(
+            &strings(&["/tmp/a.zip", "b.7Z", "c.plain.pk"]),
+            Path::new("/home/moi"),
+        );
+        assert!(offered);
+        let (_, intent) = state.peek().expect("intent present");
+        assert_eq!(
+            intent,
+            OsOpenIntent::Archives(vec![
+                PathBuf::from("/tmp/a.zip"),
+                PathBuf::from("/home/moi/b.7Z"),
+                PathBuf::from("/home/moi/c.plain.pk"),
+            ])
+        );
+        // The batch is handed as a list — none of these files is read.
+        let dto = analyze_pending_intent(&state).expect("analyze");
+        let OsOpenAnalysisDto::Archives { archives } = dto else {
+            panic!("a batch");
+        };
+        assert_eq!(archives.len(), 3);
+        assert_eq!(
+            archives[1],
+            crate::ipc::dto::ArchiveBatchEntryDto::Archive {
+                archive_name: "b.7Z".into(),
+                archive_path: "/home/moi/b.7Z".into(),
+            }
+        );
+        assert_eq!(
+            analyze_pending_intent(&state).expect("analyze"),
+            OsOpenAnalysisDto::None
+        );
+    }
+
+    #[test]
+    fn one_file_that_is_not_an_archive_keeps_the_gesture_a_calm_limit() {
+        let state = OsOpenState::new();
+        state.offer(
+            &strings(&["/tmp/a.zip", "/tmp/histoire.rustory"]),
+            Path::new("/tmp"),
+        );
+        let (_, intent) = state.peek().expect("intent present");
+        assert_eq!(intent, OsOpenIntent::MultipleFiles(2));
+    }
+
+    #[test]
+    fn more_archives_than_a_batch_holds_are_a_named_limit() {
+        use crate::application::import_export::drop_intent::MAX_ARCHIVE_BATCH_ITEMS;
+        let state = OsOpenState::new();
+        let archives: Vec<OsString> = (0..=MAX_ARCHIVE_BATCH_ITEMS)
+            .map(|index| OsString::from(format!("/tmp/pack-{index}.zip")))
+            .collect();
+        state.offer(&archives, Path::new("/tmp"));
+        let (_, intent) = state.peek().expect("intent present");
+        assert_eq!(
+            intent,
+            OsOpenIntent::TooManyArchives(MAX_ARCHIVE_BATCH_ITEMS + 1)
+        );
+        let dto = analyze_pending_intent(&state).expect("analyze");
+        assert_eq!(dto, OsOpenAnalysisDto::too_many_archives());
+        let OsOpenAnalysisDto::MultipleFiles { message } = dto else {
+            panic!("the calm limit");
+        };
+        assert!(message.contains(&MAX_ARCHIVE_BATCH_ITEMS.to_string()));
     }
 
     #[test]

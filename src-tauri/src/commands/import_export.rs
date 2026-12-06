@@ -21,10 +21,11 @@ use crate::ipc::dto::import_export::state_db_tag;
 use crate::ipc::dto::import_export::ContentSourcePolicyDto;
 use crate::ipc::dto::{
     AcceptArchiveCreationInputDto, AcceptArtifactImportInputDto, AcceptStructuredCreationInputDto,
-    ArchiveCreationAnalysisDto, DropAnalysisDto, ExportStoryArchiveOutcomeDto,
-    ExportStoryDialogInputDto, ExportStoryDialogOutcomeDto, ImportArtifactAnalysisDto,
-    OsOpenAnalysisDto, RssCreationOutcomeDto, RssItemRefDto, RssPreviewDto, StoryCardDto,
-    StructuredCreationAnalysisDto, WebCreationOutcomeDto, WebPreviewDto,
+    AnalyzeArchiveAtInputDto, ArchiveCreationAnalysisDto, DropAnalysisDto,
+    ExportStoryArchiveOutcomeDto, ExportStoryDialogInputDto, ExportStoryDialogOutcomeDto,
+    ImportArtifactAnalysisDto, OsOpenAnalysisDto, RssCreationOutcomeDto, RssItemRefDto,
+    RssPreviewDto, StoryCardDto, StructuredCreationAnalysisDto, WebCreationOutcomeDto,
+    WebPreviewDto,
 };
 use crate::AppState;
 
@@ -756,32 +757,55 @@ const ARCHIVE_DIALOG_FILTER_NAME: &str = "Archive de pack";
 /// exists ONLY to be passed back
 /// to `accept_structured_archive_creation` — never rendered, persisted or
 /// logged (PII).
+///
+/// The dialog lets SEVERAL archives be picked at once. One archive is
+/// analyzed right here, as it always was; several are handed back as a
+/// BATCH — the list of the archives, none of them read yet: each is then
+/// analyzed through [`analyze_structured_archive_at`] and created through
+/// [`accept_structured_archive_creation`], one after the other.
 #[tauri::command]
 pub async fn analyze_structured_archive_for_creation(
     app: AppHandle,
 ) -> Result<ArchiveCreationAnalysisDto, AppError> {
-    let (tx, mut rx) = async_runtime::channel::<Option<FilePath>>(1);
+    let (tx, mut rx) = async_runtime::channel::<Option<Vec<FilePath>>>(1);
     file_dialog(&app)
         .add_filter(
             ARCHIVE_DIALOG_FILTER_NAME,
             &import_export::drop_intent::PACK_ARCHIVE_EXTENSIONS,
         )
-        .pick_file(move |path| {
-            let _ = tx.try_send(path);
+        .pick_files(move |paths| {
+            let _ = tx.try_send(paths);
         });
 
     let picked = match rx.recv().await {
         Some(inner) => inner,
         None => return Err(structured_creation::dialog_failed_error()),
     };
-    let Some(file) = picked else {
+    let Some(files) = picked else {
         return Ok(ArchiveCreationAnalysisDto::Cancelled);
     };
-    let path = file
-        .as_path()
-        .map(|p| p.to_path_buf())
-        .ok_or_else(structured_creation::non_filesystem_path_error)?;
-    remember_dialog_choice(&path);
+    let mut paths = files
+        .iter()
+        .map(|file| {
+            file.as_path()
+                .map(Path::to_path_buf)
+                .ok_or_else(structured_creation::non_filesystem_path_error)
+        })
+        .collect::<Result<Vec<PathBuf>, AppError>>()?;
+    // A dialog validated with nothing chosen is a cancelled one.
+    let Some(first) = paths.first() else {
+        return Ok(ArchiveCreationAnalysisDto::Cancelled);
+    };
+    remember_dialog_choice(first);
+    if paths.len() > 1 {
+        if paths.len() > import_export::drop_intent::MAX_ARCHIVE_BATCH_ITEMS {
+            return Err(import_export::archive_creation::too_many_archives_error());
+        }
+        return Ok(ArchiveCreationAnalysisDto::Archives {
+            archives: import_export::drop_intent::archive_batch_entries(&paths),
+        });
+    }
+    let path = paths.remove(0);
     // Same UTF-8 wire discipline as the folder flow: a non-UTF-8 path
     // cannot round-trip verbatim to the accept phase.
     let archive_path = path
@@ -791,6 +815,31 @@ pub async fn analyze_structured_archive_for_creation(
 
     let outcome =
         async_runtime::spawn_blocking(move || import_export::analyze_structured_archive(&path))
+            .await
+            .map_err(|_| structured_creation::spawn_blocking_join_error())??;
+
+    Ok(ArchiveCreationAnalysisDto::analyzed(
+        &outcome.analysis,
+        outcome.archive_name,
+        archive_path,
+    ))
+}
+
+/// Analyze ONE archive of a batch — several archives picked, dropped or
+/// opened in one gesture — named by the path its batch entry carried.
+/// The picker's analysis without its dialog: bounded reads only, ZERO
+/// mutation, ZERO extraction, the same typed verdict (`analyzed`). An
+/// element that is not a readable regular file rejects with the
+/// `file_read` transport error, which the batch shows on that element
+/// alone.
+#[tauri::command]
+pub async fn analyze_structured_archive_at(
+    input: AnalyzeArchiveAtInputDto,
+) -> Result<ArchiveCreationAnalysisDto, AppError> {
+    let archive_path = input.archive_path;
+    let path = PathBuf::from(&archive_path);
+    let outcome =
+        async_runtime::spawn_blocking(move || import_export::analyze_structured_archive_at(&path))
             .await
             .map_err(|_| structured_creation::spawn_blocking_join_error())??;
 

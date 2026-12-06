@@ -209,7 +209,8 @@ export interface AcceptArtifactImportInput {
 // The `analyzed` variant COMPOSES the exact field set of the dialog-import
 // verdict (same keys, same coherence rules — one guard validates both);
 // `none` is the total silent no-op; `multipleFiles` carries the Rust-frozen
-// calm-limit copy, rendered verbatim.
+// calm-limit copy, rendered verbatim; `archives` is a BATCH of pack
+// archives opened together — a list, none of them analyzed yet.
 
 /** Tagged outcome of `analyze_os_open_request`. A transport failure (the
  *  file became unreadable) rejects with a normalized `AppError` instead —
@@ -221,7 +222,8 @@ export type OsOpenAnalysis =
   | ({ kind: "archive" } & Omit<
       Extract<ArchiveCreationAnalysis, { kind: "analyzed" }>,
       "kind"
-    >);
+    >)
+  | { kind: "archives"; archives: ArchiveBatchEntry[] };
 
 /**
  * Runtime guard for an [`OsOpenAnalysis`] payload. Fail-closed: the
@@ -245,6 +247,9 @@ export function isOsOpenAnalysis(value: unknown): value is OsOpenAnalysis {
   }
   if (c.kind === "archive") {
     return isArchiveCreationAnalysis({ ...c, kind: "analyzed" });
+  }
+  if (c.kind === "archives") {
+    return Object.keys(c).length === 2 && isArchiveBatchEntries(c.archives);
   }
   return c.kind === "analyzed" && isImportArtifactAnalysis(value);
 }
@@ -453,11 +458,77 @@ export type ArchiveCreationAnalysis =
        *  accept call ONLY. Never rendered, never persisted, never logged. */
       archivePath: string;
     }
+  /** SEVERAL archives picked in the same dialog: the batch, as the list
+   *  of the archives — none of them analyzed yet. */
+  | { kind: "archives"; archives: ArchiveBatchEntry[] }
   | { kind: "cancelled" };
+
+/** One element of a BATCH of pack archives — several archives picked,
+ *  dropped or opened in one gesture. Mirror of
+ *  `src-tauri/src/ipc/dto/import_export.rs::ArchiveBatchEntryDto`. The
+ *  batch is a list: each `archive` is then analyzed on its own
+ *  (`analyze_structured_archive_at`) and created on its own. */
+export type ArchiveBatchEntry =
+  | {
+      kind: "archive";
+      /** The archive's basename — the only name the surface renders. */
+      archiveName: string;
+      /** The absolute path, round-tripped to the analysis and to the
+       *  accept ONLY. Never rendered, never persisted, never logged. */
+      archivePath: string;
+    }
+  /** An element that cannot be handed to the analysis at all, with the
+   *  Rust-carried reason. */
+  | { kind: "unreadable"; archiveName: string; message: string };
+
+/** The fewest elements a batch holds: one archive is the single flow. */
+const MIN_ARCHIVE_BATCH_ENTRIES = 2;
+
+/**
+ * Runtime guard for the entries of a batch of archives. Fail-closed: a
+ * batch holds at least two elements (one archive is never a batch), every
+ * name is non-empty, a path or a reason is never an empty string, and no
+ * entry carries a field of the other kind.
+ */
+export function isArchiveBatchEntries(
+  value: unknown,
+): value is ArchiveBatchEntry[] {
+  if (!Array.isArray(value) || value.length < MIN_ARCHIVE_BATCH_ENTRIES) {
+    return false;
+  }
+  return value.every((entry) => {
+    if (typeof entry !== "object" || entry === null) return false;
+    const c = entry as Record<string, unknown>;
+    if (typeof c.archiveName !== "string" || c.archiveName.length === 0) {
+      return false;
+    }
+    if (c.kind === "archive") {
+      return (
+        Object.keys(c).length === 3 &&
+        typeof c.archivePath === "string" &&
+        c.archivePath.length > 0
+      );
+    }
+    if (c.kind === "unreadable") {
+      return (
+        Object.keys(c).length === 3 &&
+        typeof c.message === "string" &&
+        c.message.length > 0
+      );
+    }
+    return false;
+  });
+}
 
 /** Input to `accept_structured_archive_creation` — the archive pointer,
  *  verbatim. */
 export interface AcceptArchiveCreationInput {
+  archivePath: string;
+}
+
+/** Input to `analyze_structured_archive_at` — the pointer of ONE archive of
+ *  a batch, verbatim. */
+export interface AnalyzeArchiveAtInput {
   archivePath: string;
 }
 
@@ -991,6 +1062,9 @@ export function isArchiveCreationAnalysis(
   if (c.kind === "cancelled") {
     return Object.keys(c).length === 1;
   }
+  if (c.kind === "archives") {
+    return Object.keys(c).length === 2 && isArchiveBatchEntries(c.archives);
+  }
   if (c.kind !== "analyzed") return false;
   if (typeof c.quality !== "string" || !IMPORT_QUALITIES.has(c.quality)) {
     return false;
@@ -1047,7 +1121,8 @@ export function isArchiveCreationAnalysis(
 // picker folder `analyzed` verdict (same keys, same coherence rules — the
 // existing guards validate both, modulo the tag); `none` is the total
 // silent no-op; `multipleItems` carries the Rust-frozen calm-limit copy,
-// rendered verbatim.
+// rendered verbatim; `archives` is a BATCH of pack archives dropped
+// together — a list, none of them analyzed yet.
 
 /** Tagged outcome of `analyze_drop_request`. A transport failure (the
  *  dropped element became unreadable) rejects with a normalized `AppError`
@@ -1067,7 +1142,8 @@ export type DropAnalysis =
   | ({ kind: "archive" } & Omit<
       Extract<ArchiveCreationAnalysis, { kind: "analyzed" }>,
       "kind"
-    >);
+    >)
+  | { kind: "archives"; archives: ArchiveBatchEntry[] };
 
 /**
  * Runtime guard for a [`DropAnalysis`] payload. Fail-closed: the
@@ -1097,6 +1173,9 @@ export function isDropAnalysis(value: unknown): value is DropAnalysis {
   }
   if (c.kind === "archive") {
     return isArchiveCreationAnalysis({ ...c, kind: "analyzed" });
+  }
+  if (c.kind === "archives") {
+    return Object.keys(c).length === 2 && isArchiveBatchEntries(c.archives);
   }
   return false;
 }

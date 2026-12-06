@@ -8,9 +8,9 @@
 //! them.
 
 use rustory_lib::ipc::dto::{
-    ImportArtifactAnalysisDto, ImportAspectDto, ImportCategoryDto, ImportFindingDto,
-    ImportQualityDto, ImportStateDto, ImportableContentDto, OsOpenAnalysisDto,
-    OS_OPEN_MULTIPLE_FILES_MESSAGE,
+    ArchiveBatchEntryDto, ImportArtifactAnalysisDto, ImportAspectDto, ImportCategoryDto,
+    ImportFindingDto, ImportQualityDto, ImportStateDto, ImportableContentDto, OsOpenAnalysisDto,
+    OS_OPEN_MULTIPLE_FILES_MESSAGE, OS_OPEN_TOO_MANY_ARCHIVES_MESSAGE,
 };
 use rustory_lib::ipc::events::{OsOpenRequestedEvent, EVENT_OS_OPEN_REQUESTED};
 use serde_json::json;
@@ -46,13 +46,51 @@ fn multiple_files_carries_the_frozen_copy_byte_for_byte() {
         v,
         json!({
             "kind": "multipleFiles",
-            "message": "Rustory ouvre un fichier à la fois. Rouvre chaque fichier séparément.",
+            "message": "Rustory ouvre plusieurs fichiers ensemble seulement si ce sont tous des archives de pack. Rouvre les autres fichiers un par un.",
         })
     );
     // The constant IS the wire copy — one literal, carried by the DTO.
     assert_eq!(
         OS_OPEN_MULTIPLE_FILES_MESSAGE,
-        "Rustory ouvre un fichier à la fois. Rouvre chaque fichier séparément."
+        "Rustory ouvre plusieurs fichiers ensemble seulement si ce sont tous des archives de pack. Rouvre les autres fichiers un par un."
+    );
+}
+
+#[test]
+fn too_many_archives_rides_the_multiple_files_kind_with_its_own_frozen_copy() {
+    let v = serde_json::to_value(OsOpenAnalysisDto::too_many_archives()).expect("ser");
+    assert_eq!(
+        v,
+        json!({
+            "kind": "multipleFiles",
+            "message": "Rustory ouvre au plus 100 archives de pack à la fois. Ouvre-les en plusieurs fois.",
+        })
+    );
+    assert_eq!(
+        OS_OPEN_TOO_MANY_ARCHIVES_MESSAGE,
+        "Rustory ouvre au plus 100 archives de pack à la fois. Ouvre-les en plusieurs fois."
+    );
+}
+
+#[test]
+fn a_batch_of_archives_is_a_tagged_list_of_tagged_entries() {
+    let v = serde_json::to_value(OsOpenAnalysisDto::Archives {
+        archives: vec![ArchiveBatchEntryDto::Archive {
+            archive_name: "Le premier.zip".into(),
+            archive_path: "/home/moi/Le premier.zip".into(),
+        }],
+    })
+    .expect("ser");
+    assert_eq!(
+        v,
+        json!({
+            "kind": "archives",
+            "archives": [{
+                "kind": "archive",
+                "archiveName": "Le premier.zip",
+                "archivePath": "/home/moi/Le premier.zip",
+            }],
+        })
     );
 }
 

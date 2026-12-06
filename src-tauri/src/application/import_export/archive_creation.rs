@@ -125,6 +125,40 @@ pub fn analyze_structured_archive(archive_path: &Path) -> Result<ArchiveCreation
     analyze_picked_archive(archive_path).map(|(outcome, _converted)| outcome)
 }
 
+/// [`analyze_structured_archive`] for ONE archive of a batch — several
+/// archives picked, dropped or opened in one gesture, each analyzed on its
+/// own. The same verdicts, under the transport discipline of a dropped
+/// archive: an element that is not a regular file — before the analysis or
+/// once it ran — is a READ failure, never a calm verdict about a file that
+/// is not there.
+pub fn analyze_structured_archive_at(
+    archive_path: &Path,
+) -> Result<ArchiveCreationOutcome, AppError> {
+    let regular_file = |path: &Path| match std::fs::metadata(path) {
+        Err(_) => Err(super::import::file_read_error("metadata")),
+        Ok(meta) if !meta.is_file() => Err(super::import::file_read_error("not_regular_file")),
+        Ok(_) => Ok(()),
+    };
+    regular_file(archive_path)?;
+    let outcome = analyze_structured_archive(archive_path)?;
+    regular_file(archive_path)?;
+    Ok(outcome)
+}
+
+/// More archives were picked in one dialog than a batch holds: nothing is
+/// analyzed. The refusal names the bound and the gesture left.
+pub fn too_many_archives_error() -> AppError {
+    AppError::import_failed(
+        "Création impossible: Rustory importe au plus 100 archives de pack à la fois.",
+        "Choisis moins d'archives puis recommence.",
+    )
+    .with_details(serde_json::json!({
+        "source": "archive_batch",
+        "stage": "too_many_archives",
+        "max": super::drop_intent::MAX_ARCHIVE_BATCH_ITEMS,
+    }))
+}
+
 /// [`analyze_structured_archive`], plus what it takes to write the
 /// documented archive when the picked one is not it (`None` for the
 /// documented archive itself, and for an archive that blocks).
@@ -1936,6 +1970,68 @@ mod tests {
             findings[0].message,
             "L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair. Corrige l'archive puis relance l'analyse."
         );
+    }
+
+    #[test]
+    fn one_archive_of_a_batch_is_analyzed_like_a_picked_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Les Bestioles.29F4E954.plain.pk");
+        write_entries(
+            &path,
+            &plain_export_entries(&menu_pack(), Some("Les Bestioles")),
+        );
+        let picked = analyze_structured_archive(&path).expect("picked");
+        let of_a_batch = analyze_structured_archive_at(&path).expect("of a batch");
+        assert_eq!(of_a_batch.archive_name, picked.archive_name);
+        assert_eq!(of_a_batch.descriptor_checksum, picked.descriptor_checksum);
+        assert_eq!(of_a_batch.analysis.quality, picked.analysis.quality);
+        assert_eq!(
+            of_a_batch
+                .analysis
+                .creatable
+                .map(|creatable| creatable.title),
+            Some("Les Bestioles".to_string())
+        );
+    }
+
+    #[test]
+    fn an_element_of_a_batch_that_is_not_a_regular_file_is_a_read_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stage_of = |err: AppError| -> String {
+            assert_eq!(err.code, crate::domain::shared::AppErrorCode::ImportFailed);
+            let wire = serde_json::to_value(&err).expect("serialize");
+            assert_eq!(wire["details"]["source"], "file_read");
+            wire["details"]["stage"]
+                .as_str()
+                .expect("stage")
+                .to_string()
+        };
+        // Gone since it was listed: never a calm verdict about a file that
+        // is not there.
+        let gone = dir.path().join("parti.zip");
+        assert_eq!(
+            stage_of(analyze_structured_archive_at(&gone).expect_err("gone")),
+            "metadata"
+        );
+        // A folder that only bears an archive's name.
+        let folder = dir.path().join("un-dossier.zip");
+        std::fs::create_dir(&folder).expect("folder");
+        assert_eq!(
+            stage_of(analyze_structured_archive_at(&folder).expect_err("folder")),
+            "not_regular_file"
+        );
+    }
+
+    #[test]
+    fn the_refusal_of_too_many_picked_archives_names_the_bound() {
+        let err = too_many_archives_error();
+        assert_eq!(err.code, crate::domain::shared::AppErrorCode::ImportFailed);
+        let max = crate::application::import_export::drop_intent::MAX_ARCHIVE_BATCH_ITEMS;
+        assert!(err.message.contains(&max.to_string()), "{}", err.message);
+        assert!(err.user_action.is_some());
+        let wire = serde_json::to_value(&err).expect("serialize");
+        assert_eq!(wire["details"]["source"], "archive_batch");
+        assert_eq!(wire["details"]["max"], max);
     }
 
     #[test]

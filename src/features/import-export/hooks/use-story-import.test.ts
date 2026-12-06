@@ -285,9 +285,50 @@ describe("useStoryImport", () => {
     expect(result.current.origin).toBe("dialog");
   });
 
+  it("analyzeFromOsOpen hands a batch of archives to the caller without touching the machine", async () => {
+    const archives = [
+      { kind: "archive" as const, archiveName: "a.zip", archivePath: "/home/user/a.zip" },
+      { kind: "archive" as const, archiveName: "b.7z", archivePath: "/home/user/b.7z" },
+    ];
+    vi.mocked(analyzeOsOpenRequest).mockResolvedValueOnce({
+      kind: "archives",
+      archives,
+    });
+    const { result } = renderHook(() => useStoryImport());
+    let outcome;
+    await act(async () => {
+      outcome = await result.current.analyzeFromOsOpen();
+    });
+    expect(outcome).toEqual({ kind: "archives", archives });
+    // A batch belongs to its own machine — this one stays idle.
+    expect(result.current.status).toEqual({ kind: "idle" });
+  });
+
+  it("analyzeFromDrop hands a batch of archives to the caller without touching the machine", async () => {
+    const archives = [
+      { kind: "archive" as const, archiveName: "a.zip", archivePath: "/home/user/a.zip" },
+      {
+        kind: "unreadable" as const,
+        archiveName: "b.zip",
+        message: "Création impossible: le système a renvoyé un emplacement non local.",
+      },
+    ];
+    vi.mocked(analyzeDropRequest).mockResolvedValueOnce({
+      kind: "archives",
+      archives,
+    });
+    const { result } = renderHook(() => useStoryImport());
+    let outcome;
+    await act(async () => {
+      outcome = await result.current.analyzeFromDrop();
+    });
+    expect(outcome).toEqual({ kind: "archives", archives });
+    expect(result.current.status).toEqual({ kind: "idle" });
+  });
+
   it("analyzeFromOsOpen returns the multipleFiles calm limit without touching the machine", async () => {
     const message =
-      "Rustory ouvre un fichier à la fois. Rouvre chaque fichier séparément.";
+      "Rustory ouvre plusieurs fichiers ensemble seulement si ce sont tous des archives de pack. Rouvre les autres fichiers un par un.";
     vi.mocked(analyzeOsOpenRequest).mockResolvedValueOnce({
       kind: "multipleFiles",
       message,
@@ -670,7 +711,7 @@ describe("useStoryImport", () => {
 
   it("analyzeFromDrop returns the multipleItems calm limit without touching the machine", async () => {
     const message =
-      "Rustory traite un seul élément déposé à la fois. Dépose chaque élément séparément.";
+      "Rustory traite plusieurs éléments déposés ensemble seulement si ce sont tous des archives de pack. Dépose les autres éléments un par un.";
     vi.mocked(analyzeDropRequest).mockResolvedValueOnce({
       kind: "multipleItems",
       message,

@@ -140,6 +140,64 @@ describe("useArchiveCreation", () => {
     });
   });
 
+  it("hands SEVERAL picked archives back as a batch, and shows nothing of them itself", async () => {
+    const archives = [
+      { kind: "archive" as const, archiveName: "a.zip", archivePath: "/home/user/a.zip" },
+      { kind: "archive" as const, archiveName: "b.7z", archivePath: "/home/user/b.7z" },
+    ];
+    vi.mocked(analyzeStructuredArchiveForCreation).mockResolvedValueOnce({
+      kind: "archives",
+      archives,
+    });
+    const { result } = renderHook(() => useArchiveCreation());
+    let batch: unknown;
+    await act(async () => {
+      batch = await result.current.pickAndAnalyze();
+    });
+    // The batch is the caller's to hand to the machine that carries
+    // batches: this one holds ONE archive and stays idle.
+    expect(batch).toEqual(archives);
+    expect(result.current.status).toEqual({ kind: "idle" });
+  });
+
+  it("restores the review it was opened over when a batch is picked", async () => {
+    vi.mocked(analyzeStructuredArchiveForCreation)
+      .mockResolvedValueOnce(ARCHIVE_ANALYZED_CLEAN)
+      .mockResolvedValueOnce({
+        kind: "archives",
+        archives: [
+          { kind: "archive", archiveName: "a.zip", archivePath: "/home/user/a.zip" },
+          { kind: "archive", archiveName: "b.7z", archivePath: "/home/user/b.7z" },
+        ],
+      });
+    const { result } = renderHook(() => useArchiveCreation());
+    await act(async () => {
+      await result.current.pickAndAnalyze();
+    });
+    await act(async () => {
+      await result.current.pickAndAnalyze();
+    });
+    expect(result.current.status).toEqual({
+      kind: "review",
+      verdict: ARCHIVE_ANALYZED_CLEAN,
+    });
+  });
+
+  it("resolves to null for one archive, a cancelled dialog and a failed analysis", async () => {
+    vi.mocked(analyzeStructuredArchiveForCreation)
+      .mockResolvedValueOnce(ARCHIVE_ANALYZED_CLEAN)
+      .mockResolvedValueOnce({ kind: "cancelled" })
+      .mockRejectedValueOnce(new Error("boom"));
+    const { result } = renderHook(() => useArchiveCreation());
+    for (let pick = 0; pick < 3; pick += 1) {
+      let batch: unknown = "unset";
+      await act(async () => {
+        batch = await result.current.pickAndAnalyze();
+      });
+      expect(batch).toBeNull();
+    }
+  });
+
   it("accepts a creatable verdict, invalidates the cache and lands created", async () => {
     vi.mocked(analyzeStructuredArchiveForCreation).mockResolvedValueOnce(
       ARCHIVE_ANALYZED_CLEAN,
@@ -308,7 +366,7 @@ describe("useArchiveCreation", () => {
         }),
     );
     const { result } = renderHook(() => useArchiveCreation());
-    let first: Promise<void>;
+    let first: Promise<unknown>;
     act(() => {
       first = result.current.pickAndAnalyze();
     });

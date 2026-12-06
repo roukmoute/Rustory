@@ -5,6 +5,7 @@ import type {
   AcceptArchiveCreationInput,
   AcceptArtifactImportInput,
   AcceptStructuredCreationInput,
+  AnalyzeArchiveAtInput,
   ArchiveCreationAnalysis,
   ContentSourcePolicy,
   DropAnalysis,
@@ -433,6 +434,32 @@ export async function analyzeStructuredArchiveForCreation(): Promise<ArchiveCrea
   if (!isArchiveCreationAnalysis(raw)) {
     throw new StructuredCreationContractDriftError(
       "analyze_structured_archive_for_creation",
+      raw,
+    );
+  }
+  return raw;
+}
+
+/**
+ * Analyze ONE archive of a batch — several archives picked, dropped or
+ * opened in one gesture — named by the pointer its batch entry carried.
+ * The picker's analysis without its dialog: it resolves to the `analyzed`
+ * verdict and nothing else (a `cancelled` or `archives` answer is a
+ * contract drift). An element that is not a readable file rejects with a
+ * normalized `AppError`, which the batch shows on that element alone.
+ */
+export async function analyzeStructuredArchiveAt(
+  input: AnalyzeArchiveAtInput,
+): Promise<Extract<ArchiveCreationAnalysis, { kind: "analyzed" }>> {
+  let raw: unknown;
+  try {
+    raw = await invoke<unknown>("analyze_structured_archive_at", { input });
+  } catch (err) {
+    throw toAppError(err);
+  }
+  if (!isArchiveCreationAnalysis(raw) || raw.kind !== "analyzed") {
+    throw new StructuredCreationContractDriftError(
+      "analyze_structured_archive_at",
       raw,
     );
   }

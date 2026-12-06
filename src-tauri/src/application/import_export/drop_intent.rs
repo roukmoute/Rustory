@@ -16,7 +16,10 @@
 //!   `file://` conversion. Only EMPTY paths are discarded.
 //! - ONE pending intent at a time; a newer offer REPLACES it (the user's
 //!   last gesture wins — within THIS channel). Several elements in ONE
-//!   gesture become a single `MultipleItems` intent — NOTHING is
+//!   gesture are a BATCH when every one is named as a pack archive: the
+//!   list is handed over and each archive is then analyzed and created on
+//!   its own. Any other several-element gesture (or more archives than a
+//!   batch holds) becomes a single calm-limit intent — NOTHING is
 //!   processed, neither the first element nor the rest.
 //! - Classification happens at ANALYSIS time via `fs::metadata` (which
 //!   follows symlinks, like a picker — the no-follow hardening joins the
@@ -32,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::domain::shared::AppError;
-use crate::ipc::dto::import_export::DropAnalysisDto;
+use crate::ipc::dto::import_export::{ArchiveBatchEntryDto, DropAnalysisDto};
 
 use super::import::{analyze_artifact, file_read_error, read_artifact_bounded};
 use super::structured_creation::{
@@ -45,11 +48,75 @@ pub enum DropIntent {
     /// Exactly one dropped element — classified (file vs folder) at
     /// analysis time, never at drop time.
     Item(PathBuf),
-    /// Several elements in ONE gesture — a calm named limit; nothing is
-    /// partially processed. The count names the gesture's size (asserted
-    /// by the filtering tests) — the wire verdict carries the frozen copy
-    /// alone.
+    /// Several elements in ONE gesture that are not all pack archives — a
+    /// calm named limit; nothing is partially processed. The count names
+    /// the gesture's size (asserted by the filtering tests) — the wire
+    /// verdict carries the frozen copy alone.
     MultipleItems(usize),
+    /// Several PACK ARCHIVES in one gesture (every element named as one,
+    /// within [`MAX_ARCHIVE_BATCH_ITEMS`]) — a batch: each archive is then
+    /// analyzed and created on its own. None is read at offer time.
+    Archives(Vec<PathBuf>),
+    /// More pack archives in one gesture than a batch holds — a calm named
+    /// limit; nothing is processed.
+    TooManyArchives(usize),
+}
+
+/// How many pack archives ONE gesture may hand as a batch — picked,
+/// dropped or opened together. An anti-runaway bound: each archive of a
+/// batch is analyzed, then created, one after the other.
+pub const MAX_ARCHIVE_BATCH_ITEMS: usize = 100;
+
+/// What SEVERAL elements handed in one gesture are, told from their NAMES
+/// alone — no I/O at offer time; the analysis judges each content later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SeveralElements {
+    /// Every one is named as a pack archive, within the batch bound.
+    Archives(Vec<PathBuf>),
+    /// Every one is named as a pack archive, beyond the batch bound.
+    TooManyArchives(usize),
+    /// At least one is not named as a pack archive.
+    Mixed(usize),
+}
+
+/// Classify the elements of one gesture (two or more). Shared by the drop
+/// and the OS-open channels: ONE rule for what a batch is.
+pub(crate) fn classify_several(candidates: Vec<PathBuf>) -> SeveralElements {
+    let count = candidates.len();
+    if !candidates.iter().all(|path| is_pack_archive_path(path)) {
+        SeveralElements::Mixed(count)
+    } else if count > MAX_ARCHIVE_BATCH_ITEMS {
+        SeveralElements::TooManyArchives(count)
+    } else {
+        SeveralElements::Archives(candidates)
+    }
+}
+
+/// The wire entries of a batch of archives, in the order they were handed:
+/// each one's basename and the path the analysis and the accept take back.
+/// An element whose path cannot cross the UTF-8 wire verbatim is listed
+/// with the reason it cannot be read — never dropped silently, never
+/// altered (a lossy conversion would name ANOTHER file).
+pub(crate) fn archive_batch_entries(paths: &[PathBuf]) -> Vec<ArchiveBatchEntryDto> {
+    paths
+        .iter()
+        .map(|path| {
+            let archive_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "archive".to_string());
+            match path.to_str() {
+                Some(archive_path) => ArchiveBatchEntryDto::Archive {
+                    archive_name,
+                    archive_path: archive_path.to_string(),
+                },
+                None => ArchiveBatchEntryDto::Unreadable {
+                    archive_name,
+                    message: non_filesystem_path_error().message,
+                },
+            }
+        })
+        .collect()
 }
 
 /// The (at most one) pending intent plus the monotonic generation of the
@@ -94,7 +161,9 @@ impl DropIntentState {
     /// the native drag-drop hands absolute, clean paths — only EMPTY
     /// paths are discarded (a `-`-prefixed name is a legitimate
     /// candidate); 0 candidates → no-op (a pending intent survives);
-    /// 1 candidate → [`DropIntent::Item`]; ≥ 2 candidates →
+    /// 1 candidate → [`DropIntent::Item`]; ≥ 2 candidates → a batch when
+    /// every one is named as a pack archive ([`DropIntent::Archives`], or
+    /// [`DropIntent::TooManyArchives`] beyond the batch bound), else
     /// [`DropIntent::MultipleItems`] (no partial processing).
     pub fn offer_dropped(&self, paths: Vec<PathBuf>) -> bool {
         let mut candidates: Vec<PathBuf> = paths
@@ -105,7 +174,11 @@ impl DropIntentState {
         let intent = match candidates.len() {
             0 => return false,
             1 => DropIntent::Item(candidates.remove(0)),
-            n => DropIntent::MultipleItems(n),
+            _ => match classify_several(candidates) {
+                SeveralElements::Archives(archives) => DropIntent::Archives(archives),
+                SeveralElements::TooManyArchives(count) => DropIntent::TooManyArchives(count),
+                SeveralElements::Mixed(count) => DropIntent::MultipleItems(count),
+            },
         };
         let mut slot = self.lock();
         slot.generation += 1;
@@ -175,6 +248,11 @@ pub fn analyze_pending_drop(state: &DropIntentState) -> Result<DropAnalysisDto, 
 /// The loop settles on the NEWEST intent, never a stale one:
 /// - No pending intent → [`DropAnalysisDto::None`] (total silent no-op).
 /// - `MultipleItems` → claimed by generation + the frozen calm-limit copy.
+/// - `TooManyArchives` → claimed the same, with the copy that names the
+///   batch bound.
+/// - `Archives` → claimed by generation + the LIST of the batch: nothing
+///   is read here (each archive is analyzed on its own afterwards), so
+///   this settlement cannot fail.
 /// - `Item` → classified by `fs::metadata` (follows symlinks, like a
 ///   picker): a regular FILE goes through the bounded read then the
 ///   UNCHANGED [`analyze_artifact`] pipeline (same authority, same
@@ -206,6 +284,20 @@ fn analyze_pending_drop_with(
                 }
                 // A newer gesture replaced it between peek and claim —
                 // analyze THAT one instead.
+                continue;
+            }
+            DropIntent::TooManyArchives(_) => {
+                if state.take_if(generation) {
+                    return Ok(DropAnalysisDto::too_many_archives());
+                }
+                continue;
+            }
+            DropIntent::Archives(archives) => {
+                if state.take_if(generation) {
+                    return Ok(DropAnalysisDto::Archives {
+                        archives: archive_batch_entries(&archives),
+                    });
+                }
                 continue;
             }
             DropIntent::Item(path) => path,
@@ -448,6 +540,113 @@ mod tests {
         assert!(offered);
         let (_, intent) = state.peek().expect("intent present");
         assert_eq!(intent, DropIntent::MultipleItems(3));
+    }
+
+    #[test]
+    fn offer_with_several_pack_archives_yields_a_batch_in_the_order_dropped() {
+        let state = DropIntentState::new();
+        // Named as archives, whatever the case of the extension — and never
+        // read: none of these files exists.
+        let dropped = paths(&["/tmp/b.7z", "/tmp/a.ZIP", "/tmp/c.plain.pk"]);
+        assert!(state.offer_dropped(dropped.clone()));
+        let (_, intent) = state.peek().expect("intent present");
+        assert_eq!(intent, DropIntent::Archives(dropped));
+    }
+
+    #[test]
+    fn one_element_that_is_not_an_archive_keeps_the_gesture_a_calm_limit() {
+        for mixed in [
+            paths(&["/tmp/a.zip", "/tmp/histoire.rustory"]),
+            paths(&["/tmp/a.zip", "/tmp/b.7z", "/tmp/un-dossier"]),
+        ] {
+            let state = DropIntentState::new();
+            let count = mixed.len();
+            assert!(state.offer_dropped(mixed));
+            let (_, intent) = state.peek().expect("intent present");
+            assert_eq!(intent, DropIntent::MultipleItems(count));
+        }
+    }
+
+    #[test]
+    fn more_archives_than_a_batch_holds_are_a_named_limit() {
+        let archives = |count: usize| -> Vec<PathBuf> {
+            (0..count)
+                .map(|index| PathBuf::from(format!("/tmp/pack-{index}.zip")))
+                .collect()
+        };
+        // At the bound: a batch.
+        let state = DropIntentState::new();
+        state.offer_dropped(archives(MAX_ARCHIVE_BATCH_ITEMS));
+        assert!(matches!(
+            state.peek(),
+            Some((_, DropIntent::Archives(batch))) if batch.len() == MAX_ARCHIVE_BATCH_ITEMS
+        ));
+        // One more: nothing is processed, and the copy names the bound.
+        state.offer_dropped(archives(MAX_ARCHIVE_BATCH_ITEMS + 1));
+        let (_, intent) = state.peek().expect("intent present");
+        assert_eq!(
+            intent,
+            DropIntent::TooManyArchives(MAX_ARCHIVE_BATCH_ITEMS + 1)
+        );
+        let dto = analyze_pending_drop(&state).expect("analyze");
+        assert_eq!(dto, DropAnalysisDto::too_many_archives());
+        let DropAnalysisDto::MultipleItems { message } = dto else {
+            panic!("the calm limit");
+        };
+        assert!(message.contains(&MAX_ARCHIVE_BATCH_ITEMS.to_string()));
+        assert_eq!(
+            analyze_pending_drop(&state).expect("analyze"),
+            DropAnalysisDto::None
+        );
+    }
+
+    #[test]
+    fn analyze_hands_a_batch_as_the_list_of_its_archives_and_reads_none() {
+        let state = DropIntentState::new();
+        // None of these files exists: listing a batch is no I/O.
+        state.offer_dropped(paths(&["/absent/Le premier.zip", "/absent/Le second.7z"]));
+        let dto = analyze_pending_drop(&state).expect("analyze");
+        assert_eq!(
+            dto,
+            DropAnalysisDto::Archives {
+                archives: vec![
+                    ArchiveBatchEntryDto::Archive {
+                        archive_name: "Le premier.zip".into(),
+                        archive_path: "/absent/Le premier.zip".into(),
+                    },
+                    ArchiveBatchEntryDto::Archive {
+                        archive_name: "Le second.7z".into(),
+                        archive_path: "/absent/Le second.7z".into(),
+                    },
+                ],
+            }
+        );
+        // One-shot: the batch was handed over, nothing stays pending.
+        assert_eq!(
+            analyze_pending_drop(&state).expect("analyze"),
+            DropAnalysisDto::None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_element_whose_path_cannot_cross_the_wire_is_listed_with_its_reason() {
+        use std::os::unix::ffi::OsStrExt;
+        let unnameable = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/pack-\xFF.zip"));
+        let entries = archive_batch_entries(&[PathBuf::from("/tmp/a.zip"), unnameable]);
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(&entries[0], ArchiveBatchEntryDto::Archive { .. }));
+        let ArchiveBatchEntryDto::Unreadable {
+            archive_name,
+            message,
+        } = &entries[1]
+        else {
+            panic!("an unreadable entry");
+        };
+        // Named for the user (lossily — a name is only shown), never
+        // handed to the analysis under an altered path.
+        assert!(archive_name.starts_with("pack-"));
+        assert_eq!(*message, non_filesystem_path_error().message);
     }
 
     #[test]

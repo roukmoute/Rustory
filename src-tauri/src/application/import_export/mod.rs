@@ -11,7 +11,7 @@ pub mod structured_creation;
 pub mod web_episode_extraction;
 
 pub use archive_creation::{
-    accept_structured_archive_creation, analyze_structured_archive,
+    accept_structured_archive_creation, analyze_structured_archive, analyze_structured_archive_at,
     prepare_structured_archive_creation, ArchiveCreationOutcome,
 };
 pub use archive_export::{

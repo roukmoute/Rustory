@@ -7,7 +7,10 @@ import {
 import { invalidateLibraryOverviewCache } from "../../library/hooks/use-library-overview";
 import type { AppError } from "../../../shared/errors/app-error";
 import { toAppError } from "../../../shared/errors/app-error";
-import type { ArchiveCreationAnalysis } from "../../../shared/ipc-contracts/import-export";
+import type {
+  ArchiveBatchEntry,
+  ArchiveCreationAnalysis,
+} from "../../../shared/ipc-contracts/import-export";
 import type { StoryCardDto } from "../../../shared/ipc-contracts/library";
 
 /** The `analyzed` verdict variant — what the `review` state renders. */
@@ -48,8 +51,14 @@ export interface UseArchiveCreation {
   /** Phase of the current `failed` status — `null` outside `failed`. */
   failedPhase: ArchiveCreationFailedPhase | null;
   /** Open the native FILE picker (owned by Rust; `.zip`, `.7z`, `.pk`) and
-   *  analyze the chosen archive. A cancelled dialog is a silent no-op. */
-  pickAndAnalyze(): Promise<void>;
+   *  analyze the chosen archive. A cancelled dialog is a silent no-op.
+   *
+   *  The picker lets SEVERAL archives be chosen at once. This machine
+   *  holds ONE archive: a batch is not its to carry, so it steps back to
+   *  what it showed (as for a cancelled dialog) and RESOLVES TO THE BATCH,
+   *  which the caller hands to the batch-creation machine. Resolves to
+   *  `null` in every other case. */
+  pickAndAnalyze(): Promise<ArchiveBatchEntry[] | null>;
   /** Inject an ALREADY-SETTLED external verdict (drop / OS-open) into the
    *  review — the settlement is silent by contract: no transient
    *  `analyzing` state, the verdict lands DIRECTLY in `review`, replacing
@@ -125,8 +134,10 @@ export function useArchiveCreation(): UseArchiveCreation {
   // success and on the explicit terminal gestures.
   const reviewVerdictRef = useRef<AnalyzedArchiveVerdict | null>(null);
 
-  const pickAndAnalyze = useCallback(async (): Promise<void> => {
-    if (inFlightRef.current) return;
+  const pickAndAnalyze = useCallback(async (): Promise<
+    ArchiveBatchEntry[] | null
+  > => {
+    if (inFlightRef.current) return null;
     inFlightRef.current = true;
     // Capture the FULL status before re-opening the picker: a cancelled
     // dialog must restore it verbatim — never silently wipe an
@@ -144,20 +155,22 @@ export function useArchiveCreation(): UseArchiveCreation {
       try {
         verdict = await analyzeStructuredArchiveForCreation();
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current) return null;
         setStatus({ kind: "failed", error: toAppError(err) });
         setFailedPhase("analyze");
-        return;
+        return null;
       }
-      if (!mountedRef.current) return;
-      if (verdict.kind === "cancelled") {
-        // Restore the complete pre-existing status — a cancel is a no-op.
+      if (!mountedRef.current) return null;
+      if (verdict.kind === "cancelled" || verdict.kind === "archives") {
+        // Restore the complete pre-existing status — a cancel is a no-op,
+        // and a batch is handed over to the machine that carries batches.
         setStatus(priorStatus);
         setOrigin(priorOrigin);
         setFailedPhase(priorFailedPhase);
-        return;
+        return verdict.kind === "archives" ? verdict.archives : null;
       }
       setStatus({ kind: "review", verdict });
+      return null;
     } finally {
       inFlightRef.current = false;
     }

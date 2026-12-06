@@ -9,10 +9,11 @@
 //! them.
 
 use rustory_lib::ipc::dto::{
-    CreatableSummaryDto, DropAnalysisDto, ImportArtifactAnalysisDto, ImportAspectDto,
-    ImportCategoryDto, ImportFindingDto, ImportQualityDto, ImportStateDto, ImportableContentDto,
-    OsOpenAnalysisDto, StructuredCreationAnalysisDto, DROP_MULTIPLE_ITEMS_MESSAGE,
-    OS_OPEN_MULTIPLE_FILES_MESSAGE,
+    ArchiveBatchEntryDto, CreatableSummaryDto, DropAnalysisDto, ImportArtifactAnalysisDto,
+    ImportAspectDto, ImportCategoryDto, ImportFindingDto, ImportQualityDto, ImportStateDto,
+    ImportableContentDto, OsOpenAnalysisDto, StructuredCreationAnalysisDto,
+    DROP_MULTIPLE_ITEMS_MESSAGE, DROP_TOO_MANY_ARCHIVES_MESSAGE, OS_OPEN_MULTIPLE_FILES_MESSAGE,
+    OS_OPEN_TOO_MANY_ARCHIVES_MESSAGE,
 };
 use rustory_lib::ipc::events::{
     DropHoverEndedEvent, DropHoverEvent, DropRequestedEvent, EVENT_DROP_HOVER,
@@ -60,17 +61,74 @@ fn multiple_items_carries_the_frozen_copy_byte_for_byte() {
         v,
         json!({
             "kind": "multipleItems",
-            "message": "Rustory traite un seul élément déposé à la fois. Dépose chaque élément séparément.",
+            "message": "Rustory traite plusieurs éléments déposés ensemble seulement si ce sont tous des archives de pack. Dépose les autres éléments un par un.",
         })
     );
     // The constant IS the wire copy — one literal, carried by the DTO.
     assert_eq!(
         DROP_MULTIPLE_ITEMS_MESSAGE,
-        "Rustory traite un seul élément déposé à la fois. Dépose chaque élément séparément."
+        "Rustory traite plusieurs éléments déposés ensemble seulement si ce sont tous des archives de pack. Dépose les autres éléments un par un."
     );
     // IDENTITY ≠ COPY: a SISTER literal of the OS-open multi-file copy,
     // never the same words (reopening ≠ dropping).
     assert_ne!(DROP_MULTIPLE_ITEMS_MESSAGE, OS_OPEN_MULTIPLE_FILES_MESSAGE);
+}
+
+#[test]
+fn too_many_archives_rides_the_multiple_items_kind_with_its_own_frozen_copy() {
+    let v = serde_json::to_value(DropAnalysisDto::too_many_archives()).expect("ser");
+    assert_eq!(
+        v,
+        json!({
+            "kind": "multipleItems",
+            "message": "Rustory traite au plus 100 archives de pack à la fois. Dépose-les en plusieurs fois.",
+        })
+    );
+    assert_eq!(
+        DROP_TOO_MANY_ARCHIVES_MESSAGE,
+        "Rustory traite au plus 100 archives de pack à la fois. Dépose-les en plusieurs fois."
+    );
+    // Sister literals here too: dropping ≠ reopening.
+    assert_ne!(
+        DROP_TOO_MANY_ARCHIVES_MESSAGE,
+        OS_OPEN_TOO_MANY_ARCHIVES_MESSAGE
+    );
+}
+
+#[test]
+fn a_batch_of_archives_is_a_tagged_list_of_tagged_entries() {
+    let v = serde_json::to_value(DropAnalysisDto::Archives {
+        archives: vec![
+            ArchiveBatchEntryDto::Archive {
+                archive_name: "Le premier.zip".into(),
+                archive_path: "/home/moi/Le premier.zip".into(),
+            },
+            ArchiveBatchEntryDto::Unreadable {
+                archive_name: "pack-?.zip".into(),
+                message: "Création impossible: le système a renvoyé un emplacement non local."
+                    .into(),
+            },
+        ],
+    })
+    .expect("ser");
+    assert_eq!(
+        v,
+        json!({
+            "kind": "archives",
+            "archives": [
+                {
+                    "kind": "archive",
+                    "archiveName": "Le premier.zip",
+                    "archivePath": "/home/moi/Le premier.zip",
+                },
+                {
+                    "kind": "unreadable",
+                    "archiveName": "pack-?.zip",
+                    "message": "Création impossible: le système a renvoyé un emplacement non local.",
+                },
+            ],
+        })
+    );
 }
 
 #[test]

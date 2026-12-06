@@ -587,6 +587,7 @@ pub fn run() {
             commands::import_export::analyze_drop_request,
             commands::import_export::analyze_os_open_request,
             commands::import_export::analyze_structured_archive_for_creation,
+            commands::import_export::analyze_structured_archive_at,
             commands::import_export::analyze_structured_folder_for_creation,
             commands::story::apply_recovery,
             commands::story::attach_node_media,
