@@ -12,7 +12,9 @@ use crate::application::device::reorder::ReorderDeviceStoriesRequest;
 use crate::application::device::send::{
     SendArchiveRequest, SendEffect, SendProgress, SendStoryPackRequest,
 };
-use crate::application::device::send_record::{known_sends, packs_held_as_sent, record_send};
+use crate::application::device::send_record::{
+    forget_sends_of_pack, known_sends, packs_held_as_sent, record_send,
+};
 use crate::application::device::story_pack::plan_story_pack;
 use crate::application::device::title::{
     record_sent_pack, resolve_local_truth, set_user_title, LocalTruth,
@@ -945,6 +947,17 @@ pub async fn send_pack_to_device(
         // device, so the same story is not sent to it again as long as
         // neither changes.
         if let Some(record) = &sent.record {
+            // The pack was WRITTEN from this story: what was remembered of
+            // that pack on this device for ANOTHER story (two stories can
+            // bear the same pack) no longer describes it.
+            if matches!(sent.effect, SendEffect::Written { .. }) {
+                let _ = forget_sends_of_pack(
+                    &db,
+                    &record.device_key,
+                    &sent.pack_uuid,
+                    Some(&input.story_id),
+                );
+            }
             let _ = record_send(&db, &input.story_id, &sent.pack_uuid, record);
         }
         let title: Result<String, _> = db.conn().query_row(

@@ -190,6 +190,39 @@ pub fn record_send(
     Ok(())
 }
 
+/// Forget every send the library remembers of `pack_uuid` to the device
+/// `device_key` — except the one of `keep_story`, when the write that calls
+/// for it was a send of that story.
+///
+/// A record says "this device holds this pack as THAT story was sent". It
+/// stops being true the moment the pack is WRITTEN there from anything
+/// else: a pack archive file sent without a story, another story bearing
+/// the same pack. The manifest a record keeps (names and sizes) would not
+/// tell the rewritten pack from the one it replaced, so the record goes —
+/// and the next send of that story looks at the device itself again.
+pub fn forget_sends_of_pack(
+    db: &DbHandle,
+    device_key: &str,
+    pack_uuid: &str,
+    keep_story: Option<&str>,
+) -> Result<(), AppError> {
+    db.conn()
+        .execute(
+            "DELETE FROM story_device_sends              WHERE device_key = ?1 AND pack_uuid = ?2                AND (?3 IS NULL OR story_id <> ?3)",
+            rusqlite::params![device_key, pack_uuid, keep_story],
+        )
+        .map_err(|_| {
+            AppError::local_storage_unavailable(
+                "Mémoire des envois indisponible: vérifie le disque local.",
+                "L'histoire est bien sur l'appareil ; elle pourra simplement être renvoyée.",
+            )
+            .with_details(serde_json::json!({
+                "source": "send_record_forget",
+            }))
+        })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +304,61 @@ mod tests {
         assert!(sends_to_device(&db, KEY_A).is_empty());
     }
 
+    fn another_story(db: &mut db::DbHandle, title: &str) -> String {
+        create_story(
+            db,
+            CreateStoryInput {
+                title: title.into(),
+            },
+        )
+        .expect("create")
+        .id
+    }
+
+    #[test]
+    fn a_pack_written_from_elsewhere_is_forgotten_for_every_story_on_that_device_only() {
+        const OTHER_PACK: &str = "cdcdcdcd-cdcd-cdcd-cdcd-cdcdfac5562d";
+        let (_dir, mut db, first) = library_with_a_story();
+        let second = another_story(&mut db, "La lune");
+        let third = another_story(&mut db, "La mer");
+        // Two stories bear the same pack and went to the first device; one
+        // of them went to the second device too; a third story is another
+        // pack on the first device.
+        record_send(&db, &first, PACK, &record(KEY_A, '1')).expect("first");
+        record_send(&db, &second, PACK, &record(KEY_A, '2')).expect("second");
+        record_send(&db, &first, PACK, &record(KEY_B, '1')).expect("first, other device");
+        record_send(&db, &third, OTHER_PACK, &record(KEY_A, '3')).expect("third");
+
+        // The pack is written on the first device from a file: no story's
+        // record describes that device's pack any more.
+        forget_sends_of_pack(&db, KEY_A, PACK, None).expect("forget");
+        let left: Vec<(String, String)> = sends_to_device(&db, KEY_A)
+            .into_iter()
+            .map(|(story, known)| (story, known.pack_uuid))
+            .collect();
+        assert_eq!(left, vec![(third.clone(), OTHER_PACK.to_string())]);
+        // The other device still holds what it was sent.
+        assert_eq!(sends_to_device(&db, KEY_B).len(), 1);
+        assert_eq!(known_sends(&db, &first).len(), 1);
+    }
+
+    #[test]
+    fn the_story_a_pack_was_written_from_keeps_its_own_record() {
+        let (_dir, mut db, first) = library_with_a_story();
+        let second = another_story(&mut db, "La lune");
+        record_send(&db, &first, PACK, &record(KEY_A, '1')).expect("first");
+        record_send(&db, &second, PACK, &record(KEY_A, '2')).expect("second");
+
+        // The second story was just written on the device: the first one's
+        // record goes, its own stays.
+        forget_sends_of_pack(&db, KEY_A, PACK, Some(&second)).expect("forget");
+        let left: Vec<String> = sends_to_device(&db, KEY_A)
+            .into_iter()
+            .map(|(story, _)| story)
+            .collect();
+        assert_eq!(left, vec![second]);
+    }
+
     #[test]
     fn a_broken_store_reads_as_no_record_and_refuses_to_write_one() {
         let (_dir, db, story) = library_with_a_story();
@@ -284,6 +372,11 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&err).unwrap()["details"]["source"],
             "send_record_write"
+        );
+        let err = forget_sends_of_pack(&db, KEY_A, PACK, None).expect_err("no table");
+        assert_eq!(
+            serde_json::to_value(&err).unwrap()["details"]["source"],
+            "send_record_forget"
         );
     }
 }
