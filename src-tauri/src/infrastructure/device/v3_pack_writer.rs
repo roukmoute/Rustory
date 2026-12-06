@@ -107,10 +107,24 @@ const MAX_PACK_FILES: usize = 65_536;
 /// Deeper than any pack goes (`rf/000/<name>` is three levels).
 const MAX_PACK_DEPTH: usize = 8;
 
+/// A name an operating system leaves in a folder it browsed or wrote to,
+/// and that is no part of a pack: the macOS companions (`._<name>`,
+/// `.DS_Store`) and Windows Explorer's (`Thumbs.db`, `desktop.ini`). A pack
+/// names its files `ni`, `li`, `ri`, `si`, `bt`, `nm` and eight-character
+/// assets: none can collide.
+fn is_os_companion(name: &str) -> bool {
+    name.starts_with("._")
+        || [".DS_Store", "Thumbs.db", "desktop.ini"]
+            .iter()
+            .any(|companion| name.eq_ignore_ascii_case(companion))
+}
+
 /// Every regular file under `root`, as (path relative to `root` with `/`
 /// separators, size). `None` when `root` is not a plain directory tree of
 /// regular files within the bounds — a symlink or a special file is never
-/// followed, and a folder that cannot be read is not "empty".
+/// followed, and a folder that cannot be read is not "empty". The files an
+/// operating system dropped there ([`is_os_companion`]) are not listed: the
+/// device ignores them, and they must not make a pack look rewritten.
 fn list_pack_files(root: &Path) -> Option<Vec<(String, u64)>> {
     let mut files = Vec::new();
     let mut pending: Vec<(std::path::PathBuf, String, usize)> =
@@ -122,6 +136,9 @@ fn list_pack_files(root: &Path) -> Option<Vec<(String, u64)>> {
         for entry in fs::read_dir(&dir).ok()? {
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
+            if is_os_companion(&name) {
+                continue;
+            }
             let rel = if prefix.is_empty() {
                 name
             } else {
@@ -379,6 +396,25 @@ mod tests {
     fn holds_a_pack_exactly_as_it_was_written() {
         let dir = written_volume();
         assert!(SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest_of(&files())));
+    }
+
+    #[test]
+    fn holds_a_pack_an_operating_system_left_its_own_files_in() {
+        let manifest = manifest_of(&files());
+        let dir = written_volume();
+        let content = dir.path().join(LUNII_CONTENT_DIR).join(SHORT);
+        // macOS: a companion beside a file, and the folder's own.
+        fs::write(content.join("._ni"), [0; 4096]).unwrap();
+        fs::write(content.join(".DS_Store"), [0; 6148]).unwrap();
+        fs::write(content.join("rf/000/._AAAA1234"), [0; 4096]).unwrap();
+        // Windows Explorer.
+        fs::write(content.join("rf/000/Thumbs.db"), [0; 16]).unwrap();
+        fs::write(content.join("DESKTOP.INI"), [0; 16]).unwrap();
+        assert!(SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest));
+
+        // …which never hides a file of the pack that is missing.
+        fs::remove_file(content.join("ni")).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest));
     }
 
     #[test]
