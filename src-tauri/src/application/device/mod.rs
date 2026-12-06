@@ -9,6 +9,7 @@
 
 pub mod catalog;
 pub mod delete;
+pub mod device_copy;
 pub mod import;
 pub mod library;
 pub mod preflight;

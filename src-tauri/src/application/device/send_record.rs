@@ -1,6 +1,8 @@
 //! What the library remembers of the sends it made — per story AND device
 //! (`story_device_sends`) — so a story is not sent twice to a device that
-//! already holds it as it is.
+//! already holds it as it is. A send is remembered whenever it leaves the
+//! device KNOWN to hold the story: it wrote the pack, or it found it there
+//! file for file (see [`device_copy`](super::device_copy)).
 //!
 //! Best-effort by contract, in both directions:
 //!
@@ -147,8 +149,9 @@ pub fn packs_held_as_sent(
         .collect()
 }
 
-/// Remember that `story_id` was just written to a device as `pack_uuid`:
-/// the last send to THAT device wins, the sends to other devices stay.
+/// Remember that a device was just left holding `story_id` as `pack_uuid` —
+/// written, or found there as it would be written: the last send to THAT
+/// device wins, the sends to other devices stay.
 pub fn record_send(
     db: &DbHandle,
     story_id: &str,

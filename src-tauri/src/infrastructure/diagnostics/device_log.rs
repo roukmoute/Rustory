@@ -180,22 +180,31 @@ pub enum Event {
         elapsed_ms: u64,
     },
     /// A send was settled WITHOUT a device write: the device already held
-    /// the story as it is (same source as the send remembered for it, every
-    /// file still there). Family/cohort tags and the elapsed time only.
+    /// the story as it is. `proof` says how that was found out:
+    /// `remembered_send` (same source as the send remembered for this
+    /// device, every file still listed — nothing read) or `device_files`
+    /// (the device's files compared with the pack as it was prepared).
+    /// Family/cohort tags and the elapsed time besides.
     DevicePackAlreadyUpToDate {
         family: &'static str,
         firmware_cohort: &'static str,
+        proof: &'static str,
         elapsed_ms: u64,
     },
     /// A pack archive (`.zip`) was sent to the device (transcoded, ciphered
     /// for its `.md` key, written atomically). Carries the family/cohort tags
     /// of the re-scanned profile and the pack's distinct asset COUNTS — never
     /// the pack UUID or a path (the line stays PII-free and bounded).
+    /// `device_copy` says what the device held of the pack before the write,
+    /// hence why it was written: `absent` (not on the wheel, no folder),
+    /// `other_index` (another graph, another device's ciphering, other media
+    /// names) or `other_media` (the same index files, a media that differs).
     DevicePackSent {
         family: &'static str,
         firmware_cohort: &'static str,
         image_count: u32,
         audio_count: u32,
+        device_copy: &'static str,
         elapsed_ms: u64,
     },
     /// A pack-archive send failed. `source` is the closed send taxonomy
@@ -540,10 +549,12 @@ mod tests {
             firmware_cohort: "v3",
             image_count: 117,
             audio_count: 223,
+            device_copy: "other_media",
             elapsed_ms: 5400,
         };
         let v = serde_json::to_value(&event).expect("ser");
         assert_eq!(v["category"], "device_pack_sent");
+        assert_eq!(v["device_copy"], "other_media");
         assert_eq!(v["family"], "lunii");
         assert_eq!(v["firmware_cohort"], "v3");
         assert_eq!(v["image_count"], 117);

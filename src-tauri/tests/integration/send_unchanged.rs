@@ -8,13 +8,19 @@
 //! unchanged, to the same device that still holds those files: nothing is
 //! written. Anything else — the story changed, the device lost a file, it is
 //! another device — and the send goes ahead.
+//!
+//! A send the library does NOT remember — made before sends were
+//! remembered, or from another computer — is not written again either: the
+//! pack is prepared, the device's files are compared with it, and when none
+//! differs nothing is written and the send is remembered from then on.
 
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use rustory_lib::application::device::device_copy::CopyDifference;
 use rustory_lib::application::device::send::{
-    send_story_pack_unless_held, SendStoryPackRequest, SentToDevice,
+    send_story_pack_unless_held, HeldProof, SendEffect, SendStoryPackRequest, SentToDevice,
 };
 use rustory_lib::application::device::send_record::{
     known_sends, packs_held_as_sent, record_send, unchanged_sends,
@@ -144,7 +150,8 @@ fn detected_identifier(volume: &Path) -> String {
 }
 
 /// Send `story_id` to `volume` the way the command does: with the sends the
-/// library remembers for the story, and remembering this one when it wrote.
+/// library remembers for the story, and remembering this one when it wrote
+/// the pack or found it on the device.
 fn send(library: &Library, volume: &Path, story_id: &str) -> SentToDevice {
     let (pack, known) = {
         let db = library.db.lock().expect("db");
@@ -220,7 +227,7 @@ fn an_unchanged_story_is_sent_once_and_a_changed_one_again() {
 
     // First send: written, and remembered for THIS device.
     let first = send(&library, volume.path(), &id);
-    assert!(!first.already_up_to_date);
+    assert!(!first.already_up_to_date());
     assert_eq!(first.pack_uuid, id);
     assert_eq!(unchanged(), [id.clone()].into());
     let after_first = snapshot(volume.path());
@@ -229,7 +236,7 @@ fn an_unchanged_story_is_sent_once_and_a_changed_one_again() {
     // The same story again: nothing is written — not a byte of the volume
     // moved, and the device answers to the same identifier.
     let second = send(&library, volume.path(), &id);
-    assert!(second.already_up_to_date);
+    assert!(second.already_up_to_date());
     assert!(second.record.is_none());
     assert_eq!(second.pack_uuid, id);
     assert_eq!(
@@ -243,7 +250,7 @@ fn an_unchanged_story_is_sent_once_and_a_changed_one_again() {
     set_sound(&library, &id, 0.45);
     assert!(unchanged().is_empty(), "a changed story is not up to date");
     let third = send(&library, volume.path(), &id);
-    assert!(!third.already_up_to_date);
+    assert!(!third.already_up_to_date());
     assert_ne!(
         snapshot(volume.path()),
         after_first,
@@ -251,7 +258,7 @@ fn an_unchanged_story_is_sent_once_and_a_changed_one_again() {
     );
     // …and once sent, it is up to date again.
     assert_eq!(unchanged(), [id.clone()].into());
-    assert!(send(&library, volume.path(), &id).already_up_to_date);
+    assert!(send(&library, volume.path(), &id).already_up_to_date());
 }
 
 #[test]
@@ -285,7 +292,7 @@ fn a_story_is_sent_again_to_a_device_that_lost_part_of_it() {
     // whole again, and stamped again.
     assert!(stamped(&library, volume.path()).is_empty());
     let again = send(&library, volume.path(), &id);
-    assert!(!again.already_up_to_date);
+    assert!(!again.already_up_to_date());
     assert_eq!(snapshot(volume.path()), whole);
     assert_eq!(stamped(&library, volume.path()), [id.clone()].into());
 
@@ -294,20 +301,102 @@ fn a_story_is_sent_again_to_a_device_that_lost_part_of_it() {
     let before = std::fs::read(folder.join("ni")).expect("read a file of the pack");
     std::fs::write(folder.join("ni"), &before[..before.len() - 1]).expect("truncate it");
     assert!(stamped(&library, volume.path()).is_empty());
-    assert!(!send(&library, volume.path(), &id).already_up_to_date);
+    assert!(!send(&library, volume.path(), &id).already_up_to_date());
     assert_eq!(snapshot(volume.path()), whole);
 
-    // A file the send never wrote, added to the pack's folder: not the pack
-    // that was sent.
+    // A file the send never wrote, added to the pack's folder: the folder
+    // is no longer the one the library remembers, so the story is offered
+    // again — and the send, looking at the device, finds every file of the
+    // story as it would write it. Nothing is written (the device ignores
+    // the stray file, a whole rewrite to drop it would be a waste), and the
+    // story is up to date again, stray file and all.
     std::fs::write(folder.join("stray"), b"x").expect("add a stray file");
     assert!(stamped(&library, volume.path()).is_empty());
-    assert!(!send(&library, volume.path(), &id).already_up_to_date);
+    let with_stray = snapshot(volume.path());
+    let found = send(&library, volume.path(), &id);
+    assert_eq!(
+        found.effect,
+        SendEffect::AlreadyThere(HeldProof::DeviceFiles)
+    );
+    assert_eq!(snapshot(volume.path()), with_stray);
+    assert_eq!(stamped(&library, volume.path()), [id.clone()].into());
+    assert_eq!(
+        send(&library, volume.path(), &id).effect,
+        SendEffect::AlreadyThere(HeldProof::RememberedSend)
+    );
 
     // Delisted from the wheel: for the device the story is gone, whatever
     // its folder still holds.
     std::fs::write(volume.path().join(".pi"), OTHER_PACK).expect("delist the pack");
     assert!(stamped(&library, volume.path()).is_empty());
-    assert!(!send(&library, volume.path(), &id).already_up_to_date);
+    assert_eq!(
+        send(&library, volume.path(), &id).effect,
+        SendEffect::Written {
+            instead_of: CopyDifference::Absent
+        }
+    );
+    assert_eq!(
+        snapshot(volume.path()),
+        whole,
+        "written anew, the stray gone"
+    );
+}
+
+#[test]
+fn a_story_the_library_does_not_remember_sending_is_found_on_the_device() {
+    let library = library();
+    let id = story(&library, "Le vent", 0.30);
+    let volume = scratch_v3_volume(b"0123456789abcd");
+    assert!(!send(&library, volume.path(), &id).already_up_to_date());
+    let on_device = snapshot(volume.path());
+
+    // The library forgets the send: the state of a story sent before sends
+    // were remembered. Nothing vouches for it, so it is offered for sending.
+    library
+        .db
+        .lock()
+        .expect("db")
+        .conn()
+        .execute("DELETE FROM story_device_sends", [])
+        .expect("forget the send");
+    assert!(stamped(&library, volume.path()).is_empty());
+
+    // The send looks at the device before it writes: every file of the
+    // story is there as it would be written. Not a byte of the volume
+    // moves, and the device answers to the same identifier.
+    let identifier = detected_identifier(volume.path());
+    let found = send(&library, volume.path(), &id);
+    assert_eq!(
+        found.effect,
+        SendEffect::AlreadyThere(HeldProof::DeviceFiles)
+    );
+    assert_eq!(found.pack_uuid, id);
+    assert_eq!(
+        found.device_identifier_after.as_deref(),
+        Some(identifier.as_str())
+    );
+    assert_eq!(snapshot(volume.path()), on_device);
+
+    // The library remembers it from then on: the story is stamped up to
+    // date, and its next send settles without preparing anything.
+    assert_eq!(stamped(&library, volume.path()), [id.clone()].into());
+    assert_eq!(
+        send(&library, volume.path(), &id).effect,
+        SendEffect::AlreadyThere(HeldProof::RememberedSend)
+    );
+
+    // A story that changed since is still written, record or not.
+    library
+        .db
+        .lock()
+        .expect("db")
+        .conn()
+        .execute("DELETE FROM story_device_sends", [])
+        .expect("forget the send");
+    set_sound(&library, &id, 0.45);
+    let changed = send(&library, volume.path(), &id);
+    assert!(!changed.already_up_to_date());
+    assert_ne!(snapshot(volume.path()), on_device, "the pack was replaced");
 }
 
 #[test]
@@ -320,21 +409,21 @@ fn a_story_sent_to_one_device_is_still_sent_to_another() {
     let second_key = device_key(second_device.path());
     assert_ne!(first_key, second_key);
 
-    assert!(!send(&library, first_device.path(), &id).already_up_to_date);
+    assert!(!send(&library, first_device.path(), &id).already_up_to_date());
     // Up to date on the first device only.
     assert_eq!(stamped(&library, first_device.path()), [id.clone()].into());
     assert!(stamped(&library, second_device.path()).is_empty());
 
     // The second device is written, and remembered beside the first.
-    assert!(!send(&library, second_device.path(), &id).already_up_to_date);
-    assert!(send(&library, second_device.path(), &id).already_up_to_date);
-    assert!(send(&library, first_device.path(), &id).already_up_to_date);
+    assert!(!send(&library, second_device.path(), &id).already_up_to_date());
+    assert!(send(&library, second_device.path(), &id).already_up_to_date());
+    assert!(send(&library, first_device.path(), &id).already_up_to_date());
 
     // The story changes and goes to the FIRST device only: the second one
     // still holds the old story, and is not said to be up to date.
     set_sound(&library, &id, 0.45);
-    assert!(!send(&library, first_device.path(), &id).already_up_to_date);
+    assert!(!send(&library, first_device.path(), &id).already_up_to_date());
     assert_eq!(stamped(&library, first_device.path()), [id.clone()].into());
     assert!(stamped(&library, second_device.path()).is_empty());
-    assert!(!send(&library, second_device.path(), &id).already_up_to_date);
+    assert!(!send(&library, second_device.path(), &id).already_up_to_date());
 }

@@ -27,9 +27,10 @@ pub struct SendPackToDeviceOutcomeDto {
     pub image_count: u32,
     pub audio_count: u32,
     /// `true` when NOTHING was written: the device already held this exact
-    /// story — sent before from the same source, every file still there.
-    /// The send is then settled without a single device write, and
-    /// `deviceIdentifier` is the one it was engaged with.
+    /// story — a send the library remembered, or the device's own files
+    /// compared with the pack about to be written. The send is then settled
+    /// without a single device write, and `deviceIdentifier` is the one it
+    /// was engaged with.
     pub already_up_to_date: bool,
     /// The opaque identifier the device answers to NOW that the pack is
     /// written (it follows the device's pack index, which a new pack
@@ -41,12 +42,13 @@ pub struct SendPackToDeviceOutcomeDto {
 
 impl SendPackToDeviceOutcomeDto {
     pub fn from_outcome(outcome: SentToDevice) -> Self {
+        let already_up_to_date = outcome.already_up_to_date();
         Self {
             pack_uuid: outcome.pack_uuid,
             // Bounded by the archive entry cap, far under u32.
             image_count: outcome.image_count as u32,
             audio_count: outcome.audio_count as u32,
-            already_up_to_date: outcome.already_up_to_date,
+            already_up_to_date,
             device_identifier: outcome.device_identifier_after,
         }
     }
@@ -89,7 +91,9 @@ mod tests {
             firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                 crate::domain::device::LuniiFirmwareCohort::V3,
             ),
-            already_up_to_date: false,
+            effect: crate::application::device::send::SendEffect::Written {
+                instead_of: crate::application::device::device_copy::CopyDifference::Absent,
+            },
             // What a send leaves to remember stays in the library.
             record: Some(crate::application::device::send::SendRecord {
                 device_key: "k".repeat(64),
@@ -112,9 +116,34 @@ mod tests {
         // Neither the device's key nor the fingerprints cross the wire.
         assert!(v.get("record").is_none());
         assert!(v.get("deviceKey").is_none());
-        // The family/cohort/short id never cross the wire.
+        // The family/cohort/short id never cross the wire, nor how the
+        // device was found to hold — or not to hold — the story.
         assert!(v.get("family").is_none());
         assert!(v.get("firmwareCohort").is_none());
         assert!(v.get("shortId").is_none());
+        assert!(v.get("effect").is_none());
+    }
+
+    #[test]
+    fn a_story_found_on_the_device_says_so_whatever_proved_it() {
+        use crate::application::device::send::{HeldProof, SendEffect};
+        for proof in [HeldProof::RememberedSend, HeldProof::DeviceFiles] {
+            let dto = SendPackToDeviceOutcomeDto::from_outcome(SentToDevice {
+                pack_uuid: "abababab-abab-abab-abab-ababfac5562d".into(),
+                short_id: "FAC5562D".into(),
+                image_count: 1,
+                audio_count: 2,
+                family: crate::domain::device::DeviceFamily::Lunii,
+                firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
+                    crate::domain::device::LuniiFirmwareCohort::V3,
+                ),
+                effect: SendEffect::AlreadyThere(proof),
+                record: None,
+                device_identifier_after: Some("0123456789abcdef0123456789abcdef".into()),
+            });
+            let v = serde_json::to_value(&dto).expect("ser");
+            assert_eq!(v["alreadyUpToDate"], true, "{proof:?}");
+            assert_eq!(v.as_object().expect("an object").len(), 5, "{proof:?}");
+        }
     }
 }

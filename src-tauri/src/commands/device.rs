@@ -9,7 +9,7 @@ use crate::application::device::delete::{
 use crate::application::device::import::ImportDeviceStoryRequest;
 use crate::application::device::library::DeviceLibraryOutcome;
 use crate::application::device::reorder::ReorderDeviceStoriesRequest;
-use crate::application::device::send::{SendArchiveRequest, SendStoryPackRequest};
+use crate::application::device::send::{SendArchiveRequest, SendEffect, SendStoryPackRequest};
 use crate::application::device::send_record::{known_sends, packs_held_as_sent, record_send};
 use crate::application::device::story_pack::plan_story_pack;
 use crate::application::device::title::{
@@ -901,17 +901,21 @@ pub async fn send_pack_to_device(
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let event = match &outcome {
-        Ok(sent) if sent.already_up_to_date => device_log::Event::DevicePackAlreadyUpToDate {
-            family: sent.family.diagnostic_tag(),
-            firmware_cohort: sent.firmware_cohort.diagnostic_tag(),
-            elapsed_ms,
-        },
-        Ok(sent) => device_log::Event::DevicePackSent {
-            family: sent.family.diagnostic_tag(),
-            firmware_cohort: sent.firmware_cohort.diagnostic_tag(),
-            image_count: sent.image_count as u32,
-            audio_count: sent.audio_count as u32,
-            elapsed_ms,
+        Ok(sent) => match sent.effect {
+            SendEffect::AlreadyThere(proof) => device_log::Event::DevicePackAlreadyUpToDate {
+                family: sent.family.diagnostic_tag(),
+                firmware_cohort: sent.firmware_cohort.diagnostic_tag(),
+                proof: proof.diagnostic_tag(),
+                elapsed_ms,
+            },
+            SendEffect::Written { instead_of } => device_log::Event::DevicePackSent {
+                family: sent.family.diagnostic_tag(),
+                firmware_cohort: sent.firmware_cohort.diagnostic_tag(),
+                image_count: sent.image_count as u32,
+                audio_count: sent.audio_count as u32,
+                device_copy: instead_of.diagnostic_tag(),
+                elapsed_ms,
+            },
         },
         Err(err) => device_log::Event::DevicePackSendFailed {
             source: send_failure_source(err),
@@ -932,8 +936,9 @@ pub async fn send_pack_to_device(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = record_sent_pack(&db, &input.story_id, &sent.pack_uuid);
-        // …and what the send was built from and left on THIS device, so the
-        // same story is not sent to it again as long as neither changes.
+        // …and what the send was built from and left — or found — on THIS
+        // device, so the same story is not sent to it again as long as
+        // neither changes.
         if let Some(record) = &sent.record {
             let _ = record_send(&db, &input.story_id, &sent.pack_uuid, record);
         }

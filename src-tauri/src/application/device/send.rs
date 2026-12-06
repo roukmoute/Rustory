@@ -12,17 +12,25 @@
 //! gate → [`transcode_pack`] → per-asset DEVICE NORMALIZATION
 //! ([`to_device_image`] / [`to_device_audio`]: verbatim when already
 //! device-ready, converted/transcoded otherwise, refused when unprovable) →
-//! [`assemble_v3_pack`] (with the device `.md`) → [`DeviceV3PackWriter`]. The
-//! flow re-keys the ciphering for the TARGET device (its own `.md` content
-//! key), so a pack made for one device plays on another. Synchronous by
-//! design (the command hands it to `spawn_blocking`).
+//! assembly for the device ([`V3PackAssembler`], with its `.md`) →
+//! [`DeviceV3PackWriter`]. The flow re-keys the ciphering for the TARGET
+//! device (its own `.md` content key), so a pack made for one device plays
+//! on another. Synchronous by design (the command hands it to
+//! `spawn_blocking`).
 //!
-//! A story the device ALREADY holds as it is now is not sent again
-//! ([`send_archive_unless_held`] / [`send_story_pack_unless_held`]): what a
-//! send is built from is summed up in a fingerprint BEFORE any conversion
-//! ([`source_fingerprint`]), and compared with the one remembered for this
-//! very device. Equal fingerprints and a device that still holds the files
-//! that send wrote mean there is nothing to write.
+//! A story the device ALREADY holds as it is now is not written again, and
+//! a send finds that out in one of two ways ([`HeldProof`]):
+//!
+//! - at once, when the library REMEMBERS it: what a send is built from is
+//!   summed up in a fingerprint BEFORE any conversion
+//!   ([`source_fingerprint`]) and compared with the one remembered for this
+//!   very device ([`KnownSend`]); equal fingerprints and a device that still
+//!   lists the files that send wrote mean there is nothing to do;
+//! - otherwise by LOOKING AT THE DEVICE once the pack is prepared
+//!   ([`DeviceCopy`]): its files are compared, byte for byte, with the ones
+//!   about to be written, and when none differs nothing is written. A story
+//!   that went to the device before sends were remembered, or from another
+//!   computer, is recognized this way — and remembered from then on.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -39,12 +47,13 @@ use crate::domain::import::MAX_ARCHIVE_MEDIA_BYTES;
 use crate::domain::shared::AppError;
 use crate::domain::transfer::short_id_from_pack_uuid;
 use crate::infrastructure::device::{
-    assemble_v3_pack, audio_is_device_ready, compute_device_key, pack_manifest, to_device_audio,
-    to_device_image, AssembleError, AssetConvertError, DeviceScanner, DeviceV3PackWriter,
-    WriteProgress,
+    audio_is_device_ready, compute_device_key, pack_manifest, to_device_audio, to_device_image,
+    v3_media_rel_path, AssetConvertError, DeviceScanner, DeviceV3PackWriter, V3MediaKind,
+    V3PackAssembler, WriteProgress,
 };
 use crate::infrastructure::filesystem::{read_media, NodeMediaError, WEB_MAX_MEDIA_BYTES};
 
+use super::device_copy::{CopyDifference, DeviceCopy};
 use super::{
     check_operation_allowed, identifier_after_write, resolve_connected_lunii, ConnectedLuniiOutcome,
 };
@@ -77,6 +86,9 @@ const AUDIO_PEEK_BYTES: usize = 4 * 1024 * 1024;
 /// for the settled terminal, never the in-flight bar.
 const READ_COST: f64 = 0.15;
 const TRANSCODE_COST: f64 = 1.75;
+/// Reading one byte of a media BACK from the device to compare it, relative
+/// to writing one there: the same bus, without the flash write.
+const COMPARE_COST: f64 = 0.5;
 const IMAGE_COST_BYTES: f64 = 256.0 * 1024.0;
 const PROGRESS_END: u8 = 99;
 
@@ -112,13 +124,45 @@ pub struct KnownSend {
     pub content_manifest: String,
 }
 
-/// What a send that WROTE a pack leaves to remember, so the same story is
-/// not sent to the same device twice.
+/// What a send leaves to remember once the device is KNOWN to hold the
+/// story — it wrote the pack, or found it there file for file — so the same
+/// story is not sent to the same device twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendRecord {
     pub device_key: String,
     pub source_fingerprint: String,
     pub content_manifest: String,
+}
+
+/// How a send found the device to hold the story already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldProof {
+    /// The library remembered a send of the same source to this very
+    /// device, and the device still lists the files it wrote. Nothing was
+    /// read or converted.
+    RememberedSend,
+    /// The device's own files, compared with the pack the send prepared
+    /// ([`DeviceCopy`]).
+    DeviceFiles,
+}
+
+impl HeldProof {
+    /// Stable tag for the diagnostic stream.
+    pub const fn diagnostic_tag(self) -> &'static str {
+        match self {
+            Self::RememberedSend => "remembered_send",
+            Self::DeviceFiles => "device_files",
+        }
+    }
+}
+
+/// What a settled send did to the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendEffect {
+    /// The pack was written, in place of what the device held of it.
+    Written { instead_of: CopyDifference },
+    /// NOTHING was written: the device already held this exact story.
+    AlreadyThere(HeldProof),
 }
 
 /// Result of a settled send, echoed to the UI. Family/cohort feed the
@@ -131,12 +175,13 @@ pub struct SentToDevice {
     pub audio_count: usize,
     pub family: DeviceFamily,
     pub firmware_cohort: FirmwareCohort,
-    /// `true` when NOTHING was written: the device already held this exact
-    /// story. The pack facts above still describe it.
-    pub already_up_to_date: bool,
-    /// What to remember of a send that wrote a pack. `None` when nothing
-    /// was written, or when the source has no fingerprint (the next send of
-    /// that story is then simply not skipped).
+    /// Whether the pack was written or found there already. The pack facts
+    /// above describe it either way.
+    pub effect: SendEffect,
+    /// What to remember of the send. `None` when the library already
+    /// remembers it ([`HeldProof::RememberedSend`]), or when the source has
+    /// no fingerprint (the next send of that story then looks at the device
+    /// again).
     pub record: Option<SendRecord>,
     /// The identifier the device answers to ONCE the pack is written. A
     /// device's identifier follows its pack index, so a pack ADDED to it
@@ -148,7 +193,16 @@ pub struct SentToDevice {
     pub device_identifier_after: Option<String>,
 }
 
-/// Send the archive, whatever the device already holds.
+impl SentToDevice {
+    /// `true` when NOTHING was written: the device already held this exact
+    /// story.
+    pub fn already_up_to_date(&self) -> bool {
+        matches!(self.effect, SendEffect::AlreadyThere(_))
+    }
+}
+
+/// Send the archive with nothing remembered of an earlier send: the device
+/// is looked at, and written unless it holds the very pack.
 pub fn send_archive_to_device(
     scanner: &dyn DeviceScanner,
     writer: &dyn DeviceV3PackWriter,
@@ -159,10 +213,12 @@ pub fn send_archive_to_device(
     send_archive_unless_held(scanner, writer, request, &[], budget, on_progress)
 }
 
-/// Send the archive UNLESS the device already holds it as it is: one of the
+/// Send the archive UNLESS the device already holds it as it is. One of the
 /// story's `known_sends` went to this very device, from the same source, and
-/// the device still holds the files it wrote. Nothing is then written and
-/// the result says so ([`SentToDevice::already_up_to_date`]).
+/// the device still lists the files it wrote: nothing is read, converted or
+/// written. Failing that, the device's files are compared with the pack as
+/// it is prepared, and nothing is written when none differs. Either way the
+/// result says so ([`SentToDevice::already_up_to_date`]).
 pub fn send_archive_unless_held(
     scanner: &dyn DeviceScanner,
     writer: &dyn DeviceV3PackWriter,
@@ -198,7 +254,8 @@ pub fn send_archive_unless_held(
     Ok(sent)
 }
 
-/// Send the story's pack, whatever the device already holds.
+/// Send the story's pack with nothing remembered of an earlier send — see
+/// [`send_archive_to_device`].
 pub fn send_story_pack_to_device(
     scanner: &dyn DeviceScanner,
     writer: &dyn DeviceV3PackWriter,
@@ -246,7 +303,7 @@ fn identifier_once_settled(
     engaged_identifier: &str,
     sent: &SentToDevice,
 ) -> Option<String> {
-    if sent.already_up_to_date {
+    if sent.already_up_to_date() {
         Some(engaged_identifier.to_string())
     } else {
         identifier_after_write(scanner, mount_path)
@@ -433,8 +490,8 @@ fn send_pack(
     // What this send is built from, BEFORE any media is read or converted.
     let fingerprint = source_fingerprint(&pack_uuid, &transcoded, source);
 
-    // Nothing to write: this very device was sent this very story, from the
-    // same source, and still holds every file that send wrote.
+    // Nothing to do: this very device was sent this very story, from the
+    // same source, and still lists every file that send wrote.
     if let Some(fingerprint) = &fingerprint {
         let held = known_sends.iter().any(|known| {
             known.device_key == device_key
@@ -450,7 +507,7 @@ fn send_pack(
                 audio_count: transcoded.audios.len(),
                 family: profile.family,
                 firmware_cohort: profile.firmware_cohort,
-                already_up_to_date: true,
+                effect: SendEffect::AlreadyThere(HeldProof::RememberedSend),
                 record: None,
                 // Set by the entry points: the index did not move.
                 device_identifier_after: None,
@@ -458,10 +515,34 @@ fn send_pack(
         }
     }
 
+    // The files that need no media (cleartext + ciphered index files, the
+    // forged `bt`), then a first look at the device: nothing remembers this
+    // send, but the device may hold the very pack all the same — sent before
+    // sends were remembered, or from another computer. Nothing is written
+    // from here on unless the device turns out to hold something else.
+    let assembler =
+        V3PackAssembler::for_device(&md).map_err(|_| device_write_error("md_unreadable"))?;
+    let mut files = assembler.index_files(&transcoded);
+    let index_file_count = files.len();
+    let media = [
+        (V3MediaKind::Image, &transcoded.images),
+        (V3MediaKind::Audio, &transcoded.audios),
+    ];
+    let media_paths: Vec<String> = media
+        .iter()
+        .flat_map(|(kind, assets)| {
+            assets
+                .iter()
+                .map(|asset| v3_media_rel_path(*kind, &asset.device_name))
+        })
+        .collect();
+    let mut device_copy = DeviceCopy::look(writer, mount_path, &pack_uuid, &files, &media_paths);
+
     // Plan the progress: the cost of every asset (a transcode is what it
-    // is BEFORE the work starts — a cheap header peek decides), then the
-    // write, on one shared scale.
-    let plan = ProgressPlan::new(&transcoded, source)?;
+    // is BEFORE the work starts — a cheap header peek decides), the reading
+    // back of the device's media when it may hold the pack, then the write,
+    // on one shared scale.
+    let plan = ProgressPlan::new(&transcoded, source, device_copy.may_be_same())?;
 
     // The device's free bytes, read ONCE before any work: every room check
     // below compares against this single snapshot. `None` = the platform
@@ -481,52 +562,115 @@ fn send_pack(
         on_progress(pct.min(PROGRESS_END));
     };
 
+    // A source file that a picture AND a sound both name is one asset: it
+    // is read and normalized once, as the picture it is met as first, and
+    // both files of the pack carry those bytes.
+    let named_by_both: std::collections::HashSet<&str> = {
+        let pictures: std::collections::HashSet<&str> = transcoded
+            .images
+            .iter()
+            .map(|asset| asset.source_ref.as_str())
+            .collect();
+        transcoded
+            .audios
+            .iter()
+            .map(|asset| asset.source_ref.as_str())
+            .filter(|reference| pictures.contains(reference))
+            .collect()
+    };
+    let mut ready_for_both: std::collections::HashMap<&str, Vec<u8>> =
+        std::collections::HashMap::new();
+
     // Read every referenced asset and NORMALIZE it to the device format:
     // images → BMP 320×240 4-bit RLE4 (PNG/JPEG sources are converted;
     // already-device-ready BMPs pass verbatim), audio → bare mono 44100 Hz
     // MP3 (ID3 stripped verbatim; m4a / stereo / 48 kHz TRANSCODED;
     // undecodable audio refused BEFORE any device byte). A raw export would
     // otherwise reach the device as files it cannot decode — a blank menu
-    // image, then "Error SD Card".
-    let mut assets = std::collections::HashMap::new();
-    for filename in transcoded.images.iter().map(|asset| &asset.source_ref) {
-        if !assets.contains_key(filename) {
-            let bytes = source
-                .read_asset(filename)
-                .map_err(|reason| source.unavailable_asset_error(filename, reason))?;
-            let device_ready =
-                to_device_image(&bytes).map_err(|e| asset_convert_error(filename, e))?;
+    // image, then "Error SD Card". Each asset is then assembled into its
+    // file (ciphered for the device, under its device name — one file per
+    // asset, no two assets of a kind share a name), and its size is held
+    // against the size of the file the device lists under that name.
+    for (kind, assets) in media {
+        for asset in assets {
+            let filename = asset.source_ref.as_str();
+            let device_ready = match ready_for_both.get(filename) {
+                Some(ready) => ready.clone(),
+                None => {
+                    let bytes = source
+                        .read_asset(filename)
+                        .map_err(|reason| source.unavailable_asset_error(filename, reason))?;
+                    let ready = match kind {
+                        V3MediaKind::Image => to_device_image(&bytes),
+                        V3MediaKind::Audio => to_device_audio(&bytes),
+                    }
+                    .map_err(|e| asset_convert_error(filename, e))?;
+                    if named_by_both.contains(filename) {
+                        ready_for_both.insert(filename, ready.clone());
+                    }
+                    ready
+                }
+            };
             device_ready_bytes += device_ready.len() as u64;
-            ensure_device_room(free_space, device_ready_bytes, SpaceProof::AtLeast)?;
-            assets.insert(filename.clone(), device_ready);
+            let file = assembler.media_file(kind, &asset.device_name, device_ready);
+            device_copy.note_media(&file);
+            // A pack the device may already hold needs no room there: the
+            // room is only asked for once a file is known to differ — and
+            // then for everything normalized so far, since all of it will
+            // be written.
+            if !device_copy.may_be_same() {
+                ensure_device_room(free_space, device_ready_bytes, SpaceProof::AtLeast)?;
+            }
+            files.push(file);
+            done_cost += plan.cost_of(filename);
+            report(done_cost);
         }
-        done_cost += plan.cost_of(filename);
-        report(done_cost);
-    }
-    for filename in transcoded.audios.iter().map(|asset| &asset.source_ref) {
-        if !assets.contains_key(filename) {
-            let bytes = source
-                .read_asset(filename)
-                .map_err(|reason| source.unavailable_asset_error(filename, reason))?;
-            let device_ready =
-                to_device_audio(&bytes).map_err(|e| asset_convert_error(filename, e))?;
-            device_ready_bytes += device_ready.len() as u64;
-            ensure_device_room(free_space, device_ready_bytes, SpaceProof::AtLeast)?;
-            assets.insert(filename.clone(), device_ready);
-        }
-        done_cost += plan.cost_of(filename);
-        report(done_cost);
     }
     let assets_done = plan.asset_cost;
 
-    // Assemble every `.content/<SHORTID>/` file (cleartext + ciphered).
-    let files =
-        assemble_v3_pack(&transcoded, &md, &|f| assets.get(f).cloned()).map_err(|e| match e {
-            AssembleError::UnreadableDeviceMetadata => device_write_error("md_unreadable"),
-            AssembleError::MissingAsset(f) => {
-                source.unavailable_asset_error(&f, AssetUnavailable::Missing)
-            }
-        })?;
+    // Index files, names and sizes all say "the same pack": read the
+    // device's media back and compare them, byte for byte, with the ones
+    // about to be written. A media edited in its middle keeps its name and
+    // may keep its size — nothing short of its bytes tells.
+    if device_copy.may_be_same() {
+        let media_files = &files[index_file_count..];
+        let media_bytes: u64 = media_files.iter().map(|file| file.bytes.len() as u64).sum();
+        device_copy.compare_media(media_files, &|compared| {
+            let frac = if media_bytes == 0 {
+                1.0
+            } else {
+                (compared as f64 / media_bytes as f64).min(1.0)
+            };
+            report(assets_done + frac * plan.compare_cost);
+        });
+    }
+
+    let instead_of = match device_copy.settle() {
+        // Nothing to write: the device holds every file of the pack, byte
+        // for byte, as it was about to be written. Remembered, so the next
+        // send of this story to this device settles at once — with the
+        // manifest of the folder as it stands, which is what the device
+        // will be asked for.
+        Ok(content_manifest) => {
+            return Ok(SentToDevice {
+                pack_uuid,
+                short_id,
+                image_count: transcoded.images.len(),
+                audio_count: transcoded.audios.len(),
+                family: profile.family,
+                firmware_cohort: profile.firmware_cohort,
+                effect: SendEffect::AlreadyThere(HeldProof::DeviceFiles),
+                record: fingerprint.map(|source_fingerprint| SendRecord {
+                    device_key,
+                    source_fingerprint,
+                    content_manifest,
+                }),
+                // Set by the entry points: the index did not move.
+                device_identifier_after: None,
+            });
+        }
+        Err(difference) => difference,
+    };
 
     // The EXACT room check, on the bytes actually about to be written and
     // BEFORE the first of them. Every assembled file has a path of its own
@@ -542,13 +686,15 @@ fn send_pack(
 
     // Write to the device (atomic staging + promotion + `.pi`). The writer's
     // per-file byte progress fills the write share of the scale so the bar
-    // keeps moving through the (I/O-bound) device write.
+    // keeps moving through the (I/O-bound) device write. The share of the
+    // comparison is behind either way: run, or skipped.
+    let write_start = assets_done + plan.compare_cost;
     let write_report = |p: WriteProgress| {
         if p.bytes_total == 0 {
             return;
         }
         let frac = (p.bytes_done as f64 / p.bytes_total as f64).min(1.0);
-        report(assets_done + frac * plan.write_cost);
+        report(write_start + frac * plan.write_cost);
     };
     writer
         .write_pack(mount_path, &pack_uuid, &files, &write_report)
@@ -574,7 +720,7 @@ fn send_pack(
         audio_count: transcoded.audios.len(),
         family: profile.family,
         firmware_cohort: profile.firmware_cohort,
-        already_up_to_date: false,
+        effect: SendEffect::Written { instead_of },
         record,
         // Read back by the entry points, which hold the scanner.
         device_identifier_after: None,
@@ -582,10 +728,14 @@ fn send_pack(
 }
 
 /// The send's work plan (see the cost constants): per-asset costs summed
-/// into the asset share, plus the write share, on one scale.
+/// into the asset share, the share of reading the device's media back when
+/// the device may hold the pack, plus the write share, on one scale.
 struct ProgressPlan {
     costs: std::collections::HashMap<String, f64>,
     asset_cost: f64,
+    /// `0` when the device is known not to hold the pack: nothing is read
+    /// back.
+    compare_cost: f64,
     write_cost: f64,
     total: f64,
 }
@@ -594,6 +744,7 @@ impl ProgressPlan {
     fn new(
         transcoded: &crate::domain::device::TranscodedPack,
         source: &mut dyn PackAssetSource,
+        device_may_hold_the_pack: bool,
     ) -> Result<Self, AppError> {
         let mut costs = std::collections::HashMap::new();
         let mut asset_cost = 0.0f64;
@@ -632,11 +783,17 @@ impl ProgressPlan {
             asset_cost += cost;
             write_cost += size;
         }
+        let compare_cost = if device_may_hold_the_pack {
+            write_cost * COMPARE_COST
+        } else {
+            0.0
+        };
         // A pack of index files only still has a (tiny) write.
-        let total = (asset_cost + write_cost).max(1.0);
+        let total = (asset_cost + compare_cost + write_cost).max(1.0);
         Ok(Self {
             costs,
             asset_cost,
+            compare_cost,
             write_cost,
             total,
         })
@@ -1740,17 +1897,31 @@ mod tests {
 
     // ===== A story the device already holds is not sent again =====
 
-    /// The real writer, counting the packs it was asked to write.
+    /// The real writer, counting the packs it was asked to write, on a
+    /// volume whose free space is unknown unless told (`None` — the room
+    /// checks then stand down).
     #[derive(Default)]
     struct CountingWriter {
         writes: std::sync::Mutex<u32>,
+        /// The files of the device it was asked to read back and compare.
+        files_read_back: std::sync::Mutex<u32>,
+        /// The files of the last pack it was asked to write.
+        last_written: std::sync::Mutex<Vec<crate::infrastructure::device::AssembledFile>>,
+        free_space: Option<u64>,
     }
     impl CountingWriter {
         fn writes(&self) -> u32 {
             *self.writes.lock().unwrap()
         }
+        fn files_read_back(&self) -> u32 {
+            *self.files_read_back.lock().unwrap()
+        }
     }
     impl DeviceV3PackWriter for CountingWriter {
+        fn free_space(&self, _mount: &Path) -> Option<u64> {
+            self.free_space
+        }
+
         fn write_pack(
             &self,
             mount: &Path,
@@ -1759,6 +1930,7 @@ mod tests {
             progress: &dyn Fn(WriteProgress),
         ) -> Result<(), crate::domain::transfer::TransferFailureCause> {
             *self.writes.lock().unwrap() += 1;
+            *self.last_written.lock().unwrap() = files.to_vec();
             crate::infrastructure::device::SystemDeviceV3PackWriter
                 .write_pack(mount, pack_uuid, files, progress)
         }
@@ -1767,14 +1939,31 @@ mod tests {
             crate::infrastructure::device::SystemDeviceV3PackWriter
                 .holds_pack(mount, pack_uuid, manifest)
         }
+
+        fn pack_files(&self, mount: &Path, pack_uuid: &str) -> Option<Vec<(String, u64)>> {
+            crate::infrastructure::device::SystemDeviceV3PackWriter.pack_files(mount, pack_uuid)
+        }
+
+        fn pack_file_holds(
+            &self,
+            mount: &Path,
+            pack_uuid: &str,
+            rel_path: &str,
+            expected: &[u8],
+        ) -> bool {
+            *self.files_read_back.lock().unwrap() += 1;
+            crate::infrastructure::device::SystemDeviceV3PackWriter
+                .pack_file_holds(mount, pack_uuid, rel_path, expected)
+        }
     }
 
-    /// What the library would remember of `sent`, a send that wrote a pack.
+    /// What the library would remember of `sent`, a send that wrote a pack
+    /// or found it on the device.
     fn remembered(sent: &SentToDevice) -> KnownSend {
         let record = sent
             .record
             .clone()
-            .expect("a send that wrote leaves a record");
+            .expect("a send that wrote or found the pack leaves a record");
         KnownSend {
             device_key: record.device_key,
             pack_uuid: sent.pack_uuid.clone(),
@@ -1825,7 +2014,13 @@ mod tests {
             &[],
             &progress,
         );
-        assert!(!first.already_up_to_date);
+        assert_eq!(
+            first.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Absent
+            }
+        );
+        assert!(!first.already_up_to_date());
         assert_eq!(writer.writes(), 1);
         let known = remembered(&first);
         assert_eq!(known.device_key.len(), 64);
@@ -1843,7 +2038,11 @@ mod tests {
             std::slice::from_ref(&known),
             &progress,
         );
-        assert!(second.already_up_to_date);
+        assert_eq!(
+            second.effect,
+            SendEffect::AlreadyThere(HeldProof::RememberedSend)
+        );
+        assert!(second.already_up_to_date());
         assert_eq!(writer.writes(), 1, "no second write");
         assert!(second.record.is_none(), "nothing new to remember");
         assert_eq!(second.pack_uuid, first.pack_uuid);
@@ -1891,7 +2090,14 @@ mod tests {
             std::slice::from_ref(&known),
             &progress,
         );
-        assert!(!second.already_up_to_date);
+        // The device held the story as it was: another graph under the
+        // same identifier, seen before any media was read.
+        assert_eq!(
+            second.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Index
+            }
+        );
         assert_eq!(writer.writes(), 2);
         let again = remembered(&second);
         assert_ne!(again.source_fingerprint, known.source_fingerprint);
@@ -1926,7 +2132,12 @@ mod tests {
             std::slice::from_ref(&known),
             &progress,
         );
-        assert!(!second.already_up_to_date);
+        assert_eq!(
+            second.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Media
+            }
+        );
         assert_eq!(writer.writes(), 2);
         assert!(
             content.join("sf/000/1234ABCD").is_file(),
@@ -1994,7 +2205,7 @@ mod tests {
             &|_| {},
         )
         .expect("the send settles");
-        assert!(!second.already_up_to_date);
+        assert!(!second.already_up_to_date());
         assert_eq!(writer_b.writes(), 1);
         let on_second = remembered(&second);
         assert_ne!(on_second.device_key, known.device_key);
@@ -2003,14 +2214,96 @@ mod tests {
     }
 
     #[test]
-    fn a_send_without_known_sends_always_writes() {
-        // The plain entry point: whatever the device holds, it writes.
+    fn a_story_the_device_holds_is_not_written_again_although_nothing_remembers_its_send() {
+        // The story went to the device before sends were remembered, or
+        // from another computer: the library has no record of it.
         let mount = tempfile::tempdir().expect("mount");
         let (media, audio_name, image_name) = scratch_media_store();
         let writer = CountingWriter::default();
-        for expected in 1..=2 {
+        let progress = std::sync::Mutex::new(Vec::new());
+        let first = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        assert_eq!(writer.writes(), 1);
+        assert_eq!(
+            writer.files_read_back(),
+            0,
+            "the device held nothing of the pack: nothing to read back"
+        );
+        let on_device = collect_files(mount.path());
+
+        // The same story, with NOTHING remembered: the pack is prepared —
+        // its sound is transcoded again — and every file is read back from
+        // the device and found to be the one about to be written. Not a
+        // byte of it moves.
+        progress.lock().unwrap().clear();
+        let second = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        assert_eq!(
+            second.effect,
+            SendEffect::AlreadyThere(HeldProof::DeviceFiles)
+        );
+        assert!(second.already_up_to_date());
+        assert_eq!(writer.writes(), 1, "no second write");
+        assert_eq!(
+            writer.files_read_back(),
+            7,
+            "the five index files, the picture and the sound"
+        );
+        assert_eq!(collect_files(mount.path()), on_device);
+        assert_eq!(second.pack_uuid, first.pack_uuid);
+        // The preparation shows on the bar; the write share never does.
+        let reported = progress.lock().unwrap().clone();
+        assert!(!reported.is_empty(), "the preparation is reported");
+        assert!(
+            reported.iter().all(|pct| *pct < PROGRESS_END),
+            "{reported:?}"
+        );
+        // The pack index did not move.
+        assert_eq!(second.device_identifier_after, Some(mock_identifier()));
+
+        // The send is remembered from then on, exactly as the one that
+        // wrote the pack would have been…
+        let known = remembered(&second);
+        assert_eq!(known, remembered(&first));
+        // …so the next one settles at once, without preparing anything.
+        progress.lock().unwrap().clear();
+        let third = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            std::slice::from_ref(&known),
+            &progress,
+        );
+        assert_eq!(
+            third.effect,
+            SendEffect::AlreadyThere(HeldProof::RememberedSend)
+        );
+        assert!(progress.lock().unwrap().is_empty(), "no work, no progress");
+        assert_eq!(writer.writes(), 1);
+        assert_eq!(writer.files_read_back(), 7, "nothing read back either");
+    }
+
+    #[test]
+    fn the_plain_entry_point_looks_at_the_device_too() {
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let writer = CountingWriter::default();
+        for _ in 0..2 {
             let (scanner, device_identifier) = scratch_v3_mount_at(mount.path());
-            let sent = send_story_pack_to_device(
+            send_story_pack_to_device(
                 &scanner,
                 &writer,
                 &SendStoryPackRequest {
@@ -2022,9 +2315,205 @@ mod tests {
                 &|_| {},
             )
             .expect("send");
-            assert!(!sent.already_up_to_date);
-            assert_eq!(writer.writes(), expected);
         }
+        assert_eq!(writer.writes(), 1, "the second send found the pack there");
+    }
+
+    #[test]
+    fn a_media_of_the_device_that_is_not_the_one_about_to_be_written_has_the_pack_written() {
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let writer = CountingWriter::default();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let first = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        let on_device = collect_files(mount.path());
+
+        // The sound keeps its name, its size, its first and its last bytes:
+        // one byte of its MIDDLE differs. The index files are the pack's,
+        // the listing is the pack's — only the bytes of the media tell.
+        let sound = mount
+            .path()
+            .join(".content")
+            .join(&first.short_id)
+            .join("sf/000/1234ABCD");
+        let mut bytes = std::fs::read(&sound).expect("read the sound");
+        assert!(bytes.len() > 4096, "a sound with a middle");
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        std::fs::write(&sound, bytes).expect("damage the sound");
+
+        let second = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        assert_eq!(
+            second.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Media
+            }
+        );
+        assert_eq!(writer.writes(), 2);
+        assert_eq!(
+            collect_files(mount.path()),
+            on_device,
+            "the pack is the story's again"
+        );
+    }
+
+    #[test]
+    fn a_pack_ciphered_for_another_device_is_not_this_devices_pack() {
+        // The files of one Lunii copied onto another: same names, same
+        // sizes — and a ciphering this device cannot read.
+        let first_device = tempfile::tempdir().expect("first device");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let first = send_scratch_pack_unless_held(
+            first_device.path(),
+            &CountingWriter::default(),
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+
+        let second_device = tempfile::tempdir().expect("second device");
+        scratch_v3_mount_at(second_device.path());
+        let mut md = std::fs::read(second_device.path().join(LUNII_PRIMARY_MARKER)).expect(".md");
+        // Another content key.
+        md[0x40] ^= 0xFF;
+        for (rel, bytes) in collect_files(first_device.path()) {
+            if rel == LUNII_PRIMARY_MARKER {
+                continue;
+            }
+            let path = second_device.path().join(&rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+            std::fs::write(path, bytes).expect("copy");
+        }
+        std::fs::write(second_device.path().join(LUNII_PRIMARY_MARKER), &md).expect(".md");
+
+        let writer = CountingWriter::default();
+        let (scanner, device_identifier) = {
+            use crate::infrastructure::device::{
+                CandidateFacts, DeviceCandidate, DeviceScanReport,
+            };
+            let scanner = MockDeviceScanner::new();
+            scanner.enqueue(Ok(DeviceScanReport {
+                candidates: vec![DeviceCandidate {
+                    mount_path: second_device.path().to_path_buf(),
+                    volume_serial: Some("MOCK_SERIAL".into()),
+                    facts: CandidateFacts::Lunii {
+                        metadata_payload: md.clone(),
+                        pi_payload: b"MOCK_PI".to_vec(),
+                        has_bt: true,
+                    },
+                }],
+                elapsed: Duration::from_millis(2),
+                truncated_due_to_timeout: false,
+            }));
+            (scanner, mock_identifier())
+        };
+        let second = send_story_pack_unless_held(
+            &scanner,
+            &writer,
+            &SendStoryPackRequest {
+                device_identifier,
+                pack: scratch_story_pack(&audio_name, &image_name),
+                media_dir: media.path().to_path_buf(),
+            },
+            &[],
+            Duration::from_millis(500),
+            &|_| {},
+        )
+        .expect("the send settles");
+        // The ciphered index files are not the ones this device would get.
+        assert_eq!(
+            second.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Index
+            }
+        );
+        assert_eq!(writer.writes(), 1);
+        assert_eq!(second.pack_uuid, first.pack_uuid);
+    }
+
+    #[test]
+    fn a_story_the_device_already_holds_needs_no_room_there() {
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let first = send_scratch_pack_unless_held(
+            mount.path(),
+            &CountingWriter::default(),
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+
+        // The device is full to the last byte: the story it already holds
+        // is found there all the same — nothing has to be written.
+        let full = CountingWriter {
+            free_space: Some(0),
+            ..CountingWriter::default()
+        };
+        let second = send_scratch_pack_unless_held(
+            mount.path(),
+            &full,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        assert_eq!(
+            second.effect,
+            SendEffect::AlreadyThere(HeldProof::DeviceFiles)
+        );
+        assert_eq!(full.writes(), 0);
+
+        // A media of the device differs: the pack has to be written, and
+        // the room it needs is asked for — refused before any device byte.
+        let sound = mount
+            .path()
+            .join(".content")
+            .join(&first.short_id)
+            .join("sf/000/1234ABCD");
+        let mut bytes = std::fs::read(&sound).expect("read the sound");
+        bytes[0] ^= 0x01;
+        std::fs::write(&sound, &bytes).expect("damage the sound");
+        let (scanner, device_identifier) = scratch_v3_mount_at(mount.path());
+        let err = send_story_pack_unless_held(
+            &scanner,
+            &full,
+            &SendStoryPackRequest {
+                device_identifier,
+                pack: scratch_story_pack(&audio_name, &image_name),
+                media_dir: media.path().to_path_buf(),
+            },
+            &[],
+            Duration::from_millis(500),
+            &|_| {},
+        )
+        .expect_err("a device without room refuses");
+        let v = serde_json::to_value(&err).expect("ser");
+        assert_eq!(v["details"]["source"], "device_space");
+        assert_eq!(v["details"]["cause"], "not_enough_space");
+        assert_eq!(full.writes(), 0, "zero device write on a refusal");
+        assert_eq!(
+            std::fs::read(&sound).expect("read the sound"),
+            bytes,
+            "the device keeps what it held"
+        );
     }
 
     #[test]
@@ -2432,6 +2921,332 @@ mod tests {
             *writer.written_bytes.lock().unwrap() >= MAX_ARCHIVE_MEDIA_BYTES,
             "the whole sound reaches the device"
         );
+    }
+
+    #[test]
+    fn a_pack_archive_the_device_already_holds_is_not_written_again_without_a_record() {
+        use crate::application::import_export::archive_creation::test_support::write_pack_archive;
+
+        // An imported pack, sent to the device by a library that remembers
+        // nothing of it: an earlier version, or another computer.
+        let audio = format!("{}.mp3", "d".repeat(32) + "0badf00d");
+        let dir = tempfile::tempdir().expect("dir");
+        let zip = dir.path().join("histoire.zip");
+        write_pack_archive(
+            &zip,
+            Some(&one_sound_descriptor(&audio)),
+            &[(audio.as_str(), 200_000)],
+        );
+        let mount = tempfile::tempdir().expect("mount");
+        let writer = CountingWriter::default();
+        let send = |known: &[KnownSend]| {
+            let (scanner, device_identifier) = scratch_v3_mount_at(mount.path());
+            send_archive_unless_held(
+                &scanner,
+                &writer,
+                &SendArchiveRequest {
+                    device_identifier,
+                    archive_path: zip.clone(),
+                },
+                known,
+                Duration::from_millis(500),
+                &|_| {},
+            )
+            .expect("the send settles")
+        };
+
+        let first = send(&[]);
+        assert_eq!(
+            first.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Absent
+            }
+        );
+        let on_device = collect_files(mount.path());
+
+        let second = send(&[]);
+        assert_eq!(
+            second.effect,
+            SendEffect::AlreadyThere(HeldProof::DeviceFiles)
+        );
+        assert_eq!(writer.writes(), 1, "no second write");
+        assert_eq!(collect_files(mount.path()), on_device);
+        assert_eq!((second.image_count, second.audio_count), (0, 1));
+
+        // Remembered from then on.
+        let third = send(&[remembered(&second)]);
+        assert_eq!(
+            third.effect,
+            SendEffect::AlreadyThere(HeldProof::RememberedSend)
+        );
+        assert_eq!(writer.writes(), 1);
+    }
+
+    /// Send the pack archive at `zip` to the V3 scratch mount at `root`.
+    fn send_archive_to(
+        root: &Path,
+        writer: &CountingWriter,
+        zip: &Path,
+        known: &[KnownSend],
+    ) -> SentToDevice {
+        let (scanner, device_identifier) = scratch_v3_mount_at(root);
+        send_archive_unless_held(
+            &scanner,
+            writer,
+            &SendArchiveRequest {
+                device_identifier,
+                archive_path: zip.to_path_buf(),
+            },
+            known,
+            Duration::from_millis(500),
+            &|_| {},
+        )
+        .expect("the send settles")
+    }
+
+    /// A device sound of `len` bytes: the header a reader sniffs, then
+    /// zeros — with `marked` set to another value when given.
+    fn device_sound(len: usize, marked: Option<usize>) -> Vec<u8> {
+        use crate::application::import_export::archive_creation::test_support::DEVICE_SOUND_HEADER;
+        let mut bytes = vec![0u8; len];
+        bytes[..DEVICE_SOUND_HEADER.len()].copy_from_slice(&DEVICE_SOUND_HEADER);
+        if let Some(at) = marked {
+            bytes[at] = 0x5A;
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_pack_archive_whose_sound_changed_in_its_middle_alone_is_written_again() {
+        // A hand-named pack: its sound is `son.mp3` whatever it holds, so
+        // nothing in the index files follows its bytes. The device holds
+        // the first version; the library now holds a second one whose sound
+        // has the same name, the same size, the same first and last bytes —
+        // and another middle.
+        let dir = tempfile::tempdir().expect("dir");
+        let descriptor = one_sound_descriptor("son.mp3");
+        let archive = |name: &str, sound: &[u8]| {
+            let path = dir.path().join(name);
+            write_zip(
+                &path,
+                &[
+                    ("story.json", descriptor.as_bytes()),
+                    ("assets/son.mp3", sound),
+                ],
+            );
+            path
+        };
+        let len = 8_192;
+        let first = archive("premiere.zip", &device_sound(len, None));
+        let second = archive("seconde.zip", &device_sound(len, Some(len / 2)));
+
+        let mount = tempfile::tempdir().expect("mount");
+        let writer = CountingWriter::default();
+        let sent = send_archive_to(mount.path(), &writer, &first, &[]);
+        assert_eq!(writer.writes(), 1);
+        let on_device = collect_files(mount.path());
+
+        // Nothing is remembered of the first send. The device looks like it
+        // holds the pack — same index files, same names, same sizes — until
+        // the sound is read back.
+        let again = send_archive_to(mount.path(), &writer, &second, &[]);
+        assert_eq!(
+            again.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Media
+            },
+            "a sound that changed is never called up to date"
+        );
+        assert_eq!(writer.writes(), 2);
+        assert_eq!(again.pack_uuid, sent.pack_uuid);
+        assert_ne!(collect_files(mount.path()), on_device);
+
+        // The device now holds the second version: sent again, it is found.
+        let found = send_archive_to(mount.path(), &writer, &second, &[]);
+        assert_eq!(
+            found.effect,
+            SendEffect::AlreadyThere(HeldProof::DeviceFiles)
+        );
+        assert_eq!(writer.writes(), 2);
+        // …and the first version is no longer the device's.
+        let back = send_archive_to(mount.path(), &writer, &first, &[]);
+        assert_eq!(
+            back.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Media
+            }
+        );
+    }
+
+    #[test]
+    fn a_pack_that_gains_or_loses_its_night_mode_is_written_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let sound = device_sound(4_096, None);
+        let archive = |name: &str, night_mode: bool| {
+            let descriptor = one_sound_descriptor("son.mp3").replace(
+                r#""nightModeAvailable":false"#,
+                &format!(r#""nightModeAvailable":{night_mode}"#),
+            );
+            assert!(descriptor.contains(&format!(r#""nightModeAvailable":{night_mode}"#)));
+            let path = dir.path().join(name);
+            write_zip(
+                &path,
+                &[
+                    ("story.json", descriptor.as_bytes()),
+                    ("assets/son.mp3", &sound),
+                ],
+            );
+            path
+        };
+        let without = archive("sans.zip", false);
+        let with = archive("avec.zip", true);
+
+        let mount = tempfile::tempdir().expect("mount");
+        let writer = CountingWriter::default();
+        let marker = |sent: &SentToDevice| {
+            mount
+                .path()
+                .join(".content")
+                .join(&sent.short_id)
+                .join("nm")
+        };
+        let sent = send_archive_to(mount.path(), &writer, &without, &[]);
+        assert!(!marker(&sent).exists());
+        // The same story with a night mode: every other file is the same,
+        // the marker is missing.
+        let gained = send_archive_to(mount.path(), &writer, &with, &[]);
+        assert_eq!(
+            gained.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Index
+            }
+        );
+        assert!(marker(&gained).is_file());
+        assert_eq!(
+            send_archive_to(mount.path(), &writer, &with, &[]).effect,
+            SendEffect::AlreadyThere(HeldProof::DeviceFiles)
+        );
+        // …and without it again: the marker the device holds is in the way.
+        let lost = send_archive_to(mount.path(), &writer, &without, &[]);
+        assert_eq!(
+            lost.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Index
+            }
+        );
+        assert!(!marker(&lost).exists());
+        assert_eq!(writer.writes(), 3);
+    }
+
+    #[test]
+    fn a_media_shorter_than_the_ciphered_region_is_compared_as_it_is_written() {
+        // Under 512 bytes a file is zero-padded to the cipher block and
+        // ciphered whole: the device's file is longer than the sound. The
+        // comparison is made on the file as written, not on the sound.
+        let dir = tempfile::tempdir().expect("dir");
+        let zip = dir.path().join("court.zip");
+        write_zip(
+            &zip,
+            &[
+                ("story.json", one_sound_descriptor("son.mp3").as_bytes()),
+                ("assets/son.mp3", &device_sound(301, None)),
+            ],
+        );
+        let mount = tempfile::tempdir().expect("mount");
+        let writer = CountingWriter::default();
+        let sent = send_archive_to(mount.path(), &writer, &zip, &[]);
+        let on_device = std::fs::read_dir(
+            mount
+                .path()
+                .join(".content")
+                .join(&sent.short_id)
+                .join("sf/000"),
+        )
+        .expect("the sounds")
+        .next()
+        .expect("one sound")
+        .expect("entry")
+        .metadata()
+        .expect("metadata")
+        .len();
+        assert_eq!(on_device, 304, "301 bytes, padded to the cipher block");
+
+        let found = send_archive_to(mount.path(), &writer, &zip, &[]);
+        assert_eq!(
+            found.effect,
+            SendEffect::AlreadyThere(HeldProof::DeviceFiles)
+        );
+        assert_eq!(writer.writes(), 1);
+    }
+
+    #[test]
+    fn the_files_handed_to_the_writer_are_the_ones_the_whole_pack_assembly_gives() {
+        use crate::infrastructure::device::assemble_v3_pack;
+
+        // The engine assembles a pack file by file as its media get ready.
+        // The whole-pack assembly — the one proven against a real device —
+        // must give the very same files, in the same order.
+        let (media, audio_name, image_name) = scratch_media_store();
+        let normalized = |reference: &str, as_picture: bool| {
+            let bytes = std::fs::read(media.path().join(reference)).expect("read the media");
+            if as_picture {
+                to_device_image(&bytes).expect("a picture")
+            } else {
+                to_device_audio(&bytes).expect("a sound")
+            }
+        };
+        let sent_files = |pack: crate::domain::device::StudioStoryPack| {
+            let mount = tempfile::tempdir().expect("mount");
+            let writer = CountingWriter::default();
+            send_scratch_pack_unless_held(
+                mount.path(),
+                &writer,
+                media.path(),
+                pack,
+                &[],
+                &std::sync::Mutex::new(Vec::new()),
+            );
+            let md = std::fs::read(mount.path().join(LUNII_PRIMARY_MARKER)).expect(".md");
+            let written = writer.last_written.lock().unwrap().clone();
+            (md, written)
+        };
+
+        // A picture and a transcoded sound, each named once.
+        let pack = scratch_story_pack(&audio_name, &image_name);
+        let transcoded = transcode_pack(&pack).expect("transcode");
+        let (md, written) = sent_files(pack);
+        let expected = assemble_v3_pack(&transcoded, &md, &|reference| {
+            Some(normalized(reference, reference == image_name))
+        })
+        .expect("assemble");
+        assert_eq!(written.len(), expected.len());
+        assert_eq!(written, expected);
+
+        // One file named as a picture AND as a sound: it is one asset,
+        // normalized once as the picture it is met as first, and both files
+        // of the pack carry those bytes — as they always did.
+        let descriptor = format!(
+            r#"{{"format":"v1","version":1,"nightModeAvailable":false,"actionNodes":[],
+            "stageNodes":[
+              {{"uuid":"{STORY_ID}","squareOne":true,"image":"{image_name}","audio":"{audio_name}",
+                "okTransition":null,"homeTransition":null,
+                "controlSettings":{{"wheel":true,"ok":true,"home":false,"pause":false,"autoplay":false}}}},
+              {{"uuid":"01a06ed9-2040-77c1-9e03-b8f429f4e955","image":null,"audio":"{image_name}",
+                "okTransition":null,"homeTransition":null,
+                "controlSettings":{{"wheel":true,"ok":true,"home":false,"pause":false,"autoplay":false}}}}
+            ]}}"#
+        );
+        let pack: crate::domain::device::StudioStoryPack =
+            serde_json::from_str(&descriptor).expect("a pack");
+        let transcoded = transcode_pack(&pack).expect("transcode");
+        assert_eq!(transcoded.images.len(), 1);
+        assert_eq!(transcoded.audios.len(), 2);
+        let (md, written) = sent_files(pack);
+        let expected = assemble_v3_pack(&transcoded, &md, &|reference| {
+            Some(normalized(reference, reference == image_name))
+        })
+        .expect("assemble");
+        assert_eq!(written, expected);
     }
 
     #[test]
