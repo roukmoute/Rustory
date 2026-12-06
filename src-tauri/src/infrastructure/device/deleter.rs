@@ -6,11 +6,13 @@
 //! Safety contract — the MIRROR of the writer's "files first, index second":
 //!   1. acquire the per-mount write lock (shared with the writer, so a delete
 //!      and a transfer on the same volume never race the `.pi` read-modify-write);
-//!   2. read the FRESHEST `.pi` (F7 corruption guard); if the UUID is not listed,
-//!      the delete is a no-op ([`DeleteOutcome::NotPresent`], idempotent); if it
-//!      is the ONLY pack listed, it stays ([`DeleteOutcome::LastPackKept`]) — an
-//!      index is never emptied, because a volume is recognized as a device by
-//!      the packs its `.pi` lists;
+//!   2. read the FRESHEST `.pi` (F7 corruption guard); if the UUID is the ONLY
+//!      pack it lists, it stays ([`DeleteOutcome::LastPackKept`]) — the index is
+//!      never emptied, because a volume is recognized as a device by the packs
+//!      its `.pi` lists. A UUID `.pi` does not list is looked up among the packs
+//!      another tool masked (`.pi.hidden`, disjoint from `.pi`) and deleted from
+//!      there the same way; listed in neither, the delete is a no-op
+//!      ([`DeleteOutcome::NotPresent`], idempotent);
 //!   3. **INDEX FIRST** — rewrite `.pi` WITHOUT the UUID, atomically (temp +
 //!      `rename` + fsync). The story disappears from the library the instant this
 //!      lands;
@@ -29,7 +31,9 @@
 use std::fs;
 use std::path::Path;
 
-use crate::domain::device::{parse_pack_index, LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER};
+use crate::domain::device::{
+    parse_pack_index, LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER, LUNII_HIDDEN_INDEX_MARKER,
+};
 use crate::domain::transfer::{
     pack_uuid_bytes, remove_pack_uuid, short_id_from_pack_uuid, TransferFailureCause,
 };
@@ -105,14 +109,13 @@ impl DevicePackDeleter for SystemDevicePackDeleter {
         let pi_path = mount_path.join(LUNII_DEVICE_ID_MARKER);
         let current = read_pi(&pi_path).map_err(clean)?;
 
-        // Idempotent: an unlisted UUID is nothing to delete (never mutate on a
-        // no-op — a stale/duplicate delete stays harmless).
         let listed = parse_pack_index(&current)
             .uuids
             .iter()
             .any(|existing| existing == &uuid_bytes);
         if !listed {
-            return Ok(DeleteOutcome::NotPresent);
+            // Not on the wheel: the pack may be one another tool masked.
+            return delete_hidden_pack(mount_path, &uuid_bytes, &short_id);
         }
 
         // Never empty the index: the only pack it lists stays, untouched.
@@ -125,20 +128,57 @@ impl DevicePackDeleter for SystemDevicePackDeleter {
         // `.pi` intact (temp + persist is atomic), so the device is not mutated.
         write_pi_atomically(mount_path, &pi_path, &updated).map_err(clean)?;
 
-        // CONTENT SECOND (best-effort, non-fatal): the story is already gone from
-        // the library. Remove the payload folder no-follow; a symlinked or
-        // non-directory target is left untouched (never followed/clobbered), and
-        // an absent one is already done. A removal I/O error only orphans content.
-        let content_parent = mount_path.join(LUNII_CONTENT_DIR);
-        let content_dir = content_parent.join(&short_id);
-        if let Ok(meta) = fs::symlink_metadata(&content_dir) {
-            if meta.is_dir() {
-                let _ = fs::remove_dir_all(&content_dir);
-                let _ = fsync_dir(&content_parent);
-            }
-        }
+        // CONTENT SECOND.
+        remove_pack_content(mount_path, &short_id);
 
         Ok(DeleteOutcome::Deleted)
+    }
+}
+
+/// Delete a pack listed in `.pi.hidden` — the packs another tool masked: off
+/// the wheel, still stored. Same order as a wheel pack: delist atomically,
+/// then remove the content. The hidden index may end up empty: unlike `.pi`
+/// it is optional, and no device is recognized by it.
+///
+/// Idempotent: a UUID the hidden index does not list either is nothing to
+/// delete (never mutate on a no-op — a stale/duplicate delete stays
+/// harmless), and so is a hidden index that is absent or cannot be read.
+fn delete_hidden_pack(
+    mount_path: &Path,
+    uuid_bytes: &[u8; 16],
+    short_id: &str,
+) -> Result<DeleteOutcome, DeleteFailure> {
+    let hidden_path = mount_path.join(LUNII_HIDDEN_INDEX_MARKER);
+    let Ok(hidden) = read_pi(&hidden_path) else {
+        return Ok(DeleteOutcome::NotPresent);
+    };
+    let listed = parse_pack_index(&hidden)
+        .uuids
+        .iter()
+        .any(|existing| existing == uuid_bytes);
+    if !listed {
+        return Ok(DeleteOutcome::NotPresent);
+    }
+
+    let updated = remove_pack_uuid(&hidden, uuid_bytes);
+    write_pi_atomically(mount_path, &hidden_path, &updated).map_err(clean)?;
+    remove_pack_content(mount_path, short_id);
+
+    Ok(DeleteOutcome::Deleted)
+}
+
+/// CONTENT SECOND (best-effort, non-fatal): the story is already gone from the
+/// library. Remove the payload folder no-follow; a symlinked or non-directory
+/// target is left untouched (never followed/clobbered), and an absent one is
+/// already done. A removal I/O error only orphans content.
+fn remove_pack_content(mount_path: &Path, short_id: &str) {
+    let content_parent = mount_path.join(LUNII_CONTENT_DIR);
+    let content_dir = content_parent.join(short_id);
+    if let Ok(meta) = fs::symlink_metadata(&content_dir) {
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(&content_dir);
+            let _ = fsync_dir(&content_parent);
+        }
     }
 }
 
@@ -172,6 +212,71 @@ mod tests {
             fs::write(cdir.join("ni"), b"opaque-bytes").unwrap();
         }
         dir
+    }
+
+    /// List `uuids` in the hidden index, each with its content folder.
+    fn hide_packs(dir: &Path, uuids: &[&str]) {
+        let mut hidden = Vec::new();
+        for u in uuids {
+            hidden.extend_from_slice(&pack_uuid_bytes(u).unwrap());
+        }
+        fs::write(dir.join(LUNII_HIDDEN_INDEX_MARKER), &hidden).unwrap();
+        for u in uuids {
+            let cdir = dir.join(LUNII_CONTENT_DIR).join(short(u));
+            fs::create_dir_all(&cdir).unwrap();
+            fs::write(cdir.join("ni"), b"hidden-bytes").unwrap();
+        }
+    }
+
+    #[test]
+    fn deletes_a_pack_the_device_lists_as_hidden_and_leaves_the_wheel_alone() {
+        let dir = setup_device(&[A]);
+        hide_packs(dir.path(), &[TARGET, C]);
+        let pi_before = fs::read(dir.path().join(LUNII_DEVICE_ID_MARKER)).unwrap();
+
+        let out = SystemDevicePackDeleter
+            .delete_pack(dir.path(), TARGET)
+            .expect("delete ok");
+
+        assert_eq!(out, DeleteOutcome::Deleted);
+        // Delisted from the hidden index only, its content removed.
+        assert_eq!(
+            fs::read(dir.path().join(LUNII_HIDDEN_INDEX_MARKER)).unwrap(),
+            pack_uuid_bytes(C).unwrap().to_vec()
+        );
+        assert!(!dir
+            .path()
+            .join(LUNII_CONTENT_DIR)
+            .join(short(TARGET))
+            .exists());
+        assert!(dir.path().join(LUNII_CONTENT_DIR).join(short(C)).is_dir());
+        // The wheel index is byte-identical.
+        assert_eq!(
+            fs::read(dir.path().join(LUNII_DEVICE_ID_MARKER)).unwrap(),
+            pi_before
+        );
+    }
+
+    #[test]
+    fn the_last_hidden_pack_may_go_the_hidden_index_is_not_what_identifies_a_device() {
+        let dir = setup_device(&[A]);
+        hide_packs(dir.path(), &[TARGET]);
+
+        let out = SystemDevicePackDeleter
+            .delete_pack(dir.path(), TARGET)
+            .expect("delete ok");
+
+        assert_eq!(out, DeleteOutcome::Deleted);
+        assert!(fs::read(dir.path().join(LUNII_HIDDEN_INDEX_MARKER))
+            .unwrap()
+            .is_empty());
+        // A second delete of the same pack is the usual no-op.
+        assert_eq!(
+            SystemDevicePackDeleter
+                .delete_pack(dir.path(), TARGET)
+                .unwrap(),
+            DeleteOutcome::NotPresent
+        );
     }
 
     #[test]
