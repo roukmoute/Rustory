@@ -21,6 +21,9 @@ export interface DevicePackBulkSendStatusProps {
    *  Absent when closing the window that shows the batch is its reading: a
    *  batch that left nothing to look into. */
   onDismiss?: () => void;
+  /** One more sentence under a settled batch — what the caller knows of it
+   *  that the tally does not say (where else the stories are). */
+  note?: string;
 }
 
 /** What the story in progress of a batch is at, in a few words. */
@@ -74,6 +77,7 @@ export function DevicePackBulkSendStatus({
   deviceFamily,
   onStop,
   onDismiss,
+  note,
 }: DevicePackBulkSendStatusProps): React.JSX.Element | null {
   if (status.kind === "idle") return null;
 
@@ -126,6 +130,7 @@ export function DevicePackBulkSendStatus({
           <ResultRow key={result.story.id} result={result} />
         ))}
       </ul>
+      {note ? <p className="device-bulk-send__note">{note}</p> : null}
       {onDismiss ? (
         <Button variant="quiet" onClick={onDismiss}>
           Fermer le compte rendu de transfert

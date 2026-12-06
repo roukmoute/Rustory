@@ -132,6 +132,51 @@ describe("<DevicePackBulkSendStatus />", () => {
     ).toBeInTheDocument();
   });
 
+  it("adds what the caller knows of a settled batch under its results, and nothing while it runs", () => {
+    const done: Status = {
+      kind: "done",
+      total: 1,
+      sent: 1,
+      upToDate: 0,
+      failed: 0,
+      notSent: 0,
+      results: [{ kind: "sent", story: FIRST, packUuid: "p1" }],
+      stoppedBy: null,
+    };
+    const { unmount } = render(
+      <DevicePackBulkSendStatus
+        status={done}
+        onStop={vi.fn()}
+        note="Rien n'a été ajouté à ta bibliothèque."
+      />,
+    );
+    expect(
+      screen.getByText("Rien n'a été ajouté à ta bibliothèque."),
+    ).toBeInTheDocument();
+    unmount();
+    render(
+      <DevicePackBulkSendStatus
+        status={{
+          kind: "sending",
+          total: 1,
+          done: 0,
+          current: FIRST,
+          progress: null,
+          phase: "preparing",
+          sent: 0,
+          upToDate: 0,
+          failed: 0,
+          stopRequested: false,
+        }}
+        onStop={vi.fn()}
+        note="Rien n'a été ajouté à ta bibliothèque."
+      />,
+    );
+    expect(
+      screen.queryByText("Rien n'a été ajouté à ta bibliothèque."),
+    ).not.toBeInTheDocument();
+  });
+
   it("names the story and its preparation before its first tick, and acknowledges a requested stop", () => {
     renderStatus({
       kind: "sending",
