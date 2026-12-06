@@ -129,14 +129,6 @@
   margin-top: 2px;
 }
 
-/* Secondary information opens only on request, without changing collection width. */
-.library-route__details-actions {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
 .library-route__recovery {
   padding: 22px;
   margin-bottom: 24px;

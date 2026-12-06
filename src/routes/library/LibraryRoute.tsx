@@ -2172,12 +2172,12 @@ export function LibraryRoute(): React.JSX.Element {
         />
       )}
       {detailsOpen && (
-        <Dialog open title="Détails de la sélection" onClose={closeDetails}>
-          <div className="library-route__details-actions">
-            <Button variant="quiet" onClick={closeDetails}>
-              Fermer les détails
-            </Button>
-          </div>
+        <Dialog
+          open
+          title="Détails de la sélection"
+          closeLabel="Fermer les détails"
+          onClose={closeDetails}
+        >
           {/* 2+ device stories selected → the bulk-import surface replaces
                 the single-story inspector; 0 or 1 → the inspector as before
                 (its own placeholder covers the empty case). */}
@@ -2259,11 +2259,9 @@ export function LibraryRoute(): React.JSX.Element {
               ? "Détails du transfert"
               : "Détails de la copie"
           }
+          closeLabel="Fermer les détails"
           onClose={() => setOperationDetails(null)}
         >
-          <Button variant="quiet" onClick={() => setOperationDetails(null)}>
-            Fermer les détails
-          </Button>
           {operationDetails === "transfer" ? (
             <>
               {trackedTransferView && (

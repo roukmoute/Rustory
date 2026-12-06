@@ -410,8 +410,8 @@ function closeDetails() {
     );
 }
 
-/** happy-dom lays nothing out: a test that clicks "outside" a dialog first
- *  hands it the box it would occupy on screen. */
+/** happy-dom lays nothing out: a test that clicks "outside" or "inside" a
+ *  dialog first hands it the box it would occupy on screen. */
 function giveDialogBox(dialog: HTMLElement): void {
   vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue({
     left: 100,
@@ -425,6 +425,7 @@ function giveDialogBox(dialog: HTMLElement): void {
     toJSON: () => ({}),
   } as DOMRect);
 }
+const INSIDE_DIALOG = { clientX: 300, clientY: 250 };
 const OUTSIDE_DIALOG = { clientX: 20, clientY: 20 };
 
 /** Follow the creation dialog from either the toolbar choice or an empty-card
@@ -724,6 +725,48 @@ describe("<LibraryRoute />", () => {
     expect(
       screen.getByRole("region", { name: "Actions pour la sélection" }),
     ).toBe(actions);
+  });
+
+  it("leaves the selection details by the cross or by a click outside, with no close button in the content", async () => {
+    mockGet.mockResolvedValue({ stories: [{ id: "s1", title: "Le jardin" }] });
+    mockDevice.mockResolvedValue({ kind: "none" });
+    renderLibrary();
+    const story = await screen.findByRole("button", { name: "Le jardin" });
+    fireEvent.click(story);
+    const actions = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const open = (): HTMLElement => {
+      fireEvent.click(within(actions).getByRole("button", { name: "Détails" }));
+      return screen.getByRole("dialog", { name: "Détails de la sélection" });
+    };
+
+    // ONE control closes the details: the cross of the dialog's header,
+    // ahead of everything the content offers.
+    let details = open();
+    const closers = within(details).getAllByRole("button", {
+      name: /fermer les détails/i,
+    });
+    expect(closers).toHaveLength(1);
+    expect(closers[0]).toHaveClass("ds-dialog__close");
+    expect(closers[0]).toHaveAttribute("title", "Fermer les détails");
+    expect(within(details).getAllByRole("button")[0]).toBe(closers[0]);
+    fireEvent.click(closers[0]!);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // A click inside the dialog keeps it; a click outside closes it.
+    details = open();
+    giveDialogBox(details);
+    fireEvent.mouseDown(details, INSIDE_DIALOG);
+    fireEvent.click(details, INSIDE_DIALOG);
+    expect(
+      screen.getByRole("dialog", { name: "Détails de la sélection" }),
+    ).toBeInTheDocument();
+    fireEvent.mouseDown(details, OUTSIDE_DIALOG);
+    fireEvent.click(details, OUTSIDE_DIALOG);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    // Closing never touches the selection.
+    expect(story).toHaveAttribute("aria-pressed", "true");
   });
 
   it("opens the device actions on request even with an empty offline library", async () => {
@@ -6201,6 +6244,12 @@ describe("<LibraryRoute />", () => {
       expect(
         within(report).getByText("Aucun transfert en cours."),
       ).toBeInTheDocument();
+      // Nothing left to act on: the cross is the dialog's only button.
+      expect(
+        within(report)
+          .getAllByRole("button")
+          .map((button) => button.getAttribute("aria-label")),
+      ).toEqual(["Fermer les détails"]);
       await user.click(
         within(report).getByRole("button", { name: "Fermer les détails" }),
       );
