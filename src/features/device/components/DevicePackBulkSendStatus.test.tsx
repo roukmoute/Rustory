@@ -214,8 +214,48 @@ describe("<DevicePackBulkSendStatus />", () => {
       results: [{ kind: "upToDate", story: FIRST, packUuid: "p1" }],
       stoppedBy: null,
     });
+    // What the device holds, never a "0 envoyée" that reads like a failure.
+    expect(screen.getByText("1 déjà à jour sur la Lunii")).toBeInTheDocument();
+    expect(screen.queryByText(/0 envoyée/)).not.toBeInTheDocument();
+  });
+
+  it("opens on what the device already held when nothing had to be sent, then says the rest", () => {
+    renderStatus(
+      {
+        kind: "done",
+        total: 4,
+        sent: 0,
+        upToDate: 2,
+        failed: 1,
+        notSent: 1,
+        results: [
+          { kind: "upToDate", story: FIRST, packUuid: "p1" },
+          { kind: "upToDate", story: SECOND, packUuid: "p2" },
+        ],
+        stoppedBy: null,
+      },
+      "flam",
+    );
     expect(
-      screen.getByText("0 envoyée sur la Lunii, 1 déjà à jour"),
+      screen.getByText(
+        "2 déjà à jour sur l'appareil, 1 en échec, 1 non envoyée",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the count of sent stories first when nothing was sent and nothing was there", () => {
+    renderStatus({
+      kind: "done",
+      total: 2,
+      sent: 0,
+      upToDate: 0,
+      failed: 2,
+      notSent: 0,
+      results: [],
+      stoppedBy: null,
+    });
+    expect(
+      screen.getByText("0 envoyée sur la Lunii, 2 en échec"),
     ).toBeInTheDocument();
   });
 

@@ -35,16 +35,23 @@ function onTheDevice(family: SupportedFamilyDto | null | undefined): string {
   return family === "flam" ? "sur l'appareil" : "sur la Lunii";
 }
 
-/** The outcome of a settled batch, in one line: what was sent, what
- *  failed, what the batch never attempted. */
+/** The outcome of a settled batch, in one line: what was sent, what the
+ *  device already held, what failed, what the batch never attempted. A
+ *  batch that had nothing to send because the device held the stories
+ *  opens on THAT — never on a `0 envoyée` that reads like a failure. */
 export function bulkSendOutcomeLabel(
   status: Extract<BulkSendStatus, { kind: "done" }>,
   family?: SupportedFamilyDto | null,
 ): string {
-  const parts = [
-    `${status.sent} ${status.sent > 1 ? "envoyées" : "envoyée"} ${onTheDevice(family)}`,
-  ];
-  if (status.upToDate > 0) parts.push(`${status.upToDate} déjà à jour`);
+  const parts: string[] = [];
+  if (status.sent === 0 && status.upToDate > 0) {
+    parts.push(`${status.upToDate} déjà à jour ${onTheDevice(family)}`);
+  } else {
+    parts.push(
+      `${status.sent} ${status.sent > 1 ? "envoyées" : "envoyée"} ${onTheDevice(family)}`,
+    );
+    if (status.upToDate > 0) parts.push(`${status.upToDate} déjà à jour`);
+  }
   if (status.failed > 0) parts.push(`${status.failed} en échec`);
   if (status.notSent > 0) {
     parts.push(
