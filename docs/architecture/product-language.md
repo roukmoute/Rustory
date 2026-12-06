@@ -188,7 +188,7 @@ It exists to keep the same product concepts named the same way across:
 | Structured input folder | `dossier structuré` | A local folder (`histoire.json` + referenced media) explicitly supported as a story-creation entry point; its format contract lives in [device-support-profile.md#Structured folder v1 format contract](./device-support-profile.md) | `dossier projet`, `archive`, `template` |
 | Create from a structured folder (dialog secondary entry) | `Ou démarre depuis un dossier préparé hors de Rustory` | Structured-folder entry on the import step, separate from the title form | a third bar CTA, `Importer un dossier` |
 | Pick the structured folder (action) | `Choisir un dossier…` | Opens the native folder picker for the structured-folder creation | `Parcourir`, `Browse`, `Ouvrir` |
-| Pick the pack archive (action, import step) | `Choisir une archive de pack (.zip, .7z, .pk)…`, described `Un pack communautaire, ou un pack d'appareil en clair` | Opens the native file picker (filter `Archive de pack`: `zip`, `7z`, `pk`) for the pack-archive creation. The label names the three file names the picker shows; the description names the two layouts read — a pack with its `story.json` descriptor, and the files of a device pack in the clear | `Importer un zip`, `Pack chiffré`, `Déchiffrer un pack`, `Pack officiel` |
+| Pick the pack archive (action, import step) | `Choisir une archive de pack (.zip, .7z, .pk)…`, described `Un pack communautaire, ou un pack d'appareil` | Opens the native file picker (filter `Archive de pack`: `zip`, `7z`, `pk`) for the pack-archive creation. The label names the three file names the picker shows; the description names the layouts read — a pack with its `story.json` descriptor, the files of a device pack in the clear, or a device pack ciphered under the key every Lunii V1/V2 shares (deciphered, and read as the same pack) | `Importer un zip`, `Pack chiffré`, `Déchiffrer un pack`, `Pack officiel` |
 | Structured-folder creation surface (title) | `Création depuis un dossier` | In-context surface presenting the recognition report of an analyzed structured folder | `import`, `wizard`, `assistant` |
 | Structured-folder report — what-will-be-created header | `Ce qui sera créé` | Report group naming exactly what an accepted folder will create: the (normalized) title, the node count, the retained media and the discarded ones by basename | `résumé`, `aperçu`, `preview` |
 | Structured-folder report — created title line | `Titre : {titre}` | The normalized title the created story will carry | showing the raw pre-normalization value |
@@ -569,7 +569,7 @@ a report carries.
 | --- | --- | --- |
 | Envelope | reconnu | `Le pack de l'archive est présent et lisible.` |
 | Envelope | blocage réel | `L'archive ne contient pas de pack lisible : ni descripteur story.json, ni fichiers de pack en clair. Corrige l'archive puis relance l'analyse.` |
-| Envelope | blocage réel — the archive holds a CIPHERED device pack | `L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en clair.` |
+| Envelope | blocage réel — the archive holds a device pack ciphered under a key Rustory does not hold | `L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en clair.` |
 | Title | reconnu | `Le titre de l'histoire est valide.` |
 | Title | ambiguïté | `Le titre a été complété ou normalisé à la création (titre absent du pack ou espaces ajustés).` |
 | Title | blocage réel | `Le titre du pack est manquant ou n'est pas valide. Corrige l'archive puis relance l'analyse.` |
@@ -587,9 +587,11 @@ a report carries.
 The second `Envelope × blocage réel` line is the ONE copy of this table that
 is not chosen by its pair alone: the finding carries it (see
 [device-support-profile.md#Other containers and layouts, read as the documented archive](./device-support-profile.md)).
-It says what the archive IS (a pack as a device stores it), what Rustory does
-not do with it (it is never deciphered) and the gesture left (pick a pack in
-the clear) — never `Corrige l'archive`, which would ask for an edit nobody can
+It says what the archive IS (a pack as a device stores it, ciphered under a
+key Rustory does not hold — a pack ciphered under the key every Lunii V1/V2
+shares is deciphered under that key and read, so it never meets this line),
+what Rustory does not do with it and the gesture left (pick a pack in the
+clear) — never `Corrige l'archive`, which would ask for an edit nobody can
 make. It blocks, so it only ever renders in the review: a blocked verdict is
 never stored.
 

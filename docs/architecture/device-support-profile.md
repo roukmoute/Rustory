@@ -891,7 +891,7 @@ dedicated deferred workstream.
 | Rustory story artifact | `.rustory` | `formatVersion == 1` | ✅ supported (import + export) |
 | Structured folder (`histoire.json` + referenced media) | — (a local folder) | `formatVersion == 1` | ✅ supported (creation) |
 | Structured archive (`story.json` + `assets/`, zipped) | `.zip` | `formatVersion == 1` (OUR reader-support revision — the foreign format declares none) | ✅ supported (creation + export) — creation activated 2026-07-22, the zero-dependency rationale lifted (the zip reader crate was already compiled in the tree); export added 2026-11-21 (see [Structured archive export contract](#structured-archive-export-contract)) |
-| The same pack in a 7z, and a device pack IN THE CLEAR in a zip or a 7z — both read as the structured archive above | `.zip`, `.7z`, `.pk` | none of their own (the structured archive's) | ✅ supported (creation) — added 2026-12-05 (see [Other containers and layouts](#other-containers-and-layouts-read-as-the-documented-archive)). A device pack whose tables are CIPHERED is refused with its reason, never deciphered. |
+| The same pack in a 7z, and a device pack IN THE CLEAR in a zip or a 7z — both read as the structured archive above | `.zip`, `.7z`, `.pk` | none of their own (the structured archive's) | ✅ supported (creation) — added 2026-12-05 (see [Other containers and layouts](#other-containers-and-layouts-read-as-the-documented-archive)). A device pack ciphered under the key every Lunii V1/V2 shares is deciphered under that key and read as the same pack in the clear; one ciphered under a key Rustory does not hold is refused with its reason. |
 
 ### `.rustory` v1 format contract
 
@@ -1343,8 +1343,8 @@ the export below writes.
 
 #### Other containers and layouts, read as the documented archive
 
-The documented archive is a zip carrying `story.json` at its root. Two other
-shapes reach users just as often, and both are created as a story through the
+The documented archive is a zip carrying `story.json` at its root. Other
+shapes reach users just as often, and each is created as a story through the
 SAME review, the same findings and the same commit — because each is READ AS
 the documented archive, never through a second pipeline:
 
@@ -1352,6 +1352,7 @@ the documented archive, never through a second pipeline:
 | --- | --- |
 | The same pack in a **7z** (`story.json` at the root of the archive; each referenced media under `assets/`, else at the root) | The descriptor verbatim, each media where the zip reader would look for it. |
 | The files of a **device pack in the clear**, in a zip or a 7z — as the tools that export a pack "plain" write them, or as the folder of a pack once deciphered | The four index files are read back into the pack's graph — the exact inverse of the layout the device send writes — and written as the descriptor of that same pack. |
+| The files of a **device pack ciphered under the key every Lunii V1/V2 shares**, in a zip or a 7z — the copy of a pack as such a device stores it | Deciphered under that shared key (the tables at the look, the head of every media as it is judged and written), and read as the same pack in the clear. |
 
 The CONTAINER is told by the first bytes of the file, never by its name (the
 7z signature, else the zip reader, which finds its directory wherever the file
@@ -1400,17 +1401,23 @@ archive:
   `.pk`), and the review says so on `Title × Ambiguous`, exactly as for a
   descriptor without a title. Its nodes are labelled `Étape N`.
 
-**A ciphered pack is named for what it is, and never deciphered.** The copy
-of a pack as a device stores it carries ciphered tables. It is recognized —
-the first entry of its picture or sound table is not an entry in the clear —
-and the verdict blocks on `Envelope × Blocking` with a copy of its own:
-`L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne
-déchiffre pas ce type de pack : choisis une archive de pack en clair.` NO KEY
-IS EVER USED on an archive — neither a key common to a device generation nor
-the key of a connected device — and no authorization file is fabricated: the
-reader is a pure function of the bytes it is given. (The device send still
-ciphers the pack it WRITES with the key of the device it writes to, as for
-any pack.)
+**A pack ciphered under the key every Lunii V1/V2 shares is deciphered, and
+read as the same pack in the clear.** The copy of a pack as such a device
+stores it carries the tables and the head of every media ciphered with XXTEA
+under ONE key shared by every Lunii V1 and V2 (`ni` and `nm` in the clear).
+The decipher IS the test: the tables are deciphered under that key and read
+again — a table that reads is one the key held, and the pack is the same pack
+in the clear, from its look to the writing of the documented archive (the
+head of every media deciphered, its tail as it is). NO DEVICE IS CONSULTED
+and no authorization file is fabricated: the decipher is a pure function of
+the bytes. A pack ciphered under a key Rustory does not hold is named for
+what it is, and read no further: it is recognized — the first entry of its
+picture or sound table is not an entry in the clear, nor does it decipher to
+one — and the verdict blocks on `Envelope × Blocking` with a copy of its
+own: `L'archive contient un pack chiffré, tel qu'un appareil le stocke.
+Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en
+clair.` (The device send still ciphers the pack it WRITES with the key of
+the device it writes to, as for any pack.)
 
 **Bounds of the look at an archive**, on top of the contract's own (the entry
 count, the descriptor, the media):
