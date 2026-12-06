@@ -1,0 +1,24 @@
+/* The delete of several device stories: one bar while it runs, then the
+ * outcome and the stories still on the device. */
+.device-bulk-delete {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.device-bulk-delete__note {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.device-bulk-delete__list {
+  margin: 0;
+  padding-left: var(--space-4);
+  align-self: stretch;
+  max-height: 12rem;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}

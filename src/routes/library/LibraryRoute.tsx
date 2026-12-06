@@ -13,6 +13,7 @@ import {
   type BulkSendStory,
   DeviceBulkImportPanel,
   DevicePackBulkSendStatusPanel,
+  DeviceStoryBulkDeleteStatusPanel,
   type DeviceStorySelectionMode,
   DeviceStoryInspector,
   type DevicePackSendStatus,
@@ -21,6 +22,7 @@ import {
   useDeviceLibrary,
   useDevicePackBulkSend,
   useDevicePackSend,
+  useDeviceStoryBulkDelete,
   useDeviceStoryDelete,
   useDeviceStoryImport,
   useDeviceStoryReorder,
@@ -316,6 +318,10 @@ export function LibraryRoute(): React.JSX.Element {
   // (the first focusable element, where a dialog opens by default).
   const confirmDeleteButtonRef = useRef<HTMLButtonElement | null>(null);
   const confirmDeleteDeviceButtonRef = useRef<HTMLButtonElement | null>(null);
+  const confirmDeleteDeviceStoriesButtonRef = useRef<HTMLButtonElement | null>(
+    null,
+  );
+  const confirmDeleteDeviceStoriesId = useId();
   const handleStoryContextMenu = (id: string, x: number, y: number): void => {
     setStoryMenu({ id, x, y });
   };
@@ -1397,9 +1403,22 @@ export function LibraryRoute(): React.JSX.Element {
       deviceLibrary.refresh();
     },
   });
+  // Several device stories deleted in one gesture: ONE Rust engagement (the
+  // device's identifier follows its pack index, so a loop of single deletes
+  // would have to re-detect it between two of them). Whatever it deleted,
+  // the device is re-detected and its inventory re-read once it settled.
+  const deviceBulkDelete = useDeviceStoryBulkDelete({
+    onSettled: () => {
+      device.refresh();
+      deviceLibrary.refresh();
+    },
+  });
   const confirmDeleteDeviceTarget = useRef<string | null>(null);
   const [confirmDeleteDeviceStory, setConfirmDeleteDeviceStory] =
     useState<DeviceStoryDto | null>(null);
+  const [confirmDeleteDeviceStories, setConfirmDeleteDeviceStories] = useState<
+    DeviceStoryDto[] | null
+  >(null);
 
   // Mirror of the Rust capability gate: the delete affordance is wired only
   // when the authoritative matrix POSITIVELY allows `deleteStory` (V3 does —
@@ -1454,6 +1473,34 @@ export function LibraryRoute(): React.JSX.Element {
     void deviceDelete.triggerDelete(readableDeviceId, story.uuid);
   };
 
+  const handleRequestDeleteDeviceStories = (stories: DeviceStoryDto[]): void => {
+    if (!canDeleteDeviceStory || deviceMutationInFlight || stories.length === 0)
+      return;
+    // Like a single delete: the confirmation belongs to this device.
+    confirmDeleteDeviceTarget.current = readableDeviceId;
+    setConfirmDeleteDeviceStories(stories);
+  };
+
+  const handleConfirmDeleteDeviceStories = (): void => {
+    const stories = confirmDeleteDeviceStories;
+    setConfirmDeleteDeviceStories(null);
+    if (
+      !stories ||
+      !readableDeviceId ||
+      !canDeleteDeviceStory ||
+      readableDeviceId !== confirmDeleteDeviceTarget.current ||
+      deviceMutationInFlight
+    )
+      return;
+    void deviceBulkDelete.start(
+      readableDeviceId,
+      stories.map((story) => ({
+        uuid: story.uuid,
+        label: deviceStoryLabel(story),
+      })),
+    );
+  };
+
   // Scope the delete status to the card it belongs to (like the import/title
   // statuses), so selecting another card never shows this one's status.
   const selectedDeviceDeleteState =
@@ -1505,6 +1552,7 @@ export function LibraryRoute(): React.JSX.Element {
     deviceImport.status.kind === "importing" ||
     deviceBulkImport.status.kind === "running" ||
     deviceDelete.status.kind === "deleting" ||
+    deviceBulkDelete.status.kind === "deleting" ||
     deviceReorder.status.kind === "moving";
   const closeDetails = (): void => setDetailsOpen(false);
 
@@ -1884,6 +1932,14 @@ export function LibraryRoute(): React.JSX.Element {
       {deviceDelete.status.kind === "deleting" && (
         <p role="status">Suppression de l'appareil en cours…</p>
       )}
+      {deviceBulkDelete.status.kind !== "idle" && (
+        <SurfacePanel elevation={0}>
+          <DeviceStoryBulkDeleteStatusPanel
+            status={deviceBulkDelete.status}
+            onDismiss={deviceBulkDelete.dismiss}
+          />
+        </SurfacePanel>
+      )}
       {deviceDelete.status.kind === "failed" && (
         <SurfacePanel elevation={0}>
           <div role="alert">
@@ -2128,28 +2184,38 @@ export function LibraryRoute(): React.JSX.Element {
                 onDelete={
                   activeSection === "device"
                     ? () => {
-                        if (selectedDeviceStory && canDeleteDeviceStory)
+                        if (!canDeleteDeviceStory) return;
+                        // One confirmation for the whole selection, or the
+                        // single story's own.
+                        if (multipleDeviceSelection)
+                          handleRequestDeleteDeviceStories(
+                            selectedDeviceStories,
+                          );
+                        else if (selectedDeviceStory)
                           handleRequestDeleteDeviceStory(selectedDeviceStory);
                       }
                     : () => setConfirmDeleteIds([...presentSelectedIds])
                 }
                 deleteLabel={
                   activeSection === "device"
-                    ? "Supprimer de l'appareil"
+                    ? multipleDeviceSelection
+                      ? `Supprimer ${selectedDeviceStories.length} histoires de l'appareil`
+                      : "Supprimer de l'appareil"
                     : "Supprimer la sélection"
                 }
                 deleteDisabled={
                   deviceMutationInFlight ||
                   deleteState.kind === "deleting" ||
                   (activeSection === "device" &&
-                    (!selectedDeviceStory || !canDeleteDeviceStory))
+                    (!canDeleteDeviceStory ||
+                      (multipleDeviceSelection
+                        ? selectedDeviceStories.length === 0
+                        : !selectedDeviceStory)))
                 }
                 deleteDisabledReason={
                   deviceMutationInFlight || deleteState.kind === "deleting"
                     ? "Opération en cours…"
-                    : multipleDeviceSelection
-                      ? "Sélectionne une seule histoire pour la supprimer de l'appareil."
-                      : "Suppression indisponible pour le profil de cet appareil."
+                    : "Suppression indisponible pour le profil de cet appareil."
                 }
                 onClearSelection={clearCurrentSelection}
                 progress={
@@ -2510,8 +2576,52 @@ export function LibraryRoute(): React.JSX.Element {
           </div>
         </Dialog>
       ) : null}
+      {confirmDeleteDeviceStories !== null ? (
+        <Dialog
+          open
+          onClose={() => setConfirmDeleteDeviceStories(null)}
+          title={`Supprimer ${confirmDeleteDeviceStories.length} histoires de l'appareil ?`}
+          initialFocusRef={confirmDeleteDeviceStoriesButtonRef}
+          ariaDescribedBy={confirmDeleteDeviceStoriesId}
+        >
+          <p id={confirmDeleteDeviceStoriesId}>
+            {`Ces ${confirmDeleteDeviceStories.length} histoires seront retirées de l'appareil : leurs entrées sont délistées et leur contenu supprimé du support. Cette action est définitive et ne touche pas ta bibliothèque locale.`}
+          </p>
+          <ul className="library-route__confirm-list">
+            {confirmDeleteDeviceStories.map((story) => (
+              <li key={story.uuid}>{deviceStoryLabel(story)}</li>
+            ))}
+          </ul>
+          <div className="library-route__confirm-actions">
+            <Button
+              variant="destructive"
+              buttonRef={confirmDeleteDeviceStoriesButtonRef}
+              disabled={
+                deviceMutationInFlight ||
+                !canDeleteDeviceStory ||
+                readableDeviceId !== confirmDeleteDeviceTarget.current
+              }
+              onClick={handleConfirmDeleteDeviceStories}
+            >
+              {`Supprimer ${confirmDeleteDeviceStories.length} histoires de l'appareil`}
+            </Button>
+            <Button
+              variant="quiet"
+              onClick={() => setConfirmDeleteDeviceStories(null)}
+            >
+              Annuler
+            </Button>
+          </div>
+        </Dialog>
+      ) : null}
     </>
   );
+}
+
+/** The name the device screen gives a device story where a list must tell
+ *  entries apart: its title, or — unrecognized — its short identifier. */
+function deviceStoryLabel(story: DeviceStoryDto): string {
+  return story.title ?? `Histoire non reconnue, identifiant ${story.shortId}`;
 }
 
 type LibraryState = ReturnType<typeof useLibraryOverview>["state"];

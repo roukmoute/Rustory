@@ -21,6 +21,7 @@ const mockDevice = vi.fn();
 const mockDeviceLibrary = vi.fn();
 const mockImport = vi.fn();
 const mockDeleteDevice = vi.fn();
+const mockDeleteDeviceStories = vi.fn();
 const mockReorder = vi.fn();
 const mockSendPack = vi.fn();
 const mockTransferPreview = vi.fn();
@@ -195,6 +196,10 @@ vi.mock("../../ipc/commands/device-delete", async () => {
   return {
     ...actual,
     deleteDeviceStory: (input: unknown) => mockDeleteDevice(input),
+    deleteDeviceStories: (
+      input: unknown,
+      onProgress?: (settled: number) => void,
+    ) => mockDeleteDeviceStories(input, onProgress),
   };
 });
 
@@ -502,6 +507,7 @@ describe("<LibraryRoute />", () => {
     mockDeviceLibrary.mockResolvedValue({ kind: "none" });
     mockImport.mockReset();
     mockDeleteDevice.mockReset();
+    mockDeleteDeviceStories.mockReset();
     mockReorder.mockReset();
     mockSendPack.mockReset();
     // Default: the transfer-preview read folds away (noDevice) so the
@@ -4423,6 +4429,333 @@ describe("<LibraryRoute />", () => {
         }),
       ).not.toBeInTheDocument(),
     );
+  });
+
+  /** A V3 that may delete, listing three stories: one named, two not. */
+  const deletableV3 = {
+    ...supportedV3,
+    supportedOperations: {
+      ...supportedV3.supportedOperations,
+      deleteStory: true,
+      sendArchive: false,
+      reorderStories: true,
+    },
+  };
+  const readableThree = {
+    ...readableTwo,
+    stories: [
+      ...readableTwo.stories,
+      {
+        ...readableTwo.stories[0],
+        uuid: "u3",
+        shortId: "0000CAFE",
+        title: "La rivière",
+        titleSource: "user" as const,
+      },
+    ],
+  };
+
+  /** Select the three device stories and return the selection bar. */
+  async function selectThreeDeviceStories(
+    user: ReturnType<typeof userEvent.setup>,
+  ): Promise<HTMLElement> {
+    const main = await screen.findByRole("main", {
+      name: /histoires sur l'appareil/i,
+    });
+    await user.click(
+      await within(main).findByRole("button", {
+        name: /^histoire non reconnue, identifiant 0000abcd/i,
+      }),
+    );
+    await user.keyboard("{Control>}");
+    await user.click(
+      within(main).getByRole("button", {
+        name: /^histoire non reconnue, identifiant 0000beef/i,
+      }),
+    );
+    await user.click(within(main).getByRole("button", { name: /^la rivière/i }));
+    await user.keyboard("{/Control}");
+    return screen.getByRole("region", { name: "Actions pour la sélection" });
+  }
+
+  it("deletes several selected device stories in ONE command after one confirmation, and re-reads the device", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(deletableV3);
+    mockDeviceLibrary
+      .mockResolvedValueOnce(readableThree)
+      .mockResolvedValue({ ...readableThree, stories: [] });
+    let tick: ((settled: number) => void) | undefined;
+    let settle!: (outcome: unknown) => void;
+    mockDeleteDeviceStories.mockImplementation(
+      (_input: unknown, onProgress?: (settled: number) => void) => {
+        tick = onProgress;
+        return new Promise((resolve) => {
+          settle = resolve;
+        });
+      },
+    );
+    renderLibrary({ initialScreen: "device" });
+
+    const bar = await selectThreeDeviceStories(user);
+    // The bar's delete action names the count: several stories are no
+    // longer a reason to refuse.
+    const remove = within(bar).getByRole("button", {
+      name: "Supprimer 3 histoires de l'appareil",
+    });
+    expect(remove).not.toHaveAttribute("aria-disabled", "true");
+    const readsBefore = mockDeviceLibrary.mock.calls.length;
+    await user.click(remove);
+
+    // ONE confirmation for the whole selection, naming each story — an
+    // unrecognized one by its identifier — and opening on its answer.
+    const dialog = await screen.findByRole("dialog", {
+      name: "Supprimer 3 histoires de l'appareil ?",
+    });
+    expect(dialog).toHaveTextContent(
+      /ces 3 histoires seront retirées de l'appareil/i,
+    );
+    expect(dialog).toHaveTextContent(/ne touche pas ta bibliothèque locale/i);
+    expect(
+      within(dialog)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual([
+      "Histoire non reconnue, identifiant 0000ABCD",
+      "Histoire non reconnue, identifiant 0000BEEF",
+      "La rivière",
+    ]);
+    const confirm = within(dialog).getByRole("button", {
+      name: "Supprimer 3 histoires de l'appareil",
+    });
+    expect(confirm).toHaveFocus();
+    expect(mockDeleteDeviceStories).not.toHaveBeenCalled();
+    await user.click(confirm);
+
+    // ONE command carries the whole selection, in the device's order —
+    // never one single delete per story.
+    await waitFor(() =>
+      expect(mockDeleteDeviceStories).toHaveBeenCalledTimes(1),
+    );
+    expect(mockDeleteDeviceStories.mock.calls[0]![0]).toEqual({
+      deviceIdentifier: deletableV3.deviceIdentifier,
+      packUuids: ["u1", "u2", "u3"],
+    });
+    expect(mockDeleteDevice).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // While it runs: one bar for the batch, and every device action gated.
+    expect(
+      await screen.findByRole("progressbar", {
+        name: "Suppression de l'appareil en cours… 0 / 3",
+      }),
+    ).toBeInTheDocument();
+    act(() => tick?.(2));
+    expect(
+      screen.getByRole("progressbar", {
+        name: "Suppression de l'appareil en cours… 2 / 3",
+      }),
+    ).toBeInTheDocument();
+    expect(remove).toHaveAttribute("aria-disabled", "true");
+    expect(remove).toHaveAccessibleDescription("Opération en cours…");
+
+    await act(async () => {
+      settle({
+        results: [
+          { packUuid: "u1", outcome: "deleted" },
+          { packUuid: "u2", outcome: "deleted" },
+          { packUuid: "u3", outcome: "deleted" },
+        ],
+        failure: null,
+      });
+    });
+
+    // The outcome in one line, and the device re-read so the deleted
+    // entries disappear.
+    expect(
+      await screen.findByText("3 histoires supprimées de l'appareil"),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mockDeviceLibrary.mock.calls.length).toBeGreaterThan(readsBefore),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /^la rivière/i }),
+      ).not.toBeInTheDocument(),
+    );
+    await user.click(
+      screen.getByRole("button", {
+        name: "Fermer le compte rendu de suppression",
+      }),
+    );
+    expect(
+      screen.queryByText("3 histoires supprimées de l'appareil"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("deletes nothing when the batch confirmation is left by Annuler, the cross or a click outside", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(deletableV3);
+    mockDeviceLibrary.mockResolvedValue(readableThree);
+    renderLibrary({ initialScreen: "device" });
+
+    const bar = await selectThreeDeviceStories(user);
+    const remove = within(bar).getByRole("button", {
+      name: "Supprimer 3 histoires de l'appareil",
+    });
+    const open = async (): Promise<HTMLElement> => {
+      await user.click(remove);
+      return screen.findByRole("dialog", {
+        name: "Supprimer 3 histoires de l'appareil ?",
+      });
+    };
+
+    await user.click(
+      within(await open()).getByRole("button", { name: "Annuler" }),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(
+      within(await open()).getByRole("button", { name: "Fermer la fenêtre" }),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const dialog = await open();
+    giveDialogBox(dialog);
+    fireEvent.mouseDown(dialog, OUTSIDE_DIALOG);
+    fireEvent.click(dialog, OUTSIDE_DIALOG);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Leaving a confirmation is never a confirmation; the selection stays.
+    expect(mockDeleteDeviceStories).not.toHaveBeenCalled();
+    expect(
+      within(bar).getByRole("button", {
+        name: "Supprimer 3 histoires de l'appareil",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("says which stories are still on the device when the batch stopped, in Rust's words", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(deletableV3);
+    mockDeviceLibrary
+      .mockResolvedValueOnce(readableThree)
+      .mockResolvedValue({
+        ...readableThree,
+        stories: [readableThree.stories[2]],
+      });
+    // Every story of the device was selected: the last one stays.
+    mockDeleteDeviceStories.mockResolvedValue({
+      results: [
+        { packUuid: "u1", outcome: "deleted" },
+        { packUuid: "u2", outcome: "deleted" },
+        { packUuid: "u3", outcome: "failed" },
+      ],
+      failure: {
+        code: "DEVICE_DELETE_FAILED",
+        message:
+          "Suppression impossible: c'est la dernière histoire de l'appareil.",
+        userAction:
+          "Ajoute une autre histoire à l'appareil avant de supprimer celle-ci.",
+        details: { source: "last_story" },
+      },
+    });
+    renderLibrary({ initialScreen: "device" });
+
+    const bar = await selectThreeDeviceStories(user);
+    await user.click(
+      within(bar).getByRole("button", {
+        name: "Supprimer 3 histoires de l'appareil",
+      }),
+    );
+    await user.click(
+      within(
+        await screen.findByRole("dialog", {
+          name: "Supprimer 3 histoires de l'appareil ?",
+        }),
+      ).getByRole("button", { name: "Supprimer 3 histoires de l'appareil" }),
+    );
+
+    const outcome = await screen.findByText(
+      "2 histoires supprimées de l'appareil, 1 non supprimée",
+    );
+    const report = outcome.closest('[role="status"]') as HTMLElement;
+    expect(report).toHaveTextContent(
+      "Suppression impossible: c'est la dernière histoire de l'appareil. Ajoute une autre histoire à l'appareil avant de supprimer celle-ci.",
+    );
+    expect(report).toHaveTextContent("Reste sur l'appareil :");
+    expect(within(report).getByRole("listitem")).toHaveTextContent(
+      "La rivière",
+    );
+  });
+
+  it("alerts when the batch is refused before anything was deleted, and keeps the selection", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(deletableV3);
+    mockDeviceLibrary.mockResolvedValue(readableThree);
+    mockDeleteDeviceStories.mockRejectedValue({
+      code: "DEVICE_DELETE_FAILED",
+      message: "Suppression impossible: l'appareil connecté a changé.",
+      userAction: "Rebranche l'appareil souhaité puis réessaie la suppression.",
+      details: { source: "device_changed", cause: "identifier_mismatch" },
+    });
+    renderLibrary({ initialScreen: "device" });
+
+    const bar = await selectThreeDeviceStories(user);
+    await user.click(
+      within(bar).getByRole("button", {
+        name: "Supprimer 3 histoires de l'appareil",
+      }),
+    );
+    await user.click(
+      within(
+        await screen.findByRole("dialog", {
+          name: "Supprimer 3 histoires de l'appareil ?",
+        }),
+      ).getByRole("button", { name: "Supprimer 3 histoires de l'appareil" }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Suppression impossible: l'appareil connecté a changé. Rebranche l'appareil souhaité puis réessaie la suppression.",
+    );
+    // The three stories are still listed and still selected.
+    expect(
+      within(bar).getByRole("button", {
+        name: "Supprimer 3 histoires de l'appareil",
+      }),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Fermer l'erreur de suppression" }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps the batch delete unavailable, with its reason, on a profile that may not delete", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue({
+      ...deletableV3,
+      supportedOperations: {
+        ...deletableV3.supportedOperations,
+        deleteStory: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableThree);
+    renderLibrary({ initialScreen: "device" });
+
+    const bar = await selectThreeDeviceStories(user);
+    const remove = within(bar).getByRole("button", {
+      name: "Supprimer 3 histoires de l'appareil",
+    });
+    expect(remove).toHaveAttribute("aria-disabled", "true");
+    expect(remove).toHaveAccessibleDescription(
+      "Suppression indisponible pour le profil de cet appareil.",
+    );
+    await user.click(remove);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mockDeleteDeviceStories).not.toHaveBeenCalled();
   });
 
   it("keeps a failed device deletion visible in the collection after clearing selection without opening details", async () => {

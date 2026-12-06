@@ -39,6 +39,18 @@
   margin-top: var(--space-3);
 }
 
+/* The stories a batch confirmation names: bounded, so its answer stays in
+   view however long the selection is. */
+.library-route__confirm-list {
+  max-height: 12rem;
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-4);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-meta);
+}
+
 .library-route__operation-notice {
   display: flex;
   align-items: center;

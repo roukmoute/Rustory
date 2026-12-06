@@ -58,6 +58,20 @@ export {
 } from "./hooks/use-device-pack-bulk-send";
 
 export {
+  useDeviceStoryBulkDelete,
+  type BulkDeleteStory,
+  type DeviceStoryBulkDeleteStatus,
+  type UseDeviceStoryBulkDelete,
+  type UseDeviceStoryBulkDeleteOptions,
+} from "./hooks/use-device-story-bulk-delete";
+
+export {
+  DeviceStoryBulkDeleteStatus as DeviceStoryBulkDeleteStatusPanel,
+  bulkDeleteOutcomeLabel,
+  type DeviceStoryBulkDeleteStatusProps,
+} from "./components/DeviceStoryBulkDeleteStatus";
+
+export {
   DevicePackBulkSendStatus as DevicePackBulkSendStatusPanel,
   bulkSendOutcomeLabel,
   type DevicePackBulkSendStatusProps,
