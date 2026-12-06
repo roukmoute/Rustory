@@ -820,6 +820,17 @@ whenever it leaves the device KNOWN to hold the story: it wrote the pack, or
 it found it there (see below). `story_device_packs` keeps one row per story
 and could not say whether a SECOND device holds the story as it is now.
 
+A record says "this device holds this pack as THAT story was sent". It stops
+being true the moment the pack is WRITTEN there from anything else, and the
+manifest it keeps (names and sizes) would not tell the rewritten pack from
+the one it replaced. So a write FORGETS what was remembered of that pack on
+that device for every other story (`forget_sends_of_pack`): a story of the
+library written there forgets the records of the other stories bearing the
+same pack; a pack archive file written there without a story (see "Sending
+a pack archive file without adding it to the library") forgets them all. The
+next send of a forgotten story looks at the device itself again. A send that
+wrote nothing forgets nothing.
+
 `send_pack_to_device` settles at once — `alreadyUpToDate: true`, nothing
 read, converted or written — when ALL of this holds, checked at the moment of
 the send:
@@ -909,6 +920,8 @@ then differs, each story is prepared once more, and the comparison with the
 device decides, byte for byte — a pack the new pipeline writes differently
 is rewritten, one it writes the same is recognized.
 
+Every send event says what was sent through `sent_from`: `library` (a story
+of the library) or `file` (a pack archive sent as a file, see below).
 A send settled without a write logs `DevicePackAlreadyUpToDate` with its
 `proof` — `remembered_send` or `device_files`. A send that wrote logs
 `DevicePackSent` with `device_copy`, what the device held of the pack before
@@ -916,6 +929,34 @@ the write: `absent`, `other_index` (another graph, another device's
 ciphering, other media names) or `other_media` (the same index files, a
 media missing or different). Tags, counts and elapsed time only — no pack
 identifier.
+
+## Sending a pack archive file without adding it to the library
+
+`send_archive_file_to_device` sends a pack archive FILE to the connected
+device and keeps nothing of it in the library — the story ends up on the
+device only. It is the answer `Non, seulement sur la Lunii` to the question
+asked when pack archives are dropped on the device's screen (see
+[ui-states.md#Drop Intent Contract](./ui-states.md)). A library story costs
+its row, its media in the store and, for a pack archive, the archive itself:
+about twice the size of the pack on the computer. A pack that is only meant
+for the device needs none of it.
+
+| Aspect | Rule |
+| --- | --- |
+| Input | `{ deviceIdentifier, archivePath }`, closed (`deny_unknown_fields`). `archivePath` is the pointer the drop analysis handed the frontend, round-tripped: never rendered, persisted or logged, and no authority — the archive is analyzed from zero |
+| Gate | The device is re-scanned and gated on `SendArchive` BEFORE the archive is touched (an archive to convert can take minutes; a device that is gone is known before them), then again by the send itself |
+| The documented archive (a zip carrying `story.json` and its `assets/`) | Sent straight from the dropped file: NOTHING is written on the computer |
+| Any other archive that holds a pack (the same pack in a 7z, a device pack in the clear, one ciphered under the shared V1/V2 key) | Written as the documented archive in the staging area of the archive store (`source-archives/.staging/send-*`, the same volume, never the system's temporary folder), sent from there, and REMOVED once the send settled — sent, found on the device, or refused. A crash leaves it to the boot sweep of that staging area |
+| Engine | The very engine of `send_pack_to_device`, with nothing remembered: the pack is prepared, the device is compared with it byte for byte, and it is written unless the device already holds it (`alreadyUpToDate`) |
+| What the library keeps | Nothing: no story, no retained archive, no media, no record of the send (`story_device_sends` and `story_device_packs` are keyed by a story). The only local trace is the pack's TITLE (`pack_metadata`, keyed by the pack UUID, `source = Unofficial`: `set_archive_title`) — the title the creation flow would give the story (the descriptor's, else the archive's name) — so the device's list names a story no library row names. It is an archive's title, never passed off as one the user typed: a typed title, the official catalog and a library story of that pack all outrank it, and the list labels it `Titre non-officiel`. A send that WROTE the pack also forgets what the library remembered of that pack on that device (see "What the library remembers") |
+| Outcome | The outcome of `send_pack_to_device` (`packUuid`, counts, `alreadyUpToDate`, the identifier the device answers to once settled) |
+| Progress | The ticks of `send_pack_to_device`. Writing the documented archive of a converted one is part of `preparing` and takes the first 20 % of the scale; the send's own scale then fills the rest |
+| Refusals | The send's own, plus, all `DEVICE_WRITE_FAILED` with `details.source = "archive"`: `invalid_path` (`Envoi impossible: l'emplacement de l'archive est invalide.`), `missing_file` (`… le fichier de l'archive est introuvable.` — the file was looked at when it was dropped, and in a batch its turn can come much later: a file that is gone is said to be gone, never to hold no pack), `archive_name` (`… le nom de l'archive ne peut pas être utilisé par Rustory.`), `not_a_pack` (`… cette archive ne contient pas une histoire que Rustory sait lire.`), `conversion` (`… l'archive n'a pas pu être préparée sur cet ordinateur.` — `Vérifie l'espace libre de ton disque puis réessaie.`) |
+| Diagnostics | The three send events, with `sent_from: "file"` (`"library"` for a story of the library). Tags, counts and elapsed time only — never a path |
+
+A story sent this way cannot be taken back from the device by Rustory when
+the device's profile closes `ImportStory` (every V3): the dropped file is
+the only way to send it again, which the question says before the answer.
 
 ## Reordering the wheel order
 
@@ -1572,7 +1613,25 @@ one — and the verdict blocks on `Envelope × Blocking` with a copy of its
 own: `L'archive contient un pack chiffré, tel qu'un appareil le stocke.
 Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en
 clair.` (The device send still ciphers the pack it WRITES with the key of
-the device it writes to, as for any pack.)
+the device it writes to, as for any pack.) That copy is kept for THAT case
+alone: a pack whose tables the shared key does open, and that then does not
+hold together (an option list naming a stage the pack lacks, a stage using
+an entry its table does not list), is an unreadable pack like the same pack
+in the clear — `Envelope × Blocking` with the envelope's own copy, never
+blamed on a cipher that was not the trouble.
+
+**A picture or sound table is read for what it HOLDS, not for what the node
+index declares.** The header of `ni` carries a count of pictures and a count
+of sounds. A device never reads them: it finds an asset by its rank in `ri`
+or `si`. A pack may declare fewer assets than its tables list and its stages
+use — seen on a pack of the official catalog, which declares 49 sounds,
+lists 50, and whose last stage plays the fiftieth. So the declared count is
+a FLOOR: the table must hold that many well-formed entries (a table shorter
+than its count, or a declared entry that is not one, is still refused), and
+every further whole entry in the clear is read too, up to the first bytes
+that are not an entry — the padding. A stage may use any entry its table
+holds; one that uses an entry the table does not hold is refused as before.
+The pack created from it declares its true counts when it is laid out again.
 
 **Bounds of the look at an archive**, on top of the contract's own (the entry
 count, the descriptor, the media):

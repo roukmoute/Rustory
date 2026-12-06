@@ -189,7 +189,7 @@ Avoid:
 - `bibliothèque` (`/library`) is the stable home for local selection, transfer visibility, and recovery traces
 - `Sur l'appareil` (`/device`) is a separate screen for the connected device's inventory and its own selection actions; it is never an anchor below the local library
 - `bibliothèque` is also the landing context of every OS-open intent (`intention d'ouverture`): a file opened through the operating system always resolves into the library's existing artifact-import review — never a new screen, never a new route (see `OS Open Contract`)
-- `bibliothèque` is likewise the landing context of every drop intent (`intention de dépôt`): a file or folder dropped on the window always resolves into the library's existing import / folder-creation review (see `Drop Intent Contract`); the hover overlay that accompanies the drag gesture is APP-LEVEL (mounted by the shell above the routed outlet — the whole window is the drop target, no route owns it)
+- `bibliothèque` is likewise the landing context of every drop intent (`intention de dépôt`): a file or folder dropped on the window resolves into the library's existing import / folder-creation review (see `Drop Intent Contract`); the hover overlay that accompanies the drag gesture is APP-LEVEL (mounted by the shell above the routed outlet — the whole window is the drop target, no route owns it). ONE exception, decided by the screen in view: pack archives dropped while `Sur l'appareil` shows a device that receives packs are bound for the device (see "Pack archives dropped on the device's screen" in that contract)
 - `édition` is a separate context and must not silently replace library state vocabulary
 - `Aide et réglages` (route `/settings`) hosts settings and catalogue maintenance. Its `Profil de support` section keeps the distribution's facts read-only — devices, local artifacts, content sources, posture; those facts never become activation toggles (see `Support Profile Screen Contract`)
 - `modals` and reports may clarify a state, but should not become the only place where a critical state exists
@@ -2715,7 +2715,9 @@ new:
 - The signal-driven navigation to `/library` uses `replace` (the intent
   must not trap the back button); an editor left this way unmounts through
   its NORMAL lifecycle (autosave flush at unmount — no bypass, no new save
-  logic).
+  logic). ONE drop is not followed by that navigation: the one made while
+  the device's screen shows a device that receives packs (see "Pack
+  archives dropped on the device's screen").
 
 Closed flow states:
 
@@ -2744,8 +2746,11 @@ drag-and-drop) delivers an **`intention de dépôt`** (canonical term) to the
 app — the gesture sibling of the `intention d'ouverture` above (the OS Open
 Contract is this contract's brother; cross-references are deliberate). The
 WHOLE window is the drop target: no drawn zone, no position-based routing —
-the produced context is always the library (the product's stable return
-base). Dropping a media file onto a NODE SLOT (editor) is OUTSIDE this
+the produced context is the library (the product's stable return base),
+with ONE exception decided by the SCREEN IN VIEW, never by where in the
+window the element falls: pack archives dropped while the device's screen
+shows a device that receives packs are bound for that device (see "Pack
+archives dropped on the device's screen" below). Dropping a media file onto a NODE SLOT (editor) is OUTSIDE this
 contract: the media attach is slot-directed and single-phase
 (`attach_node_media`), a media drop would need a "visible before mutation"
 confirmation surface that does not exist — a dedicated deferred workstream
@@ -2880,7 +2885,13 @@ Hover overlay (feedback, not a surface):
 - A GLOBAL overlay (mounted app-level by the shell, above the routed
   outlet) renders while a drag hovers the window: frozen copy
   `Dépose ton fichier ou ton dossier pour l'analyser` (honest — the drop
-  triggers an ANALYSIS, never a direct import), `aria-hidden="true"` (the
+  triggers an ANALYSIS, never a direct import) — or, while the device's
+  screen shows a device that receives packs, `Dépose tes archives
+  d'histoires pour les ajouter à la Lunii` (`… à l'appareil` for another
+  family): the library route tells the overlay where a pack archive is
+  bound through the drop relay store (`deviceTarget`: it words this copy
+  and keeps the app on the device's screen at the drop, never more) —,
+  `aria-hidden="true"` (the
   visual feedback of a mouse gesture in progress; the VERDICTS announce
   through the live regions), `pointer-events: none` (the drop is captured
   natively by the webview — the overlay is purely decorative), no stolen
@@ -2898,6 +2909,9 @@ Closed flow states:
 | Dropped folder | The existing folder-creation machine (Structured Folder Creation Contract): analysis → `Création depuis un dossier` review → `Créer l'histoire` — a folder without a readable manifest gets the calm folder envelope verdict. |
 | Several pack archives in one gesture (`archives`) | The batch-creation machine (Structured Folder Creation Contract, "Several archives in one gesture"): the list is handed over, each archive is analyzed, ONE acceptance creates every story that can be. The intent is consumed when the list is handed. |
 | Several elements in one gesture that are not all pack archives, or more than 100 pack archives (`multipleItems`) | Calm named limit: the Rust-carried frozen copy renders VERBATIM inline in the library, `role="status"` — NOTHING is processed (neither the first nor the rest). Two copies ride this kind: the mixed gesture's, and the one that names the batch bound. |
+| One or several pack archives, the device's screen in view with a device that receives packs | The question `Ajouter à la Lunii` (a dialog) instead of a creation review — see "Pack archives dropped on the device's screen". |
+| The same, while an operation runs on the device | Calm named limit `Une opération est déjà en cours sur l'appareil. Attends qu'elle se termine, puis dépose à nouveau tes fichiers.`, `role="status"` — nothing is asked, nothing is queued. |
+| Any drop, while the archives of an earlier drop on the device's screen are still being analyzed | Calm named limit `Les archives que tu viens de déposer sont encore en cours d'analyse. Attends la question, puis dépose à nouveau tes fichiers.`, `role="status"` — the intent is discarded, the analysis is left alone. |
 | A library flow is busy (import / creation — the primary title submission included — / RSS / transfer in flight / an OS-open settlement in flight) | Calm refusal: the frontend-frozen busy copy renders inline (`role="status"`) and the intent is DISCARDED — the living flow is NEVER interrupted. The refusal applies to an intent ARRIVING WARM (signal); a dormant intent re-served by the library-mount pull follows the cold-start regime. The cross-channel exclusion is DELIBERATELY ASYMMETRIC: the OS-open busy gate covers the drop channel whenever it is ACTIVE (a drop settlement in flight OR a displayed drop-fed surface — a drop verdict is a consumed one-shot, a dropped folder has no reopenable file, so it must never be silently replaced), while the drop gate covers a settling OS-open READ only — a displayed OS-open review stays replaceable by a newer gesture (the surfaces' "last gesture wins" doctrine, the OS Open Contract behavior unchanged: a double-clickable file can simply be reopened). NEITHER channel gates on its own settling (each serializes through its own queue). |
 | Unreadable element (gone, permissions, oversize, special file) | The existing `failed` transport state (`IMPORT_FAILED` / `file_read`): the intent STAYS PENDING Rust-side, so `Réessayer` replays the SAME intent; `Fermer` discards it. |
 | Unsupported / invalid content | A calm CONTENT VERDICT through the existing findings envelopes (file: import findings; archive: archive findings; folder: folder findings) — never an `AppError`, never a silent redirect. |
@@ -2909,6 +2923,74 @@ navigation to the library); a drop arriving during a live flow is refused
 without touching that flow; the intent is consumed one-shot Rust-side (no
 double processing); a `Partiellement exploitable` verdict is named as such
 by the unchanged machines — never presented as a full success.
+
+### Pack archives dropped on the device's screen
+
+A pack archive (`.zip`, `.7z`, `.pk` — one, or a batch of at most 100)
+dropped while `Sur l'appareil` is in view, in front of a device whose
+profile opens `SendArchive`, is bound for THE DEVICE. Everything else is
+unchanged: a folder, any other file, a mixed gesture, a drop while the
+library or the drafts are in view, a device that receives no pack — all
+land in the library's own reviews, as above.
+
+- **Said before the gesture.** The device's screen reads, under its title,
+  `Dépose une archive d'histoire dans cette fenêtre pour l'ajouter à la
+  Lunii.`, and the hover overlay of a drag takes its device copy. Neither
+  is shown for a device that receives no pack.
+- **The device's screen stays in view.** While the route says a drop is
+  bound for the device (`deviceTarget` on the drop relay), `drop:requested`
+  does NOT bring the app back to `/library`: the question, the transfer
+  details and the outcome all show over `Sur l'appareil`. Where the
+  archives are bound is settled by the screen in view WHEN the signal is
+  consumed, before the files are read — a screen that changes while they
+  are read changes nothing. What turns out to be the library's (a folder,
+  a story file) takes the app to `/library` (`replace`) with its review;
+  the calm limits (`multipleItems`, a busy flow, a busy device) are said
+  where the user is.
+- **Analysis.** The same as the library's: a single archive arrives
+  already analyzed by the drop channel (it is not analyzed a second time);
+  a batch is analyzed one archive after the other. Nothing is mutated.
+- **The question** — a dialog titled `Ajouter à la Lunii` (`Ajouter à
+  l'appareil` for another family), left like every dialog (the cross
+  `Fermer sans rien envoyer`, a click outside, Escape), which sends
+  NOTHING and drops what is left of the drop intent. While a batch is
+  analyzed it shows `Analyse des archives… k / n`. Then:
+
+  | Element | Copy |
+  | --- | --- |
+  | What will happen | `« <Titre> » sera envoyée sur la Lunii.` — several: `{n} histoires seront envoyées sur la Lunii.`, followed by ` {m} archives ne peuvent pas être envoyées.` (singular: ` 1 archive ne peut pas être envoyée.`) when some hold no pack |
+  | The archives | The batch list of the creation review, verbatim: each archive's name, the quality of its analysis, its title, its points of attention or why nothing comes of it |
+  | The question | `La mettre aussi dans ta bibliothèque ?` / `Les mettre aussi dans ta bibliothèque ?` |
+  | What "no" means | `Sans copie dans la bibliothèque, elle n'occupe pas de place sur ton ordinateur une fois l'envoi terminé. Garde alors ton fichier : c'est lui qui permettra de la renvoyer.` (plural: `… elles n'occupent pas … une fois l'envoi terminé. Garde alors tes fichiers : ce sont eux qui permettront de les renvoyer.`) |
+  | The answers | `Oui, aussi dans la bibliothèque` (primary, focused — as the dialog opens on the question, or as the analysis of a batch ends on it) · `Non, seulement sur la Lunii` |
+  | Nothing to send | `Cette archive ne peut pas être envoyée sur la Lunii.` / `Aucune de ces archives ne peut être envoyée sur la Lunii.`, `role="alert"` — no question, no answer |
+  | The device went away, or an operation started on it, while the question was shown | Both answers are disabled, with the reason: `Aucun appareil ne peut recevoir l'envoi pour l'instant : rebranche le tien pour pouvoir répondre.` / `Une opération est en cours sur l'appareil : attends qu'elle se termine.` |
+
+- **The answer starts a batch send** — the very batch of several selected
+  stories (same status, same transfer details opened with the gesture, same
+  `Arrêter après cette histoire`, same device identifier handed from one
+  send to the next), one item per archive that holds a pack:
+  - `Oui`: the archive becomes a story of the library through the
+    creation's own acceptance (`accept_structured_archive_creation`), the
+    library is re-read as it lands, then that story is sent like any other
+    (`send_pack_to_device`). Its line reads `<Titre> : ajout à la
+    bibliothèque N %` before the phases of its send. A story whose send is
+    refused STAYS in the library.
+  - `Non`: the FILE is sent as it is (`send_archive_file_to_device`, see
+    [device-support-profile.md#Sending a pack archive file without adding it to the library](./device-support-profile.md)).
+    The library is not touched — no story, no card, no re-read.
+- **The outcome** is the batch's own (`{n} envoyées sur la Lunii`, the rows
+  `envoyée` / `déjà à jour` / `échec` with Rust's words / `non envoyée`),
+  followed by what the library holds of it, COUNTED from the stories that
+  did enter it — never deduced from the answer (a story that could not be
+  created, or that a stopped batch never reached, added nothing): `Rien
+  n'a été ajouté à ta bibliothèque.`, `1 histoire a été ajoutée à ta
+  bibliothèque.` or `{n} histoires ont été ajoutées à ta bibliothèque.`,
+  followed, when a story that entered the library did not reach the device,
+  by ` Relance depuis la bibliothèque l'envoi qui a échoué.` (several:
+  ` … les envois qui ont échoué.`).
+- **No memory of the answer.** The question is asked at every drop: the
+  two answers do not cost the same, and neither is a setting.
 
 ## Update Availability Contract
 
