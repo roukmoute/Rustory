@@ -133,6 +133,11 @@ pub fn pack_manifest<'a>(files: impl IntoIterator<Item = (&'a str, u64)>) -> Str
 
 /// More files than any pack holds: past it a folder is not walked further.
 const MAX_PACK_FILES: usize = 65_536;
+/// More folders than any pack holds (`rf`, `sf` and their numbered
+/// sub-folders): past it a folder is not walked further. A damaged volume
+/// can list a folder inside itself; the depth alone would not stop a walk
+/// that fans out at every level.
+const MAX_PACK_DIRS: usize = 1_024;
 /// Deeper than any pack goes (`rf/000/<name>` is three levels).
 const MAX_PACK_DEPTH: usize = 8;
 
@@ -156,9 +161,14 @@ fn is_os_companion(name: &str) -> bool {
 /// device ignores them, and they must not make a pack look rewritten.
 fn list_pack_files(root: &Path) -> Option<Vec<(String, u64)>> {
     let mut files = Vec::new();
+    let mut walked = 0usize;
     let mut pending: Vec<(std::path::PathBuf, String, usize)> =
         vec![(root.to_path_buf(), String::new(), 0)];
     while let Some((dir, prefix, depth)) = pending.pop() {
+        walked += 1;
+        if walked > MAX_PACK_DIRS {
+            return None;
+        }
         if !fs::symlink_metadata(&dir).ok()?.is_dir() {
             return None;
         }
@@ -664,6 +674,23 @@ mod tests {
         let folder = dir.path().join(LUNII_CONTENT_DIR).join(SHORT);
         std::os::unix::fs::symlink(folder.join("ni"), folder.join("li")).unwrap();
         assert!(!holds(&dir, "li", &[1, 2, 3]));
+    }
+
+    #[test]
+    fn a_pack_folder_with_more_folders_than_any_pack_holds_is_not_walked_to_the_end() {
+        // A damaged volume can list folders without end; a pack holds a
+        // handful. Past the bound the folder is no pack, and nothing is said
+        // to be there.
+        let dir = written_volume();
+        let content = dir.path().join(LUNII_CONTENT_DIR).join(SHORT);
+        assert!(SystemDeviceV3PackWriter
+            .pack_files(dir.path(), UUID)
+            .is_some());
+        for n in 0..MAX_PACK_DIRS {
+            fs::create_dir(content.join(format!("d{n}"))).unwrap();
+        }
+        assert_eq!(SystemDeviceV3PackWriter.pack_files(dir.path(), UUID), None);
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest_of(&files())));
     }
 
     #[test]
