@@ -58,12 +58,42 @@ export function SelectionActionBar({
 
   if (selectedCount <= 0) return null;
 
-  const primaryReason = primaryAction?.disabled
-    ? primaryAction.disabledReason
-    : undefined;
-  const deleteReason =
-    onDelete && deleteDisabled ? deleteDisabledReason : undefined;
-  const clearReason = clearDisabled ? clearDisabledReason : undefined;
+  // A reason the busy line already says is not said again beside it.
+  const shown = (reason?: string): string | undefined =>
+    busy && reason === busyLabel ? undefined : reason;
+  // The reason of each action, in the order the actions are laid out.
+  const reasons = [
+    {
+      id: primaryReasonId,
+      text: shown(
+        primaryAction?.disabled ? primaryAction.disabledReason : undefined,
+      ),
+    },
+    {
+      id: deleteReasonId,
+      text: shown(
+        onDelete && deleteDisabled ? deleteDisabledReason : undefined,
+      ),
+    },
+    {
+      id: clearReasonId,
+      text: shown(clearDisabled ? clearDisabledReason : undefined),
+    },
+  ];
+  // ONE line per DISTINCT reason: two actions disabled for the same reason
+  // (an operation in flight gates the send AND the delete) say it once, and
+  // both actions are described by that one line.
+  const reasonLines = reasons.filter(
+    (reason, index) =>
+      reason.text !== undefined &&
+      reasons.findIndex((other) => other.text === reason.text) === index,
+  );
+  const lineIdOf = (index: number): string | undefined => {
+    const text = reasons[index]!.text;
+    return text === undefined
+      ? undefined
+      : reasons.find((other) => other.text === text)!.id;
+  };
   const hasProgress =
     progress !== undefined && progress !== null && progress !== false;
   const describe = (reasonId?: string): string | undefined =>
@@ -90,9 +120,7 @@ export function SelectionActionBar({
             onClick={primaryAction.onClick}
             aria-disabled={busy || primaryAction.disabled || undefined}
             aria-busy={busy || undefined}
-            aria-describedby={describe(
-              primaryReason ? primaryReasonId : undefined,
-            )}
+            aria-describedby={describe(lineIdOf(0))}
           >
             <Icon name={primaryAction.icon ?? "upload"} size={17} />
             <span>{primaryAction.label}</span>
@@ -115,9 +143,7 @@ export function SelectionActionBar({
             aria-label={deleteLabel}
             title={deleteLabel}
             aria-disabled={busy || deleteDisabled || undefined}
-            aria-describedby={describe(
-              deleteReason ? deleteReasonId : undefined,
-            )}
+            aria-describedby={describe(lineIdOf(1))}
           >
             <Icon name="trash" size={18} />
           </Button>
@@ -129,20 +155,18 @@ export function SelectionActionBar({
           aria-label="Effacer la sélection"
           title="Effacer la sélection"
           aria-disabled={busy || clearDisabled || undefined}
-          aria-describedby={describe(clearReason ? clearReasonId : undefined)}
+          aria-describedby={describe(lineIdOf(2))}
         >
           <Icon name="close" size={18} />
         </Button>
       </div>
-      {(primaryReason ||
-        deleteReason ||
-        clearReason ||
-        busy ||
-        hasProgress) && (
+      {(reasonLines.length > 0 || busy || hasProgress) && (
         <div className="selection-action-bar__feedback">
-          {primaryReason && <p id={primaryReasonId}>{primaryReason}</p>}
-          {deleteReason && <p id={deleteReasonId}>{deleteReason}</p>}
-          {clearReason && <p id={clearReasonId}>{clearReason}</p>}
+          {reasonLines.map((reason) => (
+            <p key={reason.id} id={reason.id}>
+              {reason.text}
+            </p>
+          ))}
           {(busy || hasProgress) && (
             <div
               id={progressId}

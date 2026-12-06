@@ -4738,6 +4738,45 @@ describe("<LibraryRoute />", () => {
     ).toBeInTheDocument();
   });
 
+  it("says ONCE in the selection bar that an operation is in flight, while a story is being sent", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    const sendableV3 = {
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    };
+    mockDevice.mockResolvedValue(sendableV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    // The send never settles: the transfer stays in flight.
+    mockSendPack.mockImplementation(() => new Promise(() => {}));
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const send = within(bar).getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    await waitFor(() => expect(send).toHaveAttribute("aria-disabled", "true"));
+
+    // The transfer gates the send AND the delete for the same reason: the
+    // bar says it once, and both actions are described by that one line.
+    expect(within(bar).getAllByText("Opération en cours…")).toHaveLength(1);
+    expect(send).toHaveAccessibleDescription("Opération en cours…");
+    expect(
+      within(bar).getByRole("button", { name: "Supprimer la sélection" }),
+    ).toHaveAccessibleDescription("Opération en cours…");
+  });
+
   it("says before the click which selected stories are already on the device and will be replaced", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({

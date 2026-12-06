@@ -116,6 +116,78 @@ describe("SelectionActionBar", () => {
     expect(initial.onClearSelection).not.toHaveBeenCalled();
   });
 
+  it("says once a reason that several actions share, and describes each of them by that one line", () => {
+    const initial = props({
+      primaryAction: {
+        label: "Ajouter à la Lunii",
+        onClick: vi.fn(),
+        disabled: true,
+        disabledReason: "Opération en cours…",
+      },
+      deleteDisabled: true,
+      deleteDisabledReason: "Opération en cours…",
+    });
+    render(<SelectionActionBar {...initial} />);
+    // A transfer gates the send AND the delete: one line, never two.
+    expect(screen.getAllByText("Opération en cours…")).toHaveLength(1);
+    for (const name of ["Ajouter à la Lunii", "Supprimer la sélection"]) {
+      expect(screen.getByRole("button", { name })).toHaveAccessibleDescription(
+        "Opération en cours…",
+      );
+    }
+    // An action that is not disabled is described by nothing.
+    expect(
+      screen.getByRole("button", { name: "Effacer la sélection" }),
+    ).not.toHaveAttribute("aria-describedby");
+  });
+
+  it("keeps one line per distinct reason when only some actions share theirs", () => {
+    const initial = props({
+      primaryAction: {
+        label: "Ajouter à la Lunii",
+        onClick: vi.fn(),
+        disabled: true,
+        disabledReason: "Opération en cours…",
+      },
+      deleteDisabled: true,
+      deleteDisabledReason: "Suppression indisponible pour le profil de cet appareil.",
+      clearDisabled: true,
+      clearDisabledReason: "Opération en cours…",
+    });
+    render(<SelectionActionBar {...initial} />);
+    expect(screen.getAllByText("Opération en cours…")).toHaveLength(1);
+    expect(
+      screen.getByText("Suppression indisponible pour le profil de cet appareil."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Effacer la sélection" }),
+    ).toHaveAccessibleDescription("Opération en cours…");
+    expect(
+      screen.getByRole("button", { name: "Supprimer la sélection" }),
+    ).toHaveAccessibleDescription(
+      "Suppression indisponible pour le profil de cet appareil.",
+    );
+  });
+
+  it("does not repeat beside the busy line a reason that says the same", () => {
+    const initial = props({
+      busy: true,
+      primaryAction: {
+        label: "Ajouter à la Lunii",
+        onClick: vi.fn(),
+        disabled: true,
+        disabledReason: "Opération en cours…",
+      },
+      deleteDisabled: true,
+      deleteDisabledReason: "Opération en cours…",
+    });
+    render(<SelectionActionBar {...initial} />);
+    expect(screen.getAllByText("Opération en cours…")).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Ajouter à la Lunii" }),
+    ).toHaveAccessibleDescription("Opération en cours…");
+  });
+
   it("locks mutations while busy, exposes real progress, and keeps details available", () => {
     const initial = props({
       busy: true,
