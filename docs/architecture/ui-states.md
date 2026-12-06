@@ -249,6 +249,14 @@ progress/results visible independently of selection and screen.
 
 - Controllers and import surfaces stay mounted: closing a dialog must not reset
   a transfer, import, event listener or selection.
+- Every dialog is left the same three ways: the cross at its top right, a click
+  outside it, `Escape`. Its content carries no close button of its own. A
+  confirmation and the creation dialog keep `Annuler`: an answer to the question
+  asked, not a way to close. The header, with the cross, stays in place while
+  the content scrolls. A click outside counts only when the press both started
+  and ended outside the dialog, so a text selection dragged past its edge
+  closes nothing. With two dialogs stacked (a device deletion confirmed above
+  the details), a click outside leaves only the one on top.
 - Switching between `/library`, `/drafts` and `/device` keeps their shared route controller
   and operation hooks mounted. It preserves both independent selections and
   their existing pruning rules; browser Back/Forward restores the matching screen.
@@ -1327,7 +1335,7 @@ The MVP design system ships a closed core of foundation primitives in `src/share
 | `SurfacePanel` | Neutral container surface | `elevation: 0 \| 1 \| 2`, `as`, `ariaLabelledBy` — no business logic |
 | `StateChip` | Status pill | `tone: "neutral" \| "info" \| "success" \| "warning" \| "error"`; every tone ships with an ASCII glyph so the signal survives grayscale / color-blindness |
 | `ProgressIndicator` | Long-operation feedback | `mode: "indeterminate" \| "determinate"`, always a visible `label`, respects `prefers-reduced-motion` |
-| `Dialog` | Modal surface | Native `<dialog>` (free focus trap + Escape); `open`, `onClose`, `title`, `ariaDescribedBy` |
+| `Dialog` | Modal surface | Native `<dialog>` (free focus trap + Escape); `open`, `onClose`, `title`, `ariaDescribedBy`. Its header carries the cross (`closeLabel`, default `Fermer la fenêtre`) and a click outside its box closes it too; `dismissible={false}` locks the cross (still focusable, `aria-disabled`), the click outside and Escape together. It opens on the cross, the first focusable element, unless `initialFocusRef` names another: a confirmation opens on its confirming action |
 | `Toast` | Lightweight confirmation | `tone` typed to exclude `"error"` at compile time — critical errors never live in a toast alone |
 
 New shared primitives land here only when a motif has appeared at least three times with stable behavior (see UX spec — Core Set Boundary).
@@ -1447,7 +1455,8 @@ At `Étape 2 sur 2`, the chosen branch alone is visible:
 The step indicator appears before the dialog heading in the DOM and visually.
 Changing steps moves focus to the relevant input or first choice; no operation
 starts through step navigation. Busy guards apply to clicks and Enter. Closing
-or returning is unavailable during title submission.
+or returning is unavailable during title submission: the cross, a click outside
+and Escape are locked with `Annuler` and `Retour`.
 
 The route reads `read_content_source_policy` for every dialog opening, with the
 existing opening token preventing stale responses. RSS and web remain active

@@ -759,6 +759,12 @@ flow's defensive rendering, but only the RSS flow ever emits it.
   with no catalogue action in this dialog.
 - `Voir le transfert` opens the operation's details independently of the current
   selection; a running or completed operation never disappears on deselection.
+- A dialog's cross is named for what it closes: `Fermer les détails` on
+  `Détails de la sélection`, `Détails du transfert` and `Détails de la copie`,
+  `Fermer la fenêtre` on any other dialog. The name is the cross's tooltip and
+  accessible name, never a text button inside the dialog. A bare `Fermer` stays
+  the word of the notices and reports a dialog shows, which it dismisses
+  without closing the dialog.
 - `Reprendre` opens the existing story editor. It does not imply an unsaved draft.
 - `Affichage en cartes` / `Affichage en liste` change presentation only.
 - `Catalogue officiel` names the catalogue maintenance panel in `Aide et réglages`,
