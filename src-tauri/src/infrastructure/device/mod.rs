@@ -50,7 +50,10 @@ pub use cipher_v1v2::{
 };
 pub use deleter::{DeleteFailure, DeleteOutcome, DevicePackDeleter, SystemDevicePackDeleter};
 pub use library_reader::{DeviceLibraryReader, SystemDeviceLibraryReader};
-pub use pack_assembly::{assemble_v3_pack, AssembleError, AssembledFile};
+pub use pack_assembly::{
+    assemble_v3_pack, v3_media_rel_path, AssembleError, AssembledFile, V3MediaKind,
+    V3PackAssembler, NIGHT_MODE_MARKER,
+};
 pub use pack_reader::{AcquiredPack, DevicePackReader, SystemDevicePackReader};
 pub use parser::{
     compute_device_identifier, compute_device_key, parse_metadata_version, MetadataParseError,

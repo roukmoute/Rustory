@@ -8,6 +8,11 @@
 //! (staging + atomic promotion + `.pi` append) is a separate infrastructure
 //! step that consumes this.
 //!
+//! One pack at once ([`assemble_v3_pack`]) or file by file
+//! ([`V3PackAssembler`]): a send assembles each media as soon as it is ready,
+//! so it can look at what the device already holds before it reads the next
+//! one. Both give the very same files.
+//!
 //! Cleartext on device: `ni`, `nm`, `bt`. Ciphered: `li`, `ri`, `si`, and
 //! every `rf/000/*` / `sf/000/*` asset — the first 512 bytes for files of at
 //! least 512 bytes; a SHORTER file is zero-padded to the next AES-block
@@ -36,6 +41,109 @@ pub enum AssembleError {
     MissingAsset(String),
 }
 
+/// The two kinds of media a pack carries, each in a folder of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V3MediaKind {
+    Image,
+    Audio,
+}
+
+impl V3MediaKind {
+    /// The folder of the pack that holds the media of this kind.
+    const fn dir(self) -> &'static str {
+        match self {
+            Self::Image => "rf",
+            Self::Audio => "sf",
+        }
+    }
+}
+
+/// Where the media `device_name` of kind `kind` lives in the pack folder:
+/// `rf/000/<name>` for a picture, `sf/000/<name>` for a sound.
+pub fn v3_media_rel_path(kind: V3MediaKind, device_name: &str) -> String {
+    format!("{}/000/{device_name}", kind.dir())
+}
+
+/// Assembles the files of a pack for ONE device: it holds what the device's
+/// `.md` gives — the content key and IV every ciphered file takes, and the
+/// forged `bt`.
+pub struct V3PackAssembler {
+    key: [u8; 16],
+    iv: [u8; 16],
+    bt: [u8; 32],
+}
+
+impl V3PackAssembler {
+    /// The assembler for the device whose `.md` is `md`. Refused when the
+    /// `.md` is not a readable v7 metadata (no key/IV/SNU).
+    pub fn for_device(md: &[u8]) -> Result<Self, AssembleError> {
+        let (key, iv) = v3_story_key_iv(md).ok_or(AssembleError::UnreadableDeviceMetadata)?;
+        let bt = v3_forge_bt(md).ok_or(AssembleError::UnreadableDeviceMetadata)?;
+        Ok(Self { key, iv, bt })
+    }
+
+    /// The files of the pack that are NOT media: `ni`, `bt`, `nm` when the
+    /// pack has a night mode, then the ciphered `li`, `ri`, `si`. They need
+    /// no media, and they say everything of a pack but the bytes of its
+    /// media: its graph, the device it plays on, the name of every media.
+    pub fn index_files(&self, transcoded: &TranscodedPack) -> Vec<AssembledFile> {
+        let mut files = Vec::new();
+
+        // Cleartext index + markers.
+        files.push(AssembledFile {
+            rel_path: "ni".to_string(),
+            bytes: transcoded.ni.clone(),
+        });
+        files.push(AssembledFile {
+            rel_path: "bt".to_string(),
+            bytes: self.bt.to_vec(),
+        });
+        if transcoded.night_mode {
+            files.push(AssembledFile {
+                rel_path: NIGHT_MODE_MARKER.to_string(),
+                bytes: Vec::new(),
+            });
+        }
+
+        // Ciphered index files (first 512 bytes).
+        for (name, plain) in [
+            ("li", &transcoded.li),
+            ("ri", &transcoded.ri),
+            ("si", &transcoded.si),
+        ] {
+            let mut bytes = plain.clone();
+            pad_short_ciphered_file(&mut bytes);
+            v3_cipher_in_place(&mut bytes, &self.key, &self.iv);
+            files.push(AssembledFile {
+                rel_path: name.to_string(),
+                bytes,
+            });
+        }
+        files
+    }
+
+    /// The file of ONE media: its DEVICE-FORMAT `bytes`, ciphered per the
+    /// module-doc regime, under the device name the transcoder gave it — the
+    /// one its `ri` / `si` entry carries, and no other media's.
+    pub fn media_file(
+        &self,
+        kind: V3MediaKind,
+        device_name: &str,
+        mut bytes: Vec<u8>,
+    ) -> AssembledFile {
+        pad_short_ciphered_file(&mut bytes);
+        v3_cipher_in_place(&mut bytes, &self.key, &self.iv);
+        AssembledFile {
+            rel_path: v3_media_rel_path(kind, device_name),
+            bytes,
+        }
+    }
+}
+
+/// The empty file whose presence in a pack folder tells the device the pack
+/// has a night mode.
+pub const NIGHT_MODE_MARKER: &str = "nm";
+
 /// Assemble every file of `.content/<SHORTID>/` for a V3 device whose `.md` is
 /// `md`. `resolve_asset(source_ref)` returns DEVICE-FORMAT bytes of an asset
 /// (BMP-4bit-RLE4-320x240 / bare MP3 — the send layer normalizes them via
@@ -52,55 +160,19 @@ pub fn assemble_v3_pack(
     md: &[u8],
     resolve_asset: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<Vec<AssembledFile>, AssembleError> {
-    let (key, iv) = v3_story_key_iv(md).ok_or(AssembleError::UnreadableDeviceMetadata)?;
-    let bt = v3_forge_bt(md).ok_or(AssembleError::UnreadableDeviceMetadata)?;
-
-    let mut files = Vec::new();
-
-    // Cleartext index + markers.
-    files.push(AssembledFile {
-        rel_path: "ni".to_string(),
-        bytes: transcoded.ni.clone(),
-    });
-    files.push(AssembledFile {
-        rel_path: "bt".to_string(),
-        bytes: bt.to_vec(),
-    });
-    if transcoded.night_mode {
-        files.push(AssembledFile {
-            rel_path: "nm".to_string(),
-            bytes: Vec::new(),
-        });
-    }
-
-    // Ciphered index files (first 512 bytes).
-    for (name, plain) in [
-        ("li", &transcoded.li),
-        ("ri", &transcoded.ri),
-        ("si", &transcoded.si),
-    ] {
-        let mut bytes = plain.clone();
-        pad_short_ciphered_file(&mut bytes);
-        v3_cipher_in_place(&mut bytes, &key, &iv);
-        files.push(AssembledFile {
-            rel_path: name.to_string(),
-            bytes,
-        });
-    }
+    let assembler = V3PackAssembler::for_device(md)?;
+    let mut files = assembler.index_files(transcoded);
 
     // Ciphered assets, each under its device name in rf/000 (images) and
-    // sf/000 (audio), in index order. The name is the one the transcoder
-    // settled — the one the `ri` / `si` entry carries, and no other asset's.
-    for (dir, assets) in [("rf", &transcoded.images), ("sf", &transcoded.audios)] {
+    // sf/000 (audio), in index order.
+    for (kind, assets) in [
+        (V3MediaKind::Image, &transcoded.images),
+        (V3MediaKind::Audio, &transcoded.audios),
+    ] {
         for asset in assets {
-            let mut bytes = resolve_asset(&asset.source_ref)
+            let bytes = resolve_asset(&asset.source_ref)
                 .ok_or_else(|| AssembleError::MissingAsset(asset.source_ref.clone()))?;
-            pad_short_ciphered_file(&mut bytes);
-            v3_cipher_in_place(&mut bytes, &key, &iv);
-            files.push(AssembledFile {
-                rel_path: format!("{dir}/000/{}", asset.device_name),
-                bytes,
-            });
+            files.push(assembler.media_file(kind, &asset.device_name, bytes));
         }
     }
 
