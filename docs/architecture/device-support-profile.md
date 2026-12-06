@@ -853,7 +853,10 @@ The **OS open channel** (a file opened through the operating system, see
 [ui-states.md#OS Open Contract](./ui-states.md)) routes into the SAME registry
 flows, by the NAME of the opened file: a `.zip`, `.7z` or `.pk` file is a
 pack archive and feeds the archive-creation review (the picker's analysis,
-unchanged — the same verdicts, the same copies, the same acceptance); any
+unchanged — the same verdicts, the same copies, the same acceptance); SEVERAL
+files opened in one gesture that are all pack archives are a BATCH of them
+(each analyzed, then created, on its own — see
+[ui-states.md#Structured Folder Creation Contract](./ui-states.md)); any
 other file feeds
 this import pipeline, gated by the same `is_supported_artifact_source_name`
 authority and producing the same verdicts and copies. The `.rustory` artifact
@@ -876,8 +879,10 @@ picker — the folder is the drop channel's added value, since a folder is
 not double-clickable); a dropped PACK ARCHIVE (a regular file named `.zip`,
 `.7z` or `.pk`) feeds the archive-creation review the same way — the
 picker's analysis, unchanged, so an archive that is not a pack gets the
-archive's own calm envelope verdict. The channel grants the registry NO new
-capability — same
+archive's own calm envelope verdict; SEVERAL pack archives dropped together
+are a BATCH of them, as in the OS-open channel and in the archive dialog
+(which lets several archives be picked at once). The channel grants the
+registry NO new capability — same
 types, new gesture. Media files (PNG/JPEG/MP3/WAV/OGG) remain **Node Media
 Source Formats** (see that section): an EDITING contract (slot-directed
 attach), never an import artifact — a dropped media receives the calm

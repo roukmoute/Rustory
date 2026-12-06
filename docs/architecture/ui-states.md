@@ -1864,7 +1864,7 @@ What the archive door accepts, and what the surface shows for it:
 
 | Case | What the user meets |
 | --- | --- |
-| The entry on the import step | `Choisir une archive de pack (.zip, .7z, .pk)…`, described `Un pack communautaire, ou un pack d'appareil`. The native picker is filtered on `Archive de pack` (`zip`, `7z`, `pk`); the same three names route a dropped or OS-opened file to this review. The CONTENT decides the verdict, never the name. |
+| The entry on the import step | `Choisir une archive de pack (.zip, .7z, .pk)…`, described `Un ou plusieurs packs, communautaires ou d'appareil`. The native picker is filtered on `Archive de pack` (`zip`, `7z`, `pk`); the same three names route a dropped or OS-opened file to this review. The CONTENT decides the verdict, never the name. |
 | A pack with its descriptor, in a zip or a 7z | The review above, unchanged. |
 | A device pack in the clear (a plain export, or the pack's folder), in a zip or a 7z | The SAME review — the pack is read as the documented archive, so its lines are the archive's: `Le pack de l'archive est présent et lisible.`, its structure recognized, its media counted. A pack that carries no title is named after the archive, and the `Title` line says so under `Points d'attention` (`… titre absent du pack …`), like a descriptor without a title. |
 | A device pack ciphered under the key every Lunii V1/V2 shares (the copy of a pack as such a device stores it), in a zip or a 7z | The SAME review as a pack in the clear — the tables and the head of every media are deciphered under that shared key, so the pack is read as the documented archive it converts to: `Le pack de l'archive est présent et lisible.`, its structure recognized, its media counted. No device is consulted, no authorization file is fabricated. |
@@ -1877,6 +1877,34 @@ an archive that is not the documented one first writes that archive (see
 [device-support-profile.md#Other containers and layouts, read as the documented archive](./device-support-profile.md)):
 the progress of the accept spends its first 20 % on it, the extraction runs up
 to 30 %, the promotion to 99 % — one bar that never goes back.
+
+**Several archives in one gesture: the batch.** The archive dialog lets
+several archives be picked at once, and several pack archives dropped
+together or opened together through the OS are the same thing: a BATCH
+(surface `Création depuis plusieurs archives de pack`,
+`use-archive-batch-creation`). A batch is a LIST — Rust hands the names and
+the pointers, nothing is read yet — and each archive then goes through the
+single archive's own boundary: `analyze_structured_archive_at` (the picker's
+analysis without its dialog), then the UNCHANGED
+`accept_structured_archive_creation`. One archive picked, dropped or opened
+alone keeps the single review above.
+
+| State | What the surface shows |
+| --- | --- |
+| `analyzing` | The archives are analyzed ONE AFTER THE OTHER (each is a full read of an archive): a determinate bar `Analyse des archives… {n} / {total}` and `Abandonner`, which drops the batch (an analysis still in flight settles into the void). Nothing is mutated. |
+| `review` | One line says what the ONE acceptance will do — `{n} histoires seront créées.`, followed by `{m} archives ne peuvent pas être importées.` when some cannot — then one row per archive: its name, the chip of its verdict (`Propre` / `Partiellement exploitable` / `Inexploitable`, or `illisible` for a file that could not be read at all), what it will create (`Titre : … · {n} nœuds · {m} médias`) and its points of attention, verbatim. The UNIQUE CTA is `Créer les {n} histoires` (`Créer l'histoire` for one), then `Abandonner`. A batch with nothing to create is `role="alert"`: `Aucune de ces archives ne peut devenir une histoire.`, and only `Abandonner`. |
+| `creating` | The creatable archives are created ONE AFTER THE OTHER: a determinate bar `Import en cours… {done} / {total}` for the batch, and on each row `créée`, `en cours… {p} %`, `en attente` or `échec`. One archive's failure never aborts the batch. `Arrêter après cette histoire` lets the creation in flight finish — it is never interrupted — and leaves the next archives untouched. The library is re-read as each story lands. |
+| `done` | One line, also announced politely: `{n} histoires créées dans ta bibliothèque`, followed by `, {m} en échec` and `, {k} archives non traitées` when they apply; each failed row keeps the refusal Rust worded; `Fermer`. |
+
+A batch being analyzed or created is an archive creation in flight like any
+other: the import entries are inert with the busy reason, and an intent
+arriving through the OS-open or the drop channel is declined with that
+channel's busy copy. A batch that is only DISPLAYED (under review, or done)
+steps aside for the newest external gesture when it was itself fed by an
+external channel, exactly like a single review. Only pack archives make a
+batch: several elements of which one is not a pack archive stay the calm
+limit of their channel (see `OS Open Contract` and `Drop Intent Contract`),
+and more than 100 archives in one gesture are refused with the bound named.
 
 Per-pair FR copy: the folder flow owns the FR message of every pair of its
 matrix (fixed in `product-language.md#Change Control`). Every `Envelope`,
@@ -2422,7 +2450,9 @@ Intent state (Rust-owned, one-shot):
   are discarded; a `file://` URI is opportunistically converted to its
   path at the frontier (anything non-file/unparseable stays raw); 0
   candidates → no-op (a pending intent survives); 1 candidate → an
-  artifact intent; ≥ 2 candidates → a `multipleFiles` intent (NO partial
+  artifact intent; ≥ 2 candidates → a BATCH intent when every one is named
+  as a pack archive (`.zip`, `.7z`, `.pk` — at most 100 of them; none is
+  read at offer time), else a `multipleFiles` intent (NO partial
   processing — no silent ambiguity).
 - The frontend PULLS the verdict by command (`analyze_os_open_request`) —
   once at library mount (covers cold start; the Rust-side one-shot claim
@@ -2487,7 +2517,8 @@ Closed flow states:
 | No pending intent (`none`) | TOTAL silent no-op — nothing renders, nothing announces. |
 | Artifact intent | The existing import machine: analysis → recognition report (sourceName + verdict) → explicit accept — no ambiguity about the content type. |
 | Artifact intent naming a `.zip`, `.7z` or `.pk` (`archive`) | The existing archive-creation machine (Structured Folder Creation Contract): analysis → `Création depuis une archive de pack` review → `Créer l'histoire` — the archive is read, never refused as "not a `.rustory`". |
-| Several files in one gesture (`multipleFiles`) | Calm named limit: the Rust-carried frozen copy renders VERBATIM inline in the library, `role="status"` — never a toast, never a modal, never an error. The intent is consumed (no partial processing). |
+| Several pack archives in one gesture (`archives`) | The batch-creation machine (Structured Folder Creation Contract, "Several archives in one gesture"): the list is handed over, each archive is analyzed, ONE acceptance creates every story that can be. The intent is consumed when the list is handed (a batch is no I/O, so it cannot fail and has nothing to retry). |
+| Several files in one gesture that are not all pack archives, or more than 100 pack archives (`multipleFiles`) | Calm named limit: the Rust-carried frozen copy renders VERBATIM inline in the library, `role="status"` — never a toast, never a modal, never an error. The intent is consumed (no partial processing). Two copies ride this kind: the mixed gesture's, and the one that names the batch bound. |
 | A library flow is busy (import / creation — the primary title submission included — / RSS / transfer in flight / an ACTIVE drop channel — a drop settlement in flight or a displayed drop-fed surface, see the Drop Intent Contract) | Calm refusal: the frontend-frozen busy copy renders inline (`role="status"`) and the intent is DISCARDED — the living flow is NEVER interrupted (the user reopens the file afterwards; no queue, no hybrid state). The refusal applies to an intent ARRIVING WARM (signal); a dormant intent re-served by the library-mount pull follows the cold-start regime — its pure analysis may render its verdict beside a live flow (which re-hydrates asynchronously) without ever interrupting it. The exclusion is MUTUAL: while an OS-open read is settling (internally busy, visually silent), no sibling flow may start — the import CTA, the folder/RSS entries and the primary `Créer` submission are gated; the OS channel itself is NOT gated by its own settling — it serializes through its mono-slot queue. |
 | Unreadable file (gone, permissions, oversize) | The existing `failed` transport state (`IMPORT_FAILED` / `file_read`): the intent STAYS PENDING Rust-side, so `Réessayer` replays the SAME intent; `Fermer` discards it. A pack archive is the exception: the archive analysis folds an archive it cannot open into its calm envelope verdict (the picker's behavior), which consumes the intent. |
 | Unsupported / invalid content | A calm CONTENT VERDICT through the existing findings envelopes (`state: blocked` — the import findings, or the archive findings for a pack archive) — never an `AppError`, never a silent redirect: the refused file gets a VISIBLE recognition report. |
@@ -2569,7 +2600,9 @@ Intent state (Rust-owned, one-shot, ITS OWN slot):
   filtering (a dropped file named `-histoire.rustory` is a legitimate
   candidate), no `file://` conversion. Only EMPTY paths are discarded;
   0 candidates → no-op (a pending intent survives); 1 → an item intent;
-  ≥ 2 → a `multipleItems` intent (NO partial processing). A newer offer
+  ≥ 2 → a BATCH intent when every one is named as a pack archive (`.zip`,
+  `.7z`, `.pk` — at most 100 of them; none is read at offer time), else a
+  `multipleItems` intent (NO partial processing). A newer offer
   REPLACES a pending one (the user's last gesture wins — WITHIN this
   channel only), under a fresh generation.
 - The three signals are EMPTY versionable objects (`{}`): `drop:hover`,
@@ -2656,7 +2689,8 @@ Closed flow states:
 | Dropped regular file (not a pack archive) | The existing import machine (Local Artifact Import Contract): analysis → recognition report (sourceName + verdict) → explicit accept — a media/unknown file gets the calm envelope verdict, never a half-treatment. |
 | Dropped archive (a regular `.zip`, `.7z` or `.pk` file) | The existing archive-creation machine (Structured Folder Creation Contract): analysis → `Création depuis une archive de pack` review → `Créer l'histoire` — an archive that is not a pack gets the calm archive envelope verdict. |
 | Dropped folder | The existing folder-creation machine (Structured Folder Creation Contract): analysis → `Création depuis un dossier` review → `Créer l'histoire` — a folder without a readable manifest gets the calm folder envelope verdict. |
-| Several elements in one gesture (`multipleItems`) | Calm named limit: the Rust-carried frozen copy renders VERBATIM inline in the library, `role="status"` — NOTHING is processed (neither the first nor the rest). |
+| Several pack archives in one gesture (`archives`) | The batch-creation machine (Structured Folder Creation Contract, "Several archives in one gesture"): the list is handed over, each archive is analyzed, ONE acceptance creates every story that can be. The intent is consumed when the list is handed. |
+| Several elements in one gesture that are not all pack archives, or more than 100 pack archives (`multipleItems`) | Calm named limit: the Rust-carried frozen copy renders VERBATIM inline in the library, `role="status"` — NOTHING is processed (neither the first nor the rest). Two copies ride this kind: the mixed gesture's, and the one that names the batch bound. |
 | A library flow is busy (import / creation — the primary title submission included — / RSS / transfer in flight / an OS-open settlement in flight) | Calm refusal: the frontend-frozen busy copy renders inline (`role="status"`) and the intent is DISCARDED — the living flow is NEVER interrupted. The refusal applies to an intent ARRIVING WARM (signal); a dormant intent re-served by the library-mount pull follows the cold-start regime. The cross-channel exclusion is DELIBERATELY ASYMMETRIC: the OS-open busy gate covers the drop channel whenever it is ACTIVE (a drop settlement in flight OR a displayed drop-fed surface — a drop verdict is a consumed one-shot, a dropped folder has no reopenable file, so it must never be silently replaced), while the drop gate covers a settling OS-open READ only — a displayed OS-open review stays replaceable by a newer gesture (the surfaces' "last gesture wins" doctrine, the OS Open Contract behavior unchanged: a double-clickable file can simply be reopened). NEITHER channel gates on its own settling (each serializes through its own queue). |
 | Unreadable element (gone, permissions, oversize, special file) | The existing `failed` transport state (`IMPORT_FAILED` / `file_read`): the intent STAYS PENDING Rust-side, so `Réessayer` replays the SAME intent; `Fermer` discards it. |
 | Unsupported / invalid content | A calm CONTENT VERDICT through the existing findings envelopes (file: import findings; archive: archive findings; folder: folder findings) — never an `AppError`, never a silent redirect. |
