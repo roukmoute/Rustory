@@ -21,6 +21,12 @@ pub struct ReorderDeviceStoriesInputDto {
 pub struct ReorderDeviceStoriesOutcomeDto {
     pub count: u32,
     pub changed: bool,
+    /// The opaque identifier the device answers to NOW that the order is
+    /// written (it follows the device's pack index, which a reorder
+    /// rewrites) — what the next move must present. `null` when the device
+    /// could no longer be read after the write: the order is there, but
+    /// nothing more can be written without a fresh detection.
+    pub device_identifier: Option<String>,
 }
 
 impl ReorderDeviceStoriesOutcomeDto {
@@ -28,6 +34,7 @@ impl ReorderDeviceStoriesOutcomeDto {
         Self {
             count: outcome.count as u32,
             changed: outcome.changed,
+            device_identifier: outcome.device_identifier_after,
         }
     }
 }
@@ -46,10 +53,23 @@ mod tests {
         let out = ReorderDeviceStoriesOutcomeDto {
             count: 2,
             changed: true,
+            device_identifier: Some("fedcba9876543210fedcba9876543210".into()),
         };
         assert_eq!(
             serde_json::to_value(&out).unwrap(),
-            serde_json::json!({ "count": 2, "changed": true })
+            serde_json::json!({
+                "count": 2,
+                "changed": true,
+                "deviceIdentifier": "fedcba9876543210fedcba9876543210",
+            })
         );
+        // A device that could not be read back: an explicit null, never a
+        // missing key.
+        let unread = ReorderDeviceStoriesOutcomeDto {
+            count: 2,
+            changed: true,
+            device_identifier: None,
+        };
+        assert!(serde_json::to_value(&unread).unwrap()["deviceIdentifier"].is_null());
     }
 }

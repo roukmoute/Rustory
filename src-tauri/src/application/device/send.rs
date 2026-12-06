@@ -45,7 +45,9 @@ use crate::infrastructure::device::{
 };
 use crate::infrastructure::filesystem::{read_media, NodeMediaError, WEB_MAX_MEDIA_BYTES};
 
-use super::{check_operation_allowed, resolve_connected_lunii, ConnectedLuniiOutcome};
+use super::{
+    check_operation_allowed, identifier_after_write, resolve_connected_lunii, ConnectedLuniiOutcome,
+};
 
 /// Entry name of the pack descriptor inside a structured archive.
 const STORY_JSON_NAME: &str = "story.json";
@@ -144,26 +146,6 @@ pub struct SentToDevice {
     /// another device in its place). It is what lets the next send of a
     /// batch name the SAME device without guessing.
     pub device_identifier_after: Option<String>,
-}
-
-/// Budget of the re-scan that reads a device's identifier back after a
-/// write: the scan of a mounted volume, never the send's own long budget
-/// (which the write may have consumed).
-const AFTER_WRITE_RESCAN_BUDGET: Duration = Duration::from_secs(15);
-
-/// The identifier of the device mounted at `mount_path`, now that a pack was
-/// written to it. `None` unless the scan finds ONE supported device, at that
-/// same mount: a send that succeeded is never reclassified by this read.
-fn identifier_after_write(scanner: &dyn DeviceScanner, mount_path: &Path) -> Option<String> {
-    let resolved = resolve_connected_lunii(scanner, AFTER_WRITE_RESCAN_BUDGET).ok()?;
-    match resolved.outcome {
-        ConnectedLuniiOutcome::Supported(profile)
-            if resolved.supported_mount_path.as_deref() == Some(mount_path) =>
-        {
-            Some(profile.device_identifier)
-        }
-        _ => None,
-    }
 }
 
 /// Send the archive, whatever the device already holds.

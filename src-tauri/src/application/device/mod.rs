@@ -249,6 +249,34 @@ pub(crate) fn resolve_connected_lunii(
     })
 }
 
+/// Budget of the re-scan that reads a device's identifier back after a
+/// write: the scan of a mounted volume, never the write's own long budget
+/// (which the write may have consumed).
+const AFTER_WRITE_RESCAN_BUDGET: Duration = Duration::from_secs(15);
+
+/// The identifier of the device mounted at `mount_path`, now that its pack
+/// index was written. A device's identifier follows that index — a pack
+/// added, removed or MOVED changes it — so a write hands back the identifier
+/// the device answers to afterwards, and the next operation names the same
+/// device without a detection in between.
+///
+/// `None` unless the scan finds ONE supported device, at that same mount: a
+/// write that succeeded is never reclassified by this read.
+pub(crate) fn identifier_after_write(
+    scanner: &dyn DeviceScanner,
+    mount_path: &std::path::Path,
+) -> Option<String> {
+    let resolved = resolve_connected_lunii(scanner, AFTER_WRITE_RESCAN_BUDGET).ok()?;
+    match resolved.outcome {
+        ConnectedLuniiOutcome::Supported(profile)
+            if resolved.supported_mount_path.as_deref() == Some(mount_path) =>
+        {
+            Some(profile.device_identifier)
+        }
+        _ => None,
+    }
+}
+
 /// Among the unsupported candidates, surface the one whose root cause is
 /// the most fundamental for the user to act on. Order:
 /// `MetadataCorrupt` > `MetadataUnsupported` > `FirmwareUnsupported`

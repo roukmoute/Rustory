@@ -14,7 +14,9 @@ use crate::infrastructure::device::{
     DevicePackReorderer, DeviceScanner, ReorderFailure, ReorderOutcome,
 };
 
-use super::{check_operation_allowed, resolve_connected_lunii, ConnectedLuniiOutcome};
+use super::{
+    check_operation_allowed, identifier_after_write, resolve_connected_lunii, ConnectedLuniiOutcome,
+};
 
 /// Input of [`reorder_device_stories`]: the device and the COMPLETE new
 /// order of its visible packs (every listed uuid, once, canonical).
@@ -32,6 +34,12 @@ pub struct ReorderedDeviceStories {
     pub changed: bool,
     pub family: DeviceFamily,
     pub firmware_cohort: FirmwareCohort,
+    /// The identifier the device answers to ONCE the order is written: it
+    /// follows the pack index, which a reorder rewrites. It lets the next
+    /// move name the SAME device at once, with no detection in between.
+    /// `None` when the device can no longer be read as that volume
+    /// (unplugged right after the write, another device in its place).
+    pub device_identifier_after: Option<String>,
 }
 
 pub fn reorder_device_stories(
@@ -69,12 +77,22 @@ pub fn reorder_device_stories(
 
     // 3. The strict atomic index rewrite.
     match reorderer.reorder_packs(&mount_path, &request.ordered_pack_uuids) {
-        Ok(outcome) => Ok(ReorderedDeviceStories {
-            count: request.ordered_pack_uuids.len(),
-            changed: matches!(outcome, ReorderOutcome::Reordered),
-            family: profile.family,
-            firmware_cohort: profile.firmware_cohort,
-        }),
+        Ok(outcome) => {
+            let changed = matches!(outcome, ReorderOutcome::Reordered);
+            Ok(ReorderedDeviceStories {
+                count: request.ordered_pack_uuids.len(),
+                changed,
+                family: profile.family,
+                firmware_cohort: profile.firmware_cohort,
+                // An order the device already listed wrote nothing: the
+                // index did not move, the engaged identifier still stands.
+                device_identifier_after: if changed {
+                    identifier_after_write(scanner, &mount_path)
+                } else {
+                    Some(profile.device_identifier)
+                },
+            })
+        }
         Err(ReorderFailure::Diverged) => Err(diverged_error()),
         Err(ReorderFailure::Rejected(cause)) => Err(rejected_error(cause)),
     }
@@ -146,6 +164,73 @@ mod tests {
         assert_eq!(out.count, 2);
         assert!(out.changed);
         assert_eq!(reorderer.orders(), vec![request().ordered_pack_uuids]);
+    }
+
+    /// One more scan of the mock Lunii, as it reads once its pack index
+    /// holds `pi_payload`.
+    fn enqueue_scan_with_index(scanner: &MockDeviceScanner, pi_payload: &[u8]) {
+        use crate::infrastructure::device::{CandidateFacts, DeviceCandidate, DeviceScanReport};
+        scanner.enqueue(Ok(DeviceScanReport {
+            candidates: vec![DeviceCandidate {
+                // The mount `enqueue_supported_lunii` reports.
+                mount_path: std::path::PathBuf::from("/mock/lunii"),
+                volume_serial: Some("MOCK_SERIAL".into()),
+                facts: CandidateFacts::Lunii {
+                    metadata_payload: vec![V3_METADATA_VERSION],
+                    pi_payload: pi_payload.to_vec(),
+                    has_bt: true,
+                },
+            }],
+            elapsed: Duration::from_millis(2),
+            truncated_due_to_timeout: false,
+        }));
+    }
+
+    #[test]
+    fn a_reorder_returns_the_identifier_the_device_answers_to_once_reordered() {
+        let scanner = MockDeviceScanner::new();
+        scanner.enqueue_supported_lunii(V3_METADATA_VERSION);
+        // The device re-read after the write: its index is in another order,
+        // so it no longer answers to the identifier the move was given.
+        enqueue_scan_with_index(&scanner, b"MOCK_PI_REORDERED");
+        let reorderer = MockDevicePackReorderer::new();
+        let out =
+            reorder_device_stories(&scanner, &reorderer, &request(), Duration::from_millis(300))
+                .expect("reorder");
+        let after = out.device_identifier_after.expect("read back");
+        assert_eq!(
+            after,
+            compute_device_identifier(b"MOCK_PI_REORDERED", Some("MOCK_SERIAL"))
+        );
+        assert_ne!(after, mock_identifier());
+    }
+
+    #[test]
+    fn an_order_the_device_already_lists_keeps_its_identifier_without_a_second_scan() {
+        // ONE scan is scripted: nothing was written, nothing is read back.
+        let scanner = MockDeviceScanner::new();
+        scanner.enqueue_supported_lunii(V3_METADATA_VERSION);
+        let reorderer = MockDevicePackReorderer::new();
+        reorderer.enqueue(Ok(ReorderOutcome::Unchanged));
+        let out =
+            reorder_device_stories(&scanner, &reorderer, &request(), Duration::from_millis(300))
+                .expect("reorder");
+        assert!(!out.changed);
+        assert_eq!(out.device_identifier_after, Some(mock_identifier()));
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_read_back_leaves_the_reorder_a_success_without_an_identifier() {
+        // Unplugged right after the write: the re-scan finds nothing.
+        let scanner = MockDeviceScanner::new();
+        scanner.enqueue_supported_lunii(V3_METADATA_VERSION);
+        scanner.enqueue_no_device();
+        let reorderer = MockDevicePackReorderer::new();
+        let out =
+            reorder_device_stories(&scanner, &reorderer, &request(), Duration::from_millis(300))
+                .expect("the reorder succeeded");
+        assert!(out.changed);
+        assert_eq!(out.device_identifier_after, None);
     }
 
     #[test]
