@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  isSendArchiveFileToDeviceInput,
   isSendPackToDeviceInput,
   isSendPackToDeviceOutcome,
 } from "./device-send";
@@ -36,6 +37,46 @@ describe("isSendPackToDeviceInput", () => {
         deviceIdentifier: DEVICE_ID,
         storyId: STORY_ID,
         archivePath: "/sneaky.zip",
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("isSendArchiveFileToDeviceInput", () => {
+  it("accepts a device identifier and the pointer to the dropped archive", () => {
+    expect(
+      isSendArchiveFileToDeviceInput({
+        deviceIdentifier: DEVICE_ID,
+        archivePath: "/home/moi/Le renard.zip",
+      }),
+    ).toBe(true);
+  });
+
+  it("rejects a non-hex device identifier, an empty or missing pointer", () => {
+    expect(
+      isSendArchiveFileToDeviceInput({
+        deviceIdentifier: "ZZZ",
+        archivePath: "/home/moi/Le renard.zip",
+      }),
+    ).toBe(false);
+    expect(
+      isSendArchiveFileToDeviceInput({
+        deviceIdentifier: DEVICE_ID,
+        archivePath: "",
+      }),
+    ).toBe(false);
+    expect(
+      isSendArchiveFileToDeviceInput({ deviceIdentifier: DEVICE_ID }),
+    ).toBe(false);
+    expect(isSendArchiveFileToDeviceInput(null)).toBe(false);
+  });
+
+  it("rejects an unknown field: a file is sent OR a story, never both", () => {
+    expect(
+      isSendArchiveFileToDeviceInput({
+        deviceIdentifier: DEVICE_ID,
+        archivePath: "/home/moi/Le renard.zip",
+        storyId: STORY_ID,
       }),
     ).toBe(false);
   });

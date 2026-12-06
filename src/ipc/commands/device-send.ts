@@ -2,11 +2,13 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 import { toAppError } from "../../shared/errors/app-error";
 import type {
+  SendArchiveFileToDeviceInput,
   SendPackProgress,
   SendPackToDeviceInput,
   SendPackToDeviceOutcome,
 } from "../../shared/ipc-contracts/device-send";
 import {
+  isSendArchiveFileToDeviceInput,
   isSendPackToDeviceInput,
   isSendPackToDeviceOutcome,
   parseSendPackProgress,
@@ -18,10 +20,8 @@ import {
  */
 export class SendPackToDeviceContractDriftError extends Error {
   readonly raw: unknown;
-  constructor(raw: unknown) {
-    super(
-      "send_pack_to_device returned a payload that does not match the contract",
-    );
+  constructor(raw: unknown, command = "send_pack_to_device") {
+    super(`${command} returned a payload that does not match the contract`);
     this.name = "SendPackToDeviceContractDriftError";
     this.raw = raw;
   }
@@ -76,6 +76,53 @@ export async function sendPackToDevice(
   }
   if (!isSendPackToDeviceOutcome(raw)) {
     throw new SendPackToDeviceContractDriftError(raw);
+  }
+  return raw;
+}
+
+/**
+ * Send the pack archive FILE at `archivePath` to the connected device
+ * WITHOUT adding it to the library: the story ends up on the device only.
+ * Rust reads the file where it is (an archive of another shape is written
+ * as the documented one for the time of the send, then removed), runs the
+ * very engine of `sendPackToDevice` — the device is compared with the pack
+ * before anything is written — and keeps nothing on the computer but the
+ * pack's title.
+ *
+ * `archivePath` is the pointer the drop analysis handed back: it is
+ * round-tripped here ONLY. `onProgress` receives the same ticks as
+ * `sendPackToDevice`; the settled outcome is the resolved value.
+ */
+export async function sendArchiveFileToDevice(
+  input: SendArchiveFileToDeviceInput,
+  onProgress?: (progress: SendPackProgress) => void,
+): Promise<SendPackToDeviceOutcome> {
+  if (!isSendArchiveFileToDeviceInput(input)) {
+    throw new TypeError(
+      "send_archive_file_to_device input rejected client-side: deviceIdentifier must be 32 lowercase hex chars and archivePath a non-empty pointer",
+    );
+  }
+  const channel = new Channel<unknown>();
+  if (onProgress) {
+    channel.onmessage = (tick) => {
+      const progress = parseSendPackProgress(tick);
+      if (progress !== null) onProgress(progress);
+    };
+  }
+  let raw: unknown;
+  try {
+    raw = await invoke<unknown>("send_archive_file_to_device", {
+      input,
+      onProgress: channel,
+    });
+  } catch (err) {
+    throw toAppError(err);
+  }
+  if (!isSendPackToDeviceOutcome(raw)) {
+    throw new SendPackToDeviceContractDriftError(
+      raw,
+      "send_archive_file_to_device",
+    );
   }
   return raw;
 }

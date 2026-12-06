@@ -81,9 +81,28 @@ export interface SendPackToDeviceOutcome {
   deviceIdentifier: string | null;
 }
 
+/**
+ * Input of `send_archive_file_to_device`: a pack archive FILE sent to the
+ * device WITHOUT entering the library. `archivePath` is the pointer the
+ * drop analysis handed back — round-tripped here ONLY, never rendered,
+ * persisted or logged; Rust analyzes the archive from zero. The outcome and
+ * the progress ticks are the ones of `send_pack_to_device`.
+ */
+export interface SendArchiveFileToDeviceInput {
+  /** 32 lowercase hex chars — mirrors `compute_device_identifier`. */
+  deviceIdentifier: string;
+  /** The dropped archive's pointer, verbatim. */
+  archivePath: string;
+}
+
 const ALLOWED_INPUT_KEYS: ReadonlySet<string> = new Set([
   "deviceIdentifier",
   "storyId",
+]);
+
+const ALLOWED_ARCHIVE_FILE_INPUT_KEYS: ReadonlySet<string> = new Set([
+  "deviceIdentifier",
+  "archivePath",
 ]);
 
 const ALLOWED_OUTCOME_KEYS: ReadonlySet<string> = new Set([
@@ -123,6 +142,24 @@ export function isSendPackToDeviceInput(
     return false;
   }
   return typeof c.storyId === "string" && CANONICAL_UUID_PATTERN.test(c.storyId);
+}
+
+/** Runtime guard for a [`SendArchiveFileToDeviceInput`] — refused
+ *  client-side BEFORE the round-trip: closed keys, a device identifier of
+ *  the right shape, a pointer that is not empty. */
+export function isSendArchiveFileToDeviceInput(
+  value: unknown,
+): value is SendArchiveFileToDeviceInput {
+  if (typeof value !== "object" || value === null) return false;
+  const c = value as Record<string, unknown>;
+  if (!hasOnlyAllowedKeys(c, ALLOWED_ARCHIVE_FILE_INPUT_KEYS)) return false;
+  if (
+    typeof c.deviceIdentifier !== "string" ||
+    !DEVICE_IDENTIFIER_PATTERN.test(c.deviceIdentifier)
+  ) {
+    return false;
+  }
+  return typeof c.archivePath === "string" && c.archivePath.length > 0;
 }
 
 /** Runtime guard for a [`SendPackToDeviceOutcome`] — closed keys, canonical

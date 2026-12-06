@@ -18,6 +18,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   SendPackToDeviceContractDriftError,
+  sendArchiveFileToDevice,
   sendPackToDevice,
 } from "./device-send";
 
@@ -83,6 +84,65 @@ describe("sendPackToDevice", () => {
   it("throws a drift error on a payload that does not match the contract", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ packUuid: "not-a-uuid" });
     await expect(sendPackToDevice(VALID_INPUT)).rejects.toBeInstanceOf(
+      SendPackToDeviceContractDriftError,
+    );
+  });
+});
+
+describe("sendArchiveFileToDevice", () => {
+  const FILE_INPUT = {
+    deviceIdentifier: "0123456789abcdef0123456789abcdef",
+    archivePath: "/home/moi/Le renard.zip",
+  };
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+  });
+
+  it("hands the pointer to its own command and resolves the validated outcome", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(VALID_OUTCOME);
+    await expect(sendArchiveFileToDevice(FILE_INPUT)).resolves.toEqual(
+      VALID_OUTCOME,
+    );
+    expect(invoke).toHaveBeenCalledWith(
+      "send_archive_file_to_device",
+      expect.objectContaining({ input: FILE_INPUT }),
+    );
+  });
+
+  it("forwards the same ticks as a story send", async () => {
+    vi.mocked(invoke).mockImplementationOnce(async (_cmd, args) => {
+      const channel = (args as { onProgress?: ChannelLike } | undefined)
+        ?.onProgress;
+      channel?.onmessage?.({ percent: 8, phase: "preparing" });
+      channel?.onmessage?.({ percent: 30, phase: "comparing" });
+      channel?.onmessage?.({ percent: 300, phase: "writing" });
+      channel?.onmessage?.(12);
+      return VALID_OUTCOME;
+    });
+    const seen: unknown[] = [];
+    await sendArchiveFileToDevice(FILE_INPUT, (p) => seen.push(p));
+    expect(seen).toEqual([
+      { percent: 8, phase: "preparing" },
+      { percent: 30, phase: "comparing" },
+      { percent: 99, phase: "writing" },
+    ]);
+  });
+
+  it("rejects a malformed input client-side before any round-trip", async () => {
+    await expect(
+      sendArchiveFileToDevice({ deviceIdentifier: "nope", archivePath: "" }),
+    ).rejects.toBeInstanceOf(TypeError);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("names its own command in a drift error", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ packUuid: "not-a-uuid" });
+    await expect(sendArchiveFileToDevice(FILE_INPUT)).rejects.toThrow(
+      /^send_archive_file_to_device returned/,
+    );
+    vi.mocked(invoke).mockResolvedValueOnce({ packUuid: "not-a-uuid" });
+    await expect(sendArchiveFileToDevice(FILE_INPUT)).rejects.toBeInstanceOf(
       SendPackToDeviceContractDriftError,
     );
   });
