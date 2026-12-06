@@ -260,6 +260,10 @@ progress/results visible independently of selection and screen.
 - The bottom bar reserves its measured height so final cards remain reachable;
   it stays centered in the collection, wraps at narrow widths and never covers
   navigation. The × only clears selection, never cancels or dismisses a job.
+- A disabled action of the bar says why on a line under it. A reason SEVERAL
+  actions share — `Opération en cours…` gates the send and the delete alike
+  while a transfer runs — is said ONCE, and each of those actions is
+  described by that one line; distinct reasons keep a line each.
 - The primary local action is `Ajouter à la Lunii` (family-correct for other
   devices), using the existing send gate. With SEVERAL stories selected in
   front of a device that receives packs it becomes `Ajouter {n} histoires à
