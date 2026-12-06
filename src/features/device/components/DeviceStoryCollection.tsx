@@ -574,7 +574,8 @@ export function DeviceStoryCollection({
                   <span aria-hidden="true">+</span>clic (ou{" "}
                   <kbd className="device-story-collection__kbd">Cmd</kbd>
                   <span aria-hidden="true">+</span>clic sur macOS) pour en
-                  sélectionner plusieurs et les importer en une fois.
+                  sélectionner plusieurs et les copier ou les supprimer en une
+                  fois.
                 </p>
               ) : null}
               {onReorder !== undefined ? (
