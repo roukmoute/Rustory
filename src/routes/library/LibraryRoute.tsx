@@ -51,6 +51,12 @@ import { useStoryTransfer } from "../../features/transfer";
 import { CreateFromArchiveSurface } from "../../features/import-export/components/CreateFromArchiveSurface";
 import { CreateFromArchivesSurface } from "../../features/import-export/components/CreateFromArchivesSurface";
 import { DropAnalyzingOverlay } from "../../features/import-export/components/DropAnalyzingOverlay";
+import { SendDroppedArchivesDialog } from "../../features/import-export/components/SendDroppedArchivesDialog";
+import {
+  droppedArchiveOutcomeNote,
+  droppedArchiveUnavailableReason,
+  droppedArchiveSendJobs,
+} from "../../features/device/dropped-archive-jobs";
 import { CreateFromFolderSurface } from "../../features/import-export/components/CreateFromFolderSurface";
 import { CreateFromRssSurface } from "../../features/import-export/components/CreateFromRssSurface";
 import { CreateFromWebSurface } from "../../features/import-export/components/CreateFromWebSurface";
@@ -128,6 +134,18 @@ const OS_OPEN_BUSY_NOTICE =
  */
 const DROP_BUSY_NOTICE =
   "Une opération est déjà en cours dans la bibliothèque. Termine-la, puis dépose à nouveau ton fichier ou ton dossier.";
+
+/**
+ * Frozen calm-limit copy when pack archives are dropped on the device's
+ * screen while an operation runs on the device: the operation is never
+ * interrupted, the intent is discarded, the user drops again afterwards.
+ */
+const DEVICE_DROP_BUSY_NOTICE =
+  "Une opération est déjà en cours sur l'appareil. Attends qu'elle se termine, puis dépose à nouveau tes fichiers.";
+/** Frozen calm-limit copy for a drop that lands while the archives of an
+ *  earlier drop on the device's screen are still being analyzed. */
+const DEVICE_DROP_ANALYZING_NOTICE =
+  "Les archives que tu viens de déposer sont encore en cours d'analyse. Attends la question, puis dépose à nouveau tes fichiers.";
 
 /** Stable empty device selection so an "empty" render keeps referential
  *  identity (no new Set() per render feeding the purge effect's deps). */
@@ -402,17 +420,34 @@ export function LibraryRoute(): React.JSX.Element {
   // archive is analyzed, ONE acceptance creates every story that can be,
   // one after the other. The overview is re-read as each story lands.
   const archiveBatch = useArchiveBatchCreation({ onStoryCreated: invalidate });
+  // Pack archives dropped while the DEVICE's screen is in view are bound
+  // for the device: the same analysis, one archive after the other, then
+  // ONE question — are the stories to be put in the library too? — instead
+  // of the creation review. This machine only analyzes and holds the list
+  // for the question; its own creation is never run (the answer hands the
+  // list to the send).
+  const deviceDrop = useArchiveBatchCreation();
+  // The batch send in view is one of dropped archives (`null`: it is one
+  // of selected stories), and which of its items entered the library —
+  // what its outcome says once it settled.
+  const [droppedBatch, setDroppedBatch] = useState<{
+    added: ReadonlySet<string>;
+  } | null>(null);
+  // Whether an operation runs on the device: written at each render further
+  // down (once it is known), read by the drop reaction, which settles later.
+  const deviceBusyRef = useRef(false);
   // The shareable-archive export of a library story. Strictly read-only on
   // the library: it never invalidates the overview, whatever its outcome.
   const archiveExport = useStoryArchiveExport();
-  // One flag for both archive machines: a batch being analyzed or created
+  // One flag for the archive machines: a batch being analyzed or created
   // is an archive creation in flight like any other, and gates the same
   // entries and the same arriving intents.
   const isCreateFromArchiveBusy =
     archiveCreation.status.kind === "analyzing" ||
     archiveCreation.status.kind === "creating" ||
     archiveBatch.status.kind === "analyzing" ||
-    archiveBatch.status.kind === "creating";
+    archiveBatch.status.kind === "creating" ||
+    deviceDrop.status.kind === "analyzing";
   const archiveCreationStatusKind = archiveCreation.status.kind;
   useEffect(() => {
     if (archiveCreationStatusKind === "created") {
@@ -817,15 +852,26 @@ export function LibraryRoute(): React.JSX.Element {
     setDetailsOpen(false);
     setOperationDetails("transfer");
   };
+  // Start a batch send — of selected stories, or of archives dropped on the
+  // device's screen (`dropped`: its outcome then says what the library
+  // holds of it) — and show its progress with the gesture.
+  const startBatchSend = (
+    deviceIdentifier: string,
+    stories: readonly BulkSendStory[],
+    dropped: boolean,
+  ): void => {
+    // A lingering single-send terminal would read as part of the batch.
+    devicePackSend.dismissStatus();
+    setDroppedBatch(dropped ? { added: new Set() } : null);
+    void devicePackBulkSend.start(deviceIdentifier, stories);
+    showSendProgress(true);
+  };
   const handleSendSelected = (): void => {
     if (deviceMutationInFlight) return;
     if (bulkSendGate !== null) {
       // Several stories: the batch, on the V3 engine only.
       if (bulkSendGate.kind === "ready" && sendableDeviceId) {
-        // A lingering single-send terminal would read as part of the batch.
-        devicePackSend.dismissStatus();
-        void devicePackBulkSend.start(sendableDeviceId, bulkSendGate.stories);
-        showSendProgress(true);
+        startBatchSend(sendableDeviceId, bulkSendGate.stories, false);
       }
       return;
     }
@@ -996,8 +1042,10 @@ export function LibraryRoute(): React.JSX.Element {
     (archiveCreation.origin === "drop" &&
       (archiveCreation.status.kind === "review" ||
         archiveCreation.status.kind === "failed")) ||
-    // A dropped batch under review is a consumed one-shot list too.
-    (archiveBatch.origin === "drop" && archiveBatch.status.kind === "review");
+    // A dropped batch under review is a consumed one-shot list too — and
+    // so is the list the device's question holds.
+    (archiveBatch.origin === "drop" && archiveBatch.status.kind === "review") ||
+    deviceDrop.status.kind === "review";
   const isOsOpenBlockedByLiveFlow =
     storyImport.status.kind === "analyzing" ||
     storyImport.status.kind === "importing" ||
@@ -1054,9 +1102,18 @@ export function LibraryRoute(): React.JSX.Element {
   const analyzeFromDrop = storyImport.analyzeFromDrop;
   const injectDropFolderVerdict = structuredCreation.injectDropVerdict;
   const clearDropFolderReview = structuredCreation.clearDropReview;
+  const startDeviceDrop = deviceDrop.start;
+  const startDeviceDropWithVerdict = deviceDrop.startWithVerdict;
+  const clearDeviceDrop = deviceDrop.clearExternal;
   const handleDropIntent = useCallback(async (): Promise<void> => {
     const outcome = await analyzeFromDrop();
     if (!dropMountedRef.current) return;
+    // Where pack archives are bound was settled by what the user had in
+    // front of them WHEN they dropped — the drop signal froze it — never
+    // by what the screen became while the files were being read. Read
+    // once the verdict is there: a pull serves the NEWEST drop, and the
+    // newest signal carries that drop's answer.
+    const boundForDevice = useDropShell.getState().dropBoundForDevice;
     if (
       outcome.kind !== "none" &&
       currentPathRef.current.startsWith("/welcome")
@@ -1072,6 +1129,36 @@ export function LibraryRoute(): React.JSX.Element {
     }
     // A settled newest gesture replaces a lingering calm limit…
     setDropNotice(null);
+    if (
+      (outcome.kind === "archive" || outcome.kind === "archives") &&
+      boundForDevice
+    ) {
+      // …and pack archives dropped on the DEVICE's screen are bound for
+      // the device: they land in the question (`Ajouter à la Lunii`), not
+      // in a creation review. An operation running on the device declines
+      // them calmly — the intent was consumed, the user drops again.
+      if (deviceBusyRef.current) {
+        setDropNotice(DEVICE_DROP_BUSY_NOTICE);
+        return;
+      }
+      clearDropFolderReview();
+      clearExternalArchiveReview();
+      const taken =
+        outcome.kind === "archive"
+          ? startDeviceDropWithVerdict(outcome.verdict, "drop")
+          : startDeviceDrop(outcome.archives, "drop");
+      if (!taken) setDropNotice(DROP_BUSY_NOTICE);
+      return;
+    }
+    // Anything else lands in the library: a question still shown for an
+    // earlier drop on the device's screen steps aside (the last gesture
+    // wins), and the app goes to the library when the drop was made on the
+    // device's screen — the bootstrap left it there for the device's sake,
+    // the review of a folder or of a story file is the library's.
+    clearDeviceDrop();
+    if (currentPathRef.current.startsWith("/device")) {
+      navigate("/library", { replace: true });
+    }
     if (outcome.kind === "folder") {
       // …and lands in the folder-creation machine (the import machine
       // already stepped aside inside the hook if it showed an earlier
@@ -1127,6 +1214,9 @@ export function LibraryRoute(): React.JSX.Element {
     clearExternalSingleArchiveReview,
     clearExternalArchiveBatch,
     startArchiveBatch,
+    startDeviceDrop,
+    startDeviceDropWithVerdict,
+    clearDeviceDrop,
   ]);
 
   // One-shot pull at mount. The Rust-side one-shot take makes the
@@ -1153,6 +1243,7 @@ export function LibraryRoute(): React.JSX.Element {
     isCreateSubmitting ||
     storyTransfer.state.kind === "transferring";
 
+  const deviceDropAnalyzing = deviceDrop.status.kind === "analyzing";
   useEffect(() => {
     if (!dropSignal) return;
     clearDropSignal();
@@ -1161,11 +1252,21 @@ export function LibraryRoute(): React.JSX.Element {
         // Best-effort: a failed discard leaves a pending intent the next
         // pull will surface — never a broken living flow.
       });
-      setDropNotice(DROP_BUSY_NOTICE);
+      // The busy copy names what is busy: the archives dropped on the
+      // device's screen are not "an operation in the library".
+      setDropNotice(
+        deviceDropAnalyzing ? DEVICE_DROP_ANALYZING_NOTICE : DROP_BUSY_NOTICE,
+      );
       return;
     }
     void handleDropIntent();
-  }, [dropSignal, clearDropSignal, isDropBlockedByLiveFlow, handleDropIntent]);
+  }, [
+    dropSignal,
+    clearDropSignal,
+    isDropBlockedByLiveFlow,
+    deviceDropAnalyzing,
+    handleDropIntent,
+  ]);
 
   const handleImportRetry = (): void => {
     if (storyImport.origin === "osOpen") {
@@ -1638,6 +1739,60 @@ export function LibraryRoute(): React.JSX.Element {
     deviceBulkDelete.status.kind === "deleting";
   const deviceMutationInFlight =
     otherDeviceMutationInFlight || deviceReorder.status.kind === "saving";
+  // A pack archive dropped while the device's screen is in view, in front
+  // of a device that receives packs, is bound for the device. The drop
+  // relay is told: the overlay of a drag in progress says so, and each
+  // drop signal freezes it for the drop it stands for.
+  const dropTargetsDevice =
+    activeSection === "device" && sendableDeviceId !== null;
+  deviceBusyRef.current = deviceMutationInFlight;
+  const setDropDeviceTarget = useDropShell((s) => s.setDeviceTarget);
+  const dropDeviceTarget = !dropTargetsDevice
+    ? null
+    : deviceFamily === "flam"
+      ? "other"
+      : "lunii";
+  useEffect(() => {
+    setDropDeviceTarget(dropDeviceTarget);
+    return () => setDropDeviceTarget(null);
+  }, [setDropDeviceTarget, dropDeviceTarget]);
+
+  // The answer to `Ajouter à la Lunii`: the archives that hold a pack are
+  // sent, one after the other, as a batch — each one first added to the
+  // library, or sent as the file it is. The question steps aside for the
+  // transfer details, which follow the batch like any other.
+  const handleDeviceDropAnswer = (keepInLibrary: boolean): void => {
+    if (deviceDrop.status.kind !== "review") return;
+    if (sendableDeviceId === null || deviceMutationInFlight) return;
+    const jobs = droppedArchiveSendJobs(
+      deviceDrop.status.items,
+      keepInLibrary,
+      (jobId) => {
+        setDroppedBatch((batch) =>
+          batch === null ? batch : { added: new Set(batch.added).add(jobId) },
+        );
+        invalidate();
+      },
+    );
+    deviceDrop.abandon();
+    void discardDropRequest().catch(() => {});
+    if (jobs.length === 0) return;
+    startBatchSend(sendableDeviceId, jobs, true);
+  };
+  // Leaving the question — the cross, a click outside, Escape — sends
+  // nothing: a terminal gesture, which also drops what is left of the
+  // drop channel's intent.
+  const handleDeviceDropAbandon = (): void => {
+    storyImport.invalidateDropSettlements();
+    void discardDropRequest().catch(() => {});
+    deviceDrop.abandon();
+  };
+  // Why the stories of the question cannot be sent right now.
+  const deviceDropUnavailableReason = droppedArchiveUnavailableReason(
+    sendableDeviceId !== null,
+    deviceMutationInFlight,
+  );
+
   // A send that settled as a SUCCESS leaves nothing to decide: closing the
   // window that shows it is the reading of it — no result left waiting, no
   // send held back until a second gesture. A failure keeps its own gestures
@@ -2136,6 +2291,11 @@ export function LibraryRoute(): React.JSX.Element {
               deviceReason={deviceReason}
               onRetryDetection={device.refresh}
               onConsultSupportProfile={openSupportProfile}
+              dropHint={
+                sendableDeviceId !== null
+                  ? deviceDropHint(deviceFamily)
+                  : undefined
+              }
               collectionProps={{
                 state: shownDeviceLibraryState,
                 query: deviceQuery,
@@ -2509,6 +2669,15 @@ export function LibraryRoute(): React.JSX.Element {
                 onDismiss={
                   bulkSendSettledWell ? undefined : devicePackBulkSend.dismiss
                 }
+                note={
+                  droppedBatch !== null &&
+                  devicePackBulkSend.status.kind === "done"
+                    ? droppedArchiveOutcomeNote(
+                        devicePackBulkSend.status.results,
+                        droppedBatch.added,
+                      )
+                    : undefined
+                }
               />
               {!trackedTransferView &&
                 !trackedArchiveView &&
@@ -2706,6 +2875,16 @@ export function LibraryRoute(): React.JSX.Element {
             </Button>
           </div>
         </Dialog>
+      ) : null}
+      {deviceDrop.status.kind === "analyzing" ||
+      deviceDrop.status.kind === "review" ? (
+        <SendDroppedArchivesDialog
+          status={deviceDrop.status}
+          deviceFamily={deviceFamily}
+          unavailableReason={deviceDropUnavailableReason}
+          onAnswer={handleDeviceDropAnswer}
+          onAbandon={handleDeviceDropAbandon}
+        />
       ) : null}
       {confirmDeleteDeviceStories !== null ? (
         <Dialog
@@ -2976,6 +3155,14 @@ export function sendNeedlessReason(
   family: SupportedFamilyDto | null | undefined,
 ): string {
   return `Envoi inutile: déjà à jour ${family === "flam" ? "sur l'appareil" : "sur la Lunii"}`;
+}
+
+/** Said on the device's screen when it receives packs: a pack archive
+ *  dropped there is bound for the device. */
+export function deviceDropHint(
+  family: SupportedFamilyDto | null | undefined,
+): string {
+  return `Dépose une archive d'histoire dans cette fenêtre pour l'ajouter ${family === "flam" ? "à l'appareil" : "à la Lunii"}.`;
 }
 
 /** What the send of ONE story the device already holds — and that nothing

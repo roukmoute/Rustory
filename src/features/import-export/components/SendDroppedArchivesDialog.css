@@ -1,0 +1,56 @@
+/* The question lists the dropped files beside two long answers: the dialog
+   is a little wider than the default one, and never wider than the window. */
+.ds-dialog:has(.send-dropped-archives) {
+  width: min(36rem, calc(100vw - 3rem));
+}
+
+.send-dropped-archives {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+  /* The content takes the dialog's width, whatever a file is named. */
+  min-width: 0;
+}
+
+.send-dropped-archives__summary,
+.send-dropped-archives__help,
+.send-dropped-archives__unavailable {
+  margin: 0;
+}
+
+.send-dropped-archives__question {
+  margin: 0;
+  font-weight: 700;
+}
+
+.send-dropped-archives__help,
+.send-dropped-archives__unavailable {
+  color: var(--color-text-muted, inherit);
+  font-size: 0.9375rem;
+}
+
+/* The list scrolls on its own, shorter than in a creation review: the
+   question and its two answers stay in view under it. */
+.send-dropped-archives .create-from-archives__list {
+  max-height: min(22rem, 35vh);
+}
+
+.send-dropped-archives__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2, 8px);
+}
+
+/* The region that announces why the answers are held back: mounted with the
+   question, never seen. */
+.send-dropped-archives__live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

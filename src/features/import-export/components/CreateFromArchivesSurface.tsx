@@ -36,8 +36,9 @@ function archives(count: number): string {
   return `${count} ${count > 1 ? "archives" : "archive"}`;
 }
 
-/** Whether accepting the batch creates a story from this archive. */
-function isCreatable(item: ArchiveBatchItem): boolean {
+/** Whether accepting the batch creates a story from this archive — which
+ *  is also whether the archive holds a pack a device can be sent. */
+export function isCreatable(item: ArchiveBatchItem): boolean {
   return (
     item.step.kind === "analyzed" &&
     item.step.verdict.creatableSummary !== undefined
@@ -212,7 +213,7 @@ function BatchReview({
 
 /** The archives of the batch, one row each: its name, where it stands, and
  *  what the analysis or the creation said about it. */
-function BatchList({
+export function BatchList({
   items,
   current,
 }: {

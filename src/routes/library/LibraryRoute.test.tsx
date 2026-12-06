@@ -24,6 +24,7 @@ const mockDeleteDevice = vi.fn();
 const mockDeleteDeviceStories = vi.fn();
 const mockReorder = vi.fn();
 const mockSendPack = vi.fn();
+const mockSendArchiveFile = vi.fn();
 /** The progress callback the route handed the last send, so a test can
  *  stream the ticks Rust would. */
 let lastSendProgress:
@@ -234,6 +235,7 @@ vi.mock("../../ipc/commands/device-send", async () => {
       lastSendProgress = onProgress;
       return mockSendPack(input);
     },
+    sendArchiveFileToDevice: (input: unknown) => mockSendArchiveFile(input),
   };
 });
 
@@ -525,6 +527,7 @@ describe("<LibraryRoute />", () => {
     mockDeleteDeviceStories.mockReset();
     mockReorder.mockReset();
     mockSendPack.mockReset();
+    mockSendArchiveFile.mockReset();
     lastSendProgress = undefined;
     // Default: the transfer-preview read folds away (noDevice) so the
     // comparison stays sober unless a test opts into a readable comparison.
@@ -652,7 +655,11 @@ describe("<LibraryRoute />", () => {
       sort: "titre-asc",
     });
     useOsOpenShell.setState({ pendingSignal: false });
-    useDropShell.setState({ hoverActive: false, pendingSignal: false });
+    useDropShell.setState({
+      hoverActive: false,
+      pendingSignal: false,
+      deviceTarget: null,
+    });
     useUpdateShell.setState({ availability: null });
   });
 
@@ -3452,6 +3459,832 @@ describe("<LibraryRoute />", () => {
     ],
   };
 
+  // ----- Pack archives dropped on the device's screen -----
+
+  const packReceivingV3 = {
+    ...supportedV3,
+    supportedOperations: {
+      ...supportedV3.supportedOperations,
+      sendArchive: true,
+    },
+  };
+  const DEVICE_AFTER_FIRST = "11111111111111111111111111111111";
+  const DEVICE_AFTER_SECOND = "22222222222222222222222222222222";
+
+  function fileSent(pack: string, deviceIdentifier: string) {
+    return {
+      packUuid: `abababab-abab-abab-abab-00000000000${pack}`,
+      imageCount: 1,
+      audioCount: 2,
+      alreadyUpToDate: false,
+      deviceIdentifier,
+    };
+  }
+
+  /** The device's screen, in front of a device that receives packs, once
+   *  the screen knows a dropped pack archive is bound for it. */
+  async function openDeviceScreenThatReceivesPacks(): Promise<
+    ReturnType<typeof renderLibrary>
+  > {
+    mockDevice.mockResolvedValue(packReceivingV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    const router = renderLibrary({ initialScreen: "device" });
+    await screen.findByRole("heading", { name: "Sur l'appareil" });
+    await waitFor(() =>
+      expect(useDropShell.getState().deviceTarget).toBe("lunii"),
+    );
+    return router;
+  }
+
+  /** A drop on the window: what the pull will answer, then the signal. */
+  function drop(outcome: unknown): void {
+    mockAnalyzeDrop.mockResolvedValueOnce(outcome);
+    act(() => useDropShell.getState().raiseSignal());
+  }
+
+  it("says on the device's screen that an archive dropped there goes to the Lunii, and tells the drag overlay", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    expect(
+      screen.getByText(
+        "Dépose une archive d'histoire dans cette fenêtre pour l'ajouter à la Lunii.",
+      ),
+    ).toBeInTheDocument();
+    expect(useDropShell.getState().deviceTarget).toBe("lunii");
+  });
+
+  it("promises nothing on the device's screen of a device that receives no pack", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    // A device whose profile closes the pack engine.
+    mockDevice.mockResolvedValue(supportedV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    renderLibrary({ initialScreen: "device" });
+    await screen.findByRole("heading", { name: "Sur l'appareil" });
+    await screen.findByText(/2 histoires/);
+    expect(screen.queryByText(/Dépose une archive/)).not.toBeInTheDocument();
+    expect(useDropShell.getState().deviceTarget).toBeNull();
+  });
+
+  it("tells the drag overlay nothing while the library is in view, whatever device is connected", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    // A device that does receive packs: a drop lands in the library there.
+    mockDevice.mockResolvedValue(packReceivingV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    renderLibrary({ initialScreen: "library" });
+    await screen.findByRole("heading", { name: /ma bibliothèque/i });
+    await waitFor(() => expect(mockDeviceLibrary).toHaveBeenCalled());
+    expect(useDropShell.getState().deviceTarget).toBeNull();
+  });
+
+  it("asks whether SEVERAL archives dropped on the device's screen go to the library too, and sends the FILES when they do not", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    const libraryReads = mockGet.mock.calls.length;
+    mockAnalyzeArchiveAt
+      .mockResolvedValueOnce(batchVerdict("renard.zip", "Le renard"))
+      .mockResolvedValueOnce(batchVerdict("photos.zip", null))
+      .mockResolvedValueOnce(batchVerdict("lune.7z", "La lune"));
+    mockSendArchiveFile
+      .mockResolvedValueOnce(fileSent("a", DEVICE_AFTER_FIRST))
+      .mockResolvedValueOnce(fileSent("b", DEVICE_AFTER_SECOND));
+    drop({
+      kind: "archives",
+      archives: batchEntries("renard.zip", "photos.zip", "lune.7z"),
+    });
+
+    // The question — not a creation review.
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    expect(
+      await within(question).findByText(
+        "2 histoires seront envoyées sur la Lunii. 1 archive ne peut pas être envoyée.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(question).getByText("Les mettre aussi dans ta bibliothèque ?"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", {
+        name: "Création depuis plusieurs archives de pack",
+      }),
+    ).not.toBeInTheDocument();
+    expect(mockSendArchiveFile).not.toHaveBeenCalled();
+
+    await user.click(
+      within(question).getByRole("button", {
+        name: "Non, seulement sur la Lunii",
+      }),
+    );
+
+    // Each FILE is sent as it is, to the device as the one before left it.
+    await waitFor(() => expect(mockSendArchiveFile).toHaveBeenCalledTimes(2));
+    expect(mockSendArchiveFile.mock.calls.map(([input]) => input)).toEqual([
+      {
+        deviceIdentifier: packReceivingV3.deviceIdentifier,
+        archivePath: "/home/user/renard.zip",
+      },
+      {
+        deviceIdentifier: DEVICE_AFTER_FIRST,
+        archivePath: "/home/user/lune.7z",
+      },
+    ]);
+    // Nothing was created in the library, and no library story was sent.
+    expect(mockAcceptArchive).not.toHaveBeenCalled();
+    expect(mockSendPack).not.toHaveBeenCalled();
+    expect(mockGet.mock.calls.length).toBe(libraryReads);
+    // The question gave way to the transfer details, which say so.
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+    const details = await screen.findByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      await within(details).findByText("2 envoyées sur la Lunii"),
+    ).toBeInTheDocument();
+    expect(within(details).getByText("Le renard")).toBeInTheDocument();
+    expect(within(details).getByText("La lune")).toBeInTheDocument();
+    expect(
+      within(details).getByText("Rien n'a été ajouté à ta bibliothèque."),
+    ).toBeInTheDocument();
+    // The answer is terminal for the drop channel.
+    expect(mockDiscardDrop).toHaveBeenCalled();
+  });
+
+  it("adds each dropped story to the library first, then sends it, when they are to be kept", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    const libraryReads = mockGet.mock.calls.length;
+    mockAnalyzeArchiveAt
+      .mockResolvedValueOnce(batchVerdict("renard.zip", "Le renard"))
+      .mockResolvedValueOnce(batchVerdict("lune.7z", "La lune"));
+    mockAcceptArchive
+      .mockResolvedValueOnce({ id: "kept-1", title: "Le renard" })
+      .mockResolvedValueOnce({ id: "kept-2", title: "La lune" });
+    mockSendPack
+      .mockResolvedValueOnce(fileSent("a", DEVICE_AFTER_FIRST))
+      .mockResolvedValueOnce(fileSent("b", DEVICE_AFTER_SECOND));
+    drop({
+      kind: "archives",
+      archives: batchEntries("renard.zip", "lune.7z"),
+    });
+
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    await user.click(
+      await within(question).findByRole("button", {
+        name: "Oui, aussi dans la bibliothèque",
+      }),
+    );
+
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(2));
+    expect(mockAcceptArchive.mock.calls.map(([input]) => input)).toEqual([
+      { archivePath: "/home/user/renard.zip" },
+      { archivePath: "/home/user/lune.7z" },
+    ]);
+    // The stories of the library are sent like any other.
+    expect(mockSendPack.mock.calls.map(([input]) => input)).toEqual([
+      { deviceIdentifier: packReceivingV3.deviceIdentifier, storyId: "kept-1" },
+      { deviceIdentifier: DEVICE_AFTER_FIRST, storyId: "kept-2" },
+    ]);
+    expect(mockSendArchiveFile).not.toHaveBeenCalled();
+    // The library is re-read as the stories land.
+    expect(mockGet.mock.calls.length).toBeGreaterThan(libraryReads);
+    const details = await screen.findByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      await within(details).findByText("2 envoyées sur la Lunii"),
+    ).toBeInTheDocument();
+    expect(
+      within(details).getByText(
+        "2 histoires ont été ajoutées à ta bibliothèque.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("counts in the outcome only the stories that DID enter the library, and says where to send again the one that did not reach the device", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    mockAnalyzeArchiveAt
+      .mockResolvedValueOnce(batchVerdict("renard.zip", "Le renard"))
+      .mockResolvedValueOnce(batchVerdict("lune.7z", "La lune"))
+      .mockResolvedValueOnce(batchVerdict("loup.zip", "Le loup"));
+    // The first enters the library and reaches the device; the second
+    // cannot be created; the third enters the library, its send is refused.
+    mockAcceptArchive
+      .mockResolvedValueOnce({ id: "kept-1", title: "Le renard" })
+      .mockRejectedValueOnce({
+        code: "IMPORT_FAILED",
+        message: "Création impossible : l'archive n'est plus lisible.",
+        userAction: "Vérifie le fichier puis dépose-le à nouveau.",
+        details: null,
+      })
+      .mockResolvedValueOnce({ id: "kept-3", title: "Le loup" });
+    mockSendPack
+      .mockResolvedValueOnce(fileSent("a", DEVICE_AFTER_FIRST))
+      .mockRejectedValueOnce({
+        code: "DEVICE_WRITE_FAILED",
+        message: "Envoi impossible : la Lunii a refusé l'écriture.",
+        userAction: "Vérifie la Lunii puis relance l'envoi.",
+        details: { source: "device", cause: "write" },
+      });
+    drop({
+      kind: "archives",
+      archives: batchEntries("renard.zip", "lune.7z", "loup.zip"),
+    });
+
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    await user.click(
+      await within(question).findByRole("button", {
+        name: "Oui, aussi dans la bibliothèque",
+      }),
+    );
+
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(2));
+    const details = await screen.findByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    // Two of the three entered the library — never "3" because "yes" was
+    // answered —, and one of those two is still to be sent.
+    expect(
+      await within(details).findByText(
+        "2 histoires ont été ajoutées à ta bibliothèque. Relance depuis la bibliothèque l'envoi qui a échoué.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("asks about ONE archive dropped on the device's screen without analyzing it again", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    mockSendArchiveFile.mockResolvedValueOnce(fileSent("a", DEVICE_AFTER_FIRST));
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    expect(
+      within(question).getByText("« Le renard » sera envoyée sur la Lunii."),
+    ).toBeInTheDocument();
+    expect(
+      within(question).getByText("La mettre aussi dans ta bibliothèque ?"),
+    ).toBeInTheDocument();
+    // The drop already analyzed it: no second analysis, no creation review.
+    expect(mockAnalyzeArchiveAt).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("region", {
+        name: /création depuis une archive de pack/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      within(question).getByRole("button", {
+        name: "Non, seulement sur la Lunii",
+      }),
+    );
+    await waitFor(() =>
+      expect(mockSendArchiveFile).toHaveBeenCalledWith({
+        deviceIdentifier: packReceivingV3.deviceIdentifier,
+        archivePath: "/home/user/renard.zip",
+      }),
+    );
+    const details = await screen.findByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      await within(details).findByText("1 envoyée sur la Lunii"),
+    ).toBeInTheDocument();
+  });
+
+  it("sends nothing when the question is left unanswered", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    mockDiscardDrop.mockClear();
+
+    await user.click(
+      within(question).getByRole("button", { name: "Fermer sans rien envoyer" }),
+    );
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+    expect(mockSendArchiveFile).not.toHaveBeenCalled();
+    expect(mockSendPack).not.toHaveBeenCalled();
+    expect(mockAcceptArchive).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("dialog", { name: "Détails du transfert" }),
+    ).not.toBeInTheDocument();
+    // A terminal gesture also clears what is left of the drop channel.
+    expect(mockDiscardDrop).toHaveBeenCalled();
+  });
+
+  it("drops a late settlement once the question was left — nothing reopens", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+
+    // A newer drop lands; its pull hangs while the user leaves the question.
+    let settleLate!: (value: unknown) => void;
+    mockAnalyzeDrop.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          settleLate = resolve;
+        }),
+    );
+    const pulls = mockAnalyzeDrop.mock.calls.length;
+    act(() => useDropShell.getState().raiseSignal());
+    await waitFor(() =>
+      expect(mockAnalyzeDrop.mock.calls.length).toBe(pulls + 1),
+    );
+    await user.click(
+      within(question).getByRole("button", { name: "Fermer sans rien envoyer" }),
+    );
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+
+    // The LATE settlement lands AFTER the terminal gesture: it is dropped —
+    // the question the user just left never comes back.
+    const { kind: _late, ...late } = batchVerdict("lune.zip", "La lune");
+    await act(async () => {
+      settleLate({ kind: "archive", ...late });
+    });
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+    expect(mockSendArchiveFile).not.toHaveBeenCalled();
+  });
+
+  it("holds the answers back, with the reason, when the device goes away while the question is shown", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    expect(
+      within(question).getByRole("button", {
+        name: "Non, seulement sur la Lunii",
+      }),
+    ).toBeEnabled();
+
+    // The Lunii is unplugged. The presence poll runs every 3 s.
+    mockDevice.mockResolvedValue({ kind: "none" });
+    expect(
+      (
+        await within(question).findAllByText(
+          "Aucun appareil ne peut recevoir l'envoi pour l'instant : rebranche le tien pour pouvoir répondre.",
+          undefined,
+          { timeout: 8000 },
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+    const user = userEvent.setup();
+    for (const name of [
+      "Oui, aussi dans la bibliothèque",
+      "Non, seulement sur la Lunii",
+    ]) {
+      const answer = within(question).getByRole("button", { name });
+      expect(answer).toHaveAttribute("aria-disabled", "true");
+      // Held back: answering does nothing.
+      await user.click(answer);
+    }
+    expect(mockSendArchiveFile).not.toHaveBeenCalled();
+    expect(mockAcceptArchive).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).toBeInTheDocument();
+  }, 15000);
+
+  it("lets archives dropped on the device's screen replace a review an earlier drop left displayed", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(packReceivingV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    // A folder dropped earlier: its review is displayed.
+    mockAnalyzeDrop.mockResolvedValueOnce(DROP_FOLDER_VERDICT);
+    const router = renderLibrary({ initialScreen: "library" });
+    await screen.findByRole("region", { name: "Création depuis un dossier" });
+    await act(async () => {
+      await router.navigate("/device");
+    });
+    await waitFor(() =>
+      expect(useDropShell.getState().deviceTarget).toBe("lunii"),
+    );
+
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    await screen.findByRole("dialog", { name: "Ajouter à la Lunii" });
+    // The drop channel shows its newest settlement alone.
+    expect(
+      screen.queryByRole("region", { name: "Création depuis un dossier" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("lets a folder dropped while the question is shown take its place", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    await screen.findByRole("dialog", { name: "Ajouter à la Lunii" });
+
+    drop(DROP_FOLDER_VERDICT);
+    await screen.findByRole("region", { name: "Création depuis un dossier" });
+    // The last gesture wins: the question steps aside, nothing was sent.
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+    expect(mockSendArchiveFile).not.toHaveBeenCalled();
+    expect(mockSendPack).not.toHaveBeenCalled();
+  });
+
+  it("declines a drop that lands while archives dropped on the device's screen are being analyzed", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    // The analysis of the batch hangs.
+    mockAnalyzeArchiveAt.mockImplementation(() => new Promise(() => {}));
+    drop({
+      kind: "archives",
+      archives: batchEntries("renard.zip", "lune.7z"),
+    });
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    await within(question).findByText("Analyse des archives… 0 / 2");
+    mockDiscardDrop.mockClear();
+    const pulls = mockAnalyzeDrop.mock.calls.length;
+
+    act(() => useDropShell.getState().raiseSignal());
+    // Declined calmly, in words that name what is busy — not "an operation
+    // in the library": the intent is discarded, never pulled, and the
+    // analysis in progress is left alone.
+    expect(
+      (
+        await screen.findAllByText(
+          "Les archives que tu viens de déposer sont encore en cours d'analyse. Attends la question, puis dépose à nouveau tes fichiers.",
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(screen.queryByText(DROP_BUSY_COPY)).not.toBeInTheDocument();
+    await waitFor(() => expect(mockDiscardDrop).toHaveBeenCalledTimes(1));
+    expect(mockAnalyzeDrop.mock.calls.length).toBe(pulls);
+    expect(
+      within(question).getByText("Analyse des archives… 0 / 2"),
+    ).toBeInTheDocument();
+  });
+
+  it("declines an OS-open intent while the question is shown (cross-channel gate, os-open side)", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    await screen.findByRole("dialog", { name: "Ajouter à la Lunii" });
+    const pullsSoFar = mockAnalyzeOsOpen.mock.calls.length;
+    mockDiscardOsOpen.mockClear();
+
+    act(() => {
+      useOsOpenShell.getState().raise();
+    });
+    // The question holds a consumed one-shot verdict: it is never silently
+    // replaced by a file opened from the system.
+    expect(
+      (await screen.findAllByText(OS_OPEN_BUSY_COPY)).length,
+    ).toBeGreaterThan(0);
+    await waitFor(() => expect(mockDiscardOsOpen).toHaveBeenCalledTimes(1));
+    expect(mockAnalyzeOsOpen).toHaveBeenCalledTimes(pullsSoFar);
+    expect(
+      screen.getByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the batch of dropped archives alone, without the report of an earlier single send", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue(packReceivingV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    mockStoryValidation.mockResolvedValue(presumedTransferableValidation);
+    // ONE story of the library is sent, and the device refuses it: the
+    // report of that send stays until it is dismissed.
+    mockSendPack.mockRejectedValueOnce({
+      code: "DEVICE_WRITE_FAILED",
+      message: "Envoi impossible : la Lunii a refusé l'écriture.",
+      userAction: "Vérifie la Lunii puis relance l'envoi.",
+      details: { source: "device_write" },
+    });
+    const router = renderLibrary();
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const panel = openDetails();
+    const send = within(panel).getByRole("button", {
+      name: /envoyer vers la lunii/i,
+    });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(1));
+    await screen.findAllByText(
+      "Envoi impossible : la Lunii a refusé l'écriture.",
+    );
+    closeDetails();
+
+    // Then an archive is dropped on the device's screen.
+    await act(async () => {
+      await router.navigate("/device");
+    });
+    await waitFor(() =>
+      expect(useDropShell.getState().deviceTarget).toBe("lunii"),
+    );
+    mockSendArchiveFile.mockResolvedValueOnce(fileSent("a", DEVICE_AFTER_FIRST));
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    await user.click(
+      within(question).getByRole("button", {
+        name: "Non, seulement sur la Lunii",
+      }),
+    );
+    const details = await screen.findByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    await within(details).findByText("1 envoyée sur la Lunii");
+    // The earlier send's refusal would read as part of this batch: it went
+    // with the gesture that started the batch.
+    expect(
+      within(details).queryByText(
+        "Envoi impossible : la Lunii a refusé l'écriture.",
+      ),
+    ).not.toBeInTheDocument();
+    expect(
+      within(details).queryByRole("button", { name: "Réessayer" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the creation review for archives dropped in the LIBRARY, device connected or not", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(packReceivingV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    renderLibrary({ initialScreen: "library" });
+    await screen.findByRole("heading", { name: /ma bibliothèque/i });
+    await waitFor(() => expect(mockDeviceLibrary).toHaveBeenCalled());
+    mockAnalyzeArchiveAt
+      .mockResolvedValueOnce(batchVerdict("renard.zip", "Le renard"))
+      .mockResolvedValueOnce(batchVerdict("lune.7z", "La lune"));
+    drop({
+      kind: "archives",
+      archives: batchEntries("renard.zip", "lune.7z"),
+    });
+
+    const surface = await screen.findByRole("region", {
+      name: "Création depuis plusieurs archives de pack",
+    });
+    expect(
+      await within(surface).findByRole("button", {
+        name: "Créer les 2 histoires",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the creation review on the device's screen of a device that receives no pack", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(supportedV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    renderLibrary({ initialScreen: "device" });
+    await screen.findByRole("heading", { name: "Sur l'appareil" });
+    await screen.findByText(/2 histoires/);
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+
+    expect(
+      await screen.findByRole("region", {
+        name: /création depuis une archive de pack/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("declines archives dropped on the device's screen while an operation runs on the device", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    await openDeviceScreenThatReceivesPacks();
+    // A first drop, answered: its send is held in flight.
+    mockSendArchiveFile.mockImplementation(() => new Promise(() => {}));
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    const question = await screen.findByRole("dialog", {
+      name: "Ajouter à la Lunii",
+    });
+    await user.click(
+      within(question).getByRole("button", {
+        name: "Non, seulement sur la Lunii",
+      }),
+    );
+    await waitFor(() => expect(mockSendArchiveFile).toHaveBeenCalledTimes(1));
+
+    // A second drop meanwhile: declined calmly, never queued, never asked.
+    const { kind: _other, ...second } = batchVerdict("lune.zip", "La lune");
+    drop({ kind: "archive", ...second });
+    // Said in the drop channel's status region, and shown beside it.
+    expect(
+      (
+        await screen.findAllByText(
+          "Une opération est déjà en cours sur l'appareil. Attends qu'elle se termine, puis dépose à nouveau tes fichiers.",
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+    expect(mockSendArchiveFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes a folder dropped on the device's screen to the library and its own review", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    const router = await openDeviceScreenThatReceivesPacks();
+    drop(DROP_FOLDER_VERDICT);
+    expect(
+      await screen.findByRole("region", {
+        name: /création depuis un dossier/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+    // The drop signal left the app on the device's screen for the device's
+    // sake: a folder is the library's, and the app follows it there.
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe("/library"),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("link", { name: "Ma bibliothèque" }),
+      ).toHaveAttribute("aria-current", "page"),
+    );
+  });
+
+  it("keeps the device's screen in view when pack archives are dropped on it", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    const router = await openDeviceScreenThatReceivesPacks();
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    drop({ kind: "archive", ...verdict });
+    await screen.findByRole("dialog", { name: "Ajouter à la Lunii" });
+    expect(router.state.location.pathname).toBe("/device");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Sur l'appareil" }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the device's screen in view when several elements that are not a batch of archives are dropped on it", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    const router = await openDeviceScreenThatReceivesPacks();
+    drop({
+      kind: "multipleItems",
+      message: "Dépose un seul élément à la fois.",
+    });
+    expect(
+      (await screen.findAllByText("Dépose un seul élément à la fois.")).length,
+    ).toBeGreaterThan(0);
+    expect(router.state.location.pathname).toBe("/device");
+  });
+
+  it("binds dropped archives for the device by the screen in view WHEN they are dropped, whatever the screen becomes while they are read", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    const router = await openDeviceScreenThatReceivesPacks();
+    let settle!: (outcome: unknown) => void;
+    mockAnalyzeDrop.mockReturnValueOnce(
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    );
+    act(() => useDropShell.getState().raiseSignal());
+    await waitFor(() => expect(mockAnalyzeDrop).toHaveBeenCalled());
+    // The files are still being read when the library comes into view.
+    await act(async () => {
+      await router.navigate("/library");
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("link", { name: "Ma bibliothèque" }),
+      ).toHaveAttribute("aria-current", "page"),
+    );
+    expect(useDropShell.getState().deviceTarget).toBeNull();
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    await act(async () => {
+      settle({ kind: "archive", ...verdict });
+    });
+    // Dropped in front of the device: the question, not a creation review.
+    expect(
+      await screen.findByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).toBeInTheDocument();
+  });
+
+  it("serves the NEWEST of two overlapping drops with the screen IT was made on", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(packReceivingV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    const router = renderLibrary({ initialScreen: "library" });
+    await waitFor(() => expect(mockDeviceLibrary).toHaveBeenCalled());
+    const pulls = mockAnalyzeDrop.mock.calls.length;
+
+    // A first drop, on the library: its pull hangs.
+    let settleFirst!: (outcome: unknown) => void;
+    mockAnalyzeDrop.mockReturnValueOnce(
+      new Promise((resolve) => {
+        settleFirst = resolve;
+      }),
+    );
+    act(() => useDropShell.getState().raiseSignal());
+    await waitFor(() =>
+      expect(mockAnalyzeDrop.mock.calls.length).toBe(pulls + 1),
+    );
+
+    // The device's screen comes into view and a second drop is made there.
+    await act(async () => {
+      await router.navigate("/device");
+    });
+    await waitFor(() =>
+      expect(useDropShell.getState().deviceTarget).toBe("lunii"),
+    );
+    act(() => useDropShell.getState().raiseSignal());
+
+    // Rust serves the NEWEST drop to the pull in flight; the pull the
+    // second signal queued then finds nothing left.
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    await act(async () => {
+      settleFirst({ kind: "archive", ...verdict });
+    });
+    // That archive was dropped in front of the device: the question.
+    expect(
+      await screen.findByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/device");
+  });
+
+  it("lands archives dropped on the library in its creation review even when the device's screen comes into view while they are read", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(packReceivingV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    const router = renderLibrary({ initialScreen: "library" });
+    await screen.findByRole("heading", { level: 1, name: /ma bibliothèque/i });
+    await waitFor(() => expect(mockDeviceLibrary).toHaveBeenCalled());
+    const pulls = mockAnalyzeDrop.mock.calls.length;
+    let settle!: (outcome: unknown) => void;
+    mockAnalyzeDrop.mockReturnValueOnce(
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    );
+    act(() => useDropShell.getState().raiseSignal());
+    await waitFor(() =>
+      expect(mockAnalyzeDrop.mock.calls.length).toBe(pulls + 1),
+    );
+    await act(async () => {
+      await router.navigate("/device");
+    });
+    await waitFor(() =>
+      expect(useDropShell.getState().deviceTarget).toBe("lunii"),
+    );
+    const { kind: _kind, ...verdict } = batchVerdict("renard.zip", "Le renard");
+    await act(async () => {
+      settle({ kind: "archive", ...verdict });
+    });
+    // Dropped in front of the library: its review, and the app goes back
+    // to the screen that shows it.
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe("/library"),
+    );
+    expect(
+      screen.queryByRole("dialog", { name: "Ajouter à la Lunii" }),
+    ).not.toBeInTheDocument();
+  });
+
   it.each(["library", "device"] as const)(
     "opens /%s directly with only the matching collection and navigation entry active",
     async (initialScreen) => {
@@ -5741,6 +6574,11 @@ describe("<LibraryRoute />", () => {
     expect(within(details).getByText("Le soleil")).toBeInTheDocument();
     expect(within(details).getByText("La lune")).toBeInTheDocument();
     expect(within(details).queryByText("La mer")).not.toBeInTheDocument();
+    // Stories of the library, sent as such: nothing is said about what the
+    // library holds — that sentence belongs to dropped archives.
+    expect(
+      within(details).queryByText(/ta bibliothèque\./),
+    ).not.toBeInTheDocument();
 
     // Nothing failed: the batch carries no close button of its own, and
     // closing the window is the reading of it — no result left waiting.

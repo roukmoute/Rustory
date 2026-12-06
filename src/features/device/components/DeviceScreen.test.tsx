@@ -74,6 +74,29 @@ describe("DeviceScreen", () => {
     expect(screen.getByText("Lunii V3")).toBeInTheDocument();
   });
 
+  it("says under its title that an archive dropped there goes to the device, when it does", () => {
+    const hint =
+      "Dépose une archive d'histoire dans cette fenêtre pour l'ajouter à la Lunii.";
+    const { unmount } = render(
+      <DeviceScreen
+        {...props({
+          deviceState: "idle",
+          collectionProps: readyCollection(),
+          dropHint: hint,
+        })}
+      />,
+    );
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    unmount();
+    // A device that receives no pack: nothing is promised.
+    render(
+      <DeviceScreen
+        {...props({ deviceState: "idle", collectionProps: readyCollection() })}
+      />,
+    );
+    expect(screen.queryByText(/Dépose une archive/)).not.toBeInTheDocument();
+  });
+
   it("distinguishes an absent device from a readable empty library", () => {
     const initial = props();
     const { rerender } = render(<DeviceScreen {...initial} />);

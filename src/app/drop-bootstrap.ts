@@ -12,6 +12,13 @@
  * bypass). `replace` keeps the history sane: a system-driven redirection
  * must never trap the back button behind a stacked entry.
  *
+ * ONE drop stays where it was made: while the device's screen is in view
+ * with a device that receives packs (`deviceTarget` on the relay), the
+ * dropped files are bound for that device (`dropBoundForDevice`, frozen
+ * by the signal) and the user keeps it in front of them. The library
+ * route then takes the app to `/library` itself when what was dropped
+ * turns out to belong there (a folder, a story file).
+ *
  * The signals carry NO data — the library route consumes the relay and
  * pulls the verdict through `analyzeDropRequest` (see the Drop Intent
  * Contract in `docs/architecture/ui-states.md`).
@@ -63,6 +70,9 @@ export function bootstrapDropSignals(
       // platform — the overlay also closes on the intent signal.
       useDropShell.getState().clearHover();
       useDropShell.getState().raiseSignal();
+      // A drop made in front of a device that receives packs stays there
+      // (the signal froze where this drop is bound as it was raised).
+      if (useDropShell.getState().dropBoundForDevice) return;
       void appRouter.navigate("/library", { replace: true });
     },
     () => {

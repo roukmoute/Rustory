@@ -28,7 +28,12 @@ describe("bootstrapDropSignals", () => {
       .mockReset()
       .mockReturnValue(() => {});
     vi.mocked(router.navigate).mockReset();
-    useDropShell.setState({ hoverActive: false, pendingSignal: false });
+    useDropShell.setState({
+      hoverActive: false,
+      pendingSignal: false,
+      deviceTarget: null,
+      dropBoundForDevice: false,
+    });
   });
 
   it("subscribes the three signals once and returns a combined unsubscribe", () => {
@@ -87,6 +92,34 @@ describe("bootstrapDropSignals", () => {
     expect(useDropShell.getState().pendingSignal).toBe(true);
     // `replace` keeps the back button sane — a system-driven redirection
     // never stacks a history entry.
+    expect(router.navigate).toHaveBeenCalledWith("/library", {
+      replace: true,
+    });
+  });
+
+  it("leaves the app on the device's screen when the drop is bound for the device", () => {
+    let requestedHandler: (() => void) | undefined;
+    vi.mocked(subscribeDropRequested).mockImplementationOnce((handler) => {
+      requestedHandler = handler;
+      return () => {};
+    });
+    bootstrapDropSignals();
+    useDropShell.setState({ hoverActive: true, deviceTarget: "lunii" });
+
+    requestedHandler?.();
+    // The overlay closes and the relay is raised as for any drop…
+    expect(useDropShell.getState().hoverActive).toBe(false);
+    expect(useDropShell.getState().pendingSignal).toBe(true);
+    // …but the user keeps the device in front of them.
+    expect(router.navigate).not.toHaveBeenCalled();
+    // The signal froze where this drop is bound, for the route to read.
+    expect(useDropShell.getState().dropBoundForDevice).toBe(true);
+
+    // The next drop, made once the device's screen is gone, is the
+    // library's again — and the app goes there.
+    useDropShell.setState({ deviceTarget: null });
+    requestedHandler?.();
+    expect(useDropShell.getState().dropBoundForDevice).toBe(false);
     expect(router.navigate).toHaveBeenCalledWith("/library", {
       replace: true,
     });

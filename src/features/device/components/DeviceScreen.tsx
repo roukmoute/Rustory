@@ -19,6 +19,9 @@ export interface DeviceScreenProps {
   onConsultSupportProfile: () => void;
   /** Keep inventory, selection and device actions owned by the route. */
   collectionProps: DeviceStoryCollectionProps;
+  /** Said under the title when a pack archive dropped on this screen is
+   *  bound for the device: the gesture has no button to find it by. */
+  dropHint?: string;
 }
 
 function unavailableTitle(state: LuniiDeviceState): string {
@@ -67,6 +70,7 @@ export function DeviceScreen({
   onRetryDetection,
   onConsultSupportProfile,
   collectionProps,
+  dropHint,
 }: DeviceScreenProps): React.JSX.Element {
   const titleId = useId();
   const statusId = useId();
@@ -85,6 +89,9 @@ export function DeviceScreen({
           <h1 id={titleId} className="device-screen__title">
             Sur l'appareil
           </h1>
+          {dropHint ? (
+            <p className="device-screen__drop-hint">{dropHint}</p>
+          ) : null}
         </div>
         <Button
           variant="secondary"

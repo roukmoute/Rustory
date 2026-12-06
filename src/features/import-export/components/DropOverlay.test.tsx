@@ -6,7 +6,11 @@ import { DropOverlay } from "./DropOverlay";
 
 describe("<DropOverlay />", () => {
   beforeEach(() => {
-    useDropShell.setState({ hoverActive: false, pendingSignal: false });
+    useDropShell.setState({
+      hoverActive: false,
+      pendingSignal: false,
+      deviceTarget: null,
+    });
   });
 
   it("renders nothing while no drag hovers the window", () => {
@@ -17,6 +21,23 @@ describe("<DropOverlay />", () => {
   it("renders the frozen copy verbatim while a drag hovers", () => {
     useDropShell.setState({ hoverActive: true });
     const { container } = render(<DropOverlay />);
+    expect(container.textContent).toBe(
+      "Dépose ton fichier ou ton dossier pour l'analyser",
+    );
+  });
+
+  it("says a pack archive is bound for the device while its screen is in view", () => {
+    useDropShell.setState({ hoverActive: true, deviceTarget: "lunii" });
+    const { container } = render(<DropOverlay />);
+    expect(container.textContent).toBe(
+      "Dépose tes archives d'histoires pour les ajouter à la Lunii",
+    );
+    act(() => useDropShell.getState().setDeviceTarget("other"));
+    expect(container.textContent).toBe(
+      "Dépose tes archives d'histoires pour les ajouter à l'appareil",
+    );
+    // Back in the library: the drop is analyzed there again.
+    act(() => useDropShell.getState().setDeviceTarget(null));
     expect(container.textContent).toBe(
       "Dépose ton fichier ou ton dossier pour l'analyser",
     );
