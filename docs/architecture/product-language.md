@@ -759,6 +759,8 @@ flow's defensive rendering, but only the RSS flow ever emits it.
   with no catalogue action in this dialog.
 - `Voir le transfert` opens the operation's details independently of the current
   selection; a running or completed operation never disappears on deselection.
+  A send opens `Détails du transfert` itself, with the gesture that starts it;
+  `Voir le transfert` reopens them.
 - A dialog's cross is named for what it closes: `Fermer les détails` on
   `Détails de la sélection`, `Détails du transfert` and `Détails de la copie`,
   `Fermer la fenêtre` on any other dialog. The name is the cross's tooltip and

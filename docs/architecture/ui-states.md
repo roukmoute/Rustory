@@ -257,6 +257,14 @@ progress/results visible independently of selection and screen.
   and ended outside the dialog, so a text selection dragged past its edge
   closes nothing. With two dialogs stacked (a device deletion confirmed above
   the details), a click outside leaves only the one on top.
+- A send shows its progress with the gesture that starts it: `Détails du
+  transfert` opens at once when a story is sent from the selection bar, and
+  for a batch wherever it starts. A single story sent from `Détails de la
+  sélection` stays followed there, where its transfer already shows; a batch
+  started from them replaces them with `Détails du transfert`, never stacked.
+  Closing the transfer details stops nothing: the operation notice and `Voir
+  le transfert` stay. A gesture that starts no send opens nothing, and so does
+  a selection.
 - Switching between `/library`, `/drafts` and `/device` keeps their shared route controller
   and operation hooks mounted. It preserves both independent selections and
   their existing pruning rules; browser Back/Forward restores the matching screen.
@@ -305,7 +313,9 @@ progress/results visible independently of selection and screen.
 Historical contracts below retain their state machines and capability gates.
 References to a "right column" or "decision panel" now mean the explicitly
 opened details dialog; operation progress also has a persistent collection
-notice. They never authorize opening a panel/modal automatically on selection.
+notice. They never authorize opening a panel/modal automatically on selection;
+the one dialog that opens without being asked for is the transfer details, with
+the send that starts the transfer (see the layout rules above).
 
 ## Device Detection Contract
 
@@ -916,8 +926,9 @@ stamped with a pipeline version.
 
 **Long-running, non-blocking (AC2).** While preparation runs, the **library stays
 usable** (navigation, search, selection, sort): the preparation lives in the
-explicitly opened details dialog and the persistent operation notice; never an automatic modal, never a
-tunnel, never a toast. Progress is **honest**: the current phase is always named;
+details dialog and the persistent operation notice; never a tunnel, never a
+toast. The transfer details a send opens close like any dialog, and the
+transfer goes on behind the library. Progress is **honest**: the current phase is always named;
 a percentage appears ONLY when it is reliable, otherwise the named-phase state
 stands on its own (no fake percentage). At minimum the `preparing` and `preflight`
 states, and the still-blocking or ready elements, are shown.
@@ -1060,7 +1071,7 @@ clicked): it is the order the new stories take on the device.
 | Moment | What the user meets |
 | --- | --- |
 | Before the click | The label names the count. Under the bar, only when it applies: `{k} déjà sur la Lunii, elles seront remplacées` (the update-without-a-modal rule above, said for a batch) and `{m} ne peuvent pas être envoyées` (selected stories that cannot become a pack are left out — their own reason stays on their card). No story sendable: the action is disabled with `Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée`. A device that takes one story at a time (writable V1/V2): disabled with `Envoi indisponible: sélection multiple`. No device: the device's own reason. The `Détails de la sélection` dialog shows the SAME gate: its send CTA starts the batch, or carries the batch's reason — never a `sélection multiple` beside a bar that offers to send them all. |
-| While it runs | The operation notice reads `Envoi en cours… {done} / {total}`; `Voir le transfert` opens `Détails du transfert`, which shows the batch's bar, the story in progress with its percent, and `Arrêter après cette histoire` — the send in flight is NEVER interrupted, the next stories are simply not started. Every other device action is gated like during a single send. |
+| While it runs | `Détails du transfert` opens with the gesture that starts the batch. The operation notice reads `Envoi en cours… {done} / {total}`; `Voir le transfert` reopens `Détails du transfert`, which shows the batch's bar, the story in progress with its percent, and `Arrêter après cette histoire` — the send in flight is NEVER interrupted, the next stories are simply not started. Every other device action is gated like during a single send. |
 | When it settled | `Résultat du transfert disponible`; the details show ONE line — `{n} envoyées sur la Lunii`, followed by `, {m} en échec` and `, {k} non envoyées` when they apply — then each story with `envoyée`, `échec` (and the refusal Rust worded, verbatim) or `non envoyée`. `Fermer le compte rendu de transfert` dismisses it. The device and its inventory are re-read ONCE, when the batch settled; the `Sur la Lunii` stamps follow. |
 
 One story's own refusal (no audio, a media that cannot be converted, not
