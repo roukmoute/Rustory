@@ -761,6 +761,17 @@ flow's defensive rendering, but only the RSS flow ever emits it.
   selection; a running or completed operation never disappears on deselection.
   A send opens `Détails du transfert` itself, with the gesture that starts it;
   `Voir le transfert` reopens them.
+- On the device screen the selection bar's delete action reads `Supprimer de
+  l'appareil` for one story and `Supprimer {n} histoires de l'appareil` for
+  several; the confirmation takes the same words with a question mark, and
+  lists the stories. The outcome reads `{n} histoires supprimées de
+  l'appareil` (singular: `1 histoire supprimée de l'appareil`; none: `Aucune
+  histoire supprimée de l'appareil`), then `, {k} déjà absentes` and `, {m} non
+  supprimées` when they apply; the stories still there follow `Reste sur
+  l'appareil :` / `Restent sur l'appareil :`. The last story of a device is
+  kept with `Suppression impossible: c'est la dernière histoire de
+  l'appareil.` and `Ajoute une autre histoire à l'appareil avant de supprimer
+  celle-ci.` — always `de l'appareil`, whatever the family.
 - A dialog's cross is named for what it closes: `Fermer les détails` on
   `Détails de la sélection`, `Détails du transfert` and `Détails de la copie`,
   `Fermer la fenêtre` on any other dialog. The name is the cross's tooltip and

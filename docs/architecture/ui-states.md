@@ -521,6 +521,36 @@ requested device), or the `capability_gate` refusal for a profile whose
 reorder is closed. An order identical to the device's is answered
 `changed = false` and writes nothing.
 
+### Deleting from the device
+
+`Supprimer de l'appareil` is offered on any supported profile whose
+`deleteStory` capability is `true`. It is never one click: a route-owned
+confirmation names what will be removed and says that the local library is
+not touched. The confirmation belongs to the device it was opened on — a
+device swapped in behind it disables its answer.
+
+| Selection | Entry points | Confirmation | Command |
+| --- | --- | --- | --- |
+| one story | the selection bar's delete action; `Supprimer de l'appareil` in the inspector | `Supprimer de l'appareil ?`, naming the story | `delete_device_story` |
+| several stories | the selection bar's delete action, named `Supprimer {n} histoires de l'appareil` | `Supprimer {n} histoires de l'appareil ?`, listing every story (an unrecognized one as `Histoire non reconnue, identifiant <shortId>`), ONE answer for the whole selection | `delete_device_stories`, ONE command carrying the selection in the device's order |
+
+A batch is never a loop of single deletes: the device's identifier follows
+its pack index, so Rust detects and gates the device once and deletes pack
+after pack (see
+[device-support-profile.md#Deleting stories from the device](./device-support-profile.md)).
+
+| Batch state | Device screen rendering | Notes |
+| --- | --- | --- |
+| deleting | one bar, `Suppression de l'appareil en cours… {done} / {total}` | Every device action is gated (`Opération en cours…`), like during a single delete. |
+| done | one line: `{n} histoires supprimées de l'appareil` (`1 histoire supprimée…`, `Aucune histoire supprimée…`), followed by `, {k} déjà absentes` and `, {m} non supprimées` when they apply; `Fermer le compte rendu de suppression` | The device is re-detected and its inventory re-read ONCE, so the deleted entries disappear. |
+| done, stopped | the same line, then the refusal in Rust's words (`message` + `userAction`) and the stories still on the device under `Reste sur l'appareil :` / `Restent sur l'appareil :` | What was deleted before the stop stays deleted; the device is re-read all the same. |
+| failed | `role="alert"`: `Suppression impossible` + the refusal's `message` + `userAction`, with `Fermer l'erreur de suppression` | Refused before anything was deleted (device changed, profile that may not delete); the selection is kept. |
+
+The only story a device lists is never deleted (`last_story`): selecting
+every story of a device deletes all but the last of the selection, and the
+report says why the last one stays. A `Masquée` story is deleted like any
+other, from the index that lists it.
+
 Error payloads under the read carry a stable `details.source`:
 
 - `fs_read` — index-file read failure. `details.kind` ∈ `permission_denied`, `not_found`, `timeout`, `interrupted`, `other` (a mid-read unplug typically surfaces as `not_found`).

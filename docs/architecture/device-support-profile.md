@@ -769,6 +769,31 @@ is a bug.
 A line in the matrix that has no test is a bug — the test enforces
 that the gate behavior matches the published policy.
 
+## Deleting stories from the device
+
+`DeleteStory` authorizes ONE kind of device mutation: delisting a pack from
+the device's index and removing its content folder. It is `true` for every
+Lunii cohort and `false` for FLAM Gen1. One story (`delete_device_story`) and
+several in one gesture (`delete_device_stories`) follow the same contract
+(`application::device::delete`):
+
+| Step | Rule |
+| --- | --- |
+| Input | the device identifier + one canonical pack UUID, or a list of them (distinct, 1 ≤ n ≤ 4096) in the order they are deleted; validated client-side and again at the command boundary |
+| Authority | ONE live re-scan must resolve to the requested device (`device_changed` otherwise), then the `DeleteStory` gate runs BEFORE any byte is touched. A batch is one engagement: the device's identifier follows its pack index, so a batch driven as one command per pack would have to re-detect the device between two deletions |
+| Per pack | INDEX FIRST (the pack is delisted by an atomic index rewrite: temp file → fsync → rename), CONTENT SECOND (its `.content/<short id>` folder is removed, no-follow), under the mount write lock. An interruption can only orphan content, never leave an index entry pointing at deleted content |
+| Hidden packs | a pack the wheel index (`.pi`) does not list is looked up among the packs another tool masked (`.pi.hidden`) and deleted from there the same way; the wheel index stays byte-identical. A hidden index that is absent or unreadable lists nothing |
+| Already absent | a pack listed in neither index is an idempotent no-op (`wasPresent = false`; `notPresent` in a batch), never an error |
+| Last story | the ONLY pack `.pi` lists is never deleted: `last_story` (`Suppression impossible: c'est la dernière histoire de l'appareil.` → `Ajoute une autre histoire à l'appareil avant de supprimer celle-ci.`), ZERO byte written. A volume is recognized as a device by the packs its `.pi` lists (see "Detection Strategy"): emptied, it would read as a volume whose markers are incomplete and could no longer be added to. The hidden index may be emptied — no device is recognized by it |
+| Batch stop | a pack the device refuses (`delete_rejected`) or the last story STOPS the batch. The outcome lists every requested pack as `deleted`, `notPresent`, `failed` (the one it stopped on) or `notAttempted`, with the refusal. The packs already deleted stay deleted, which is why a stop is part of the outcome and not a rejection |
+| Outcome | single: `{ packUuid, wasPresent }` + a `DeviceStoryDeleted` diagnostics event; batch: `{ results, failure }` + `DeviceStoriesDeleted` (`family`, `firmware_cohort`, `requested`, `deleted`, `not_present`, `stopped`, `elapsed_ms` — counts only, never a pack identifier). A refusal before the first write logs `DeviceStoryDeleteFailed { source, elapsed_ms }` |
+| Progress | a batch streams how many packs are settled over a channel — a signal only; the settled outcome is the returned value |
+| Budget | 60 s for the re-scan (`DELETE_DEVICE_STORY_BUDGET`), same timeout discipline as the other device writes |
+
+The local library is never touched: deleting a story from the device is
+independent of any local copy (see
+[ui-states.md#Deleting from the device](./ui-states.md)).
+
 ## Reordering the wheel order
 
 `ReorderStories` is the seventh operation of the capability matrix: it
