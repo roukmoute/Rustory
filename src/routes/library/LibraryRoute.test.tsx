@@ -410,6 +410,16 @@ function closeDetails() {
     );
 }
 
+/** Close the transfer details a send opened with the gesture that started
+ *  it (the bar's send, or a batch). */
+function closeTransferDetails() {
+  fireEvent.click(
+    within(
+      screen.getByRole("dialog", { name: "Détails du transfert" }),
+    ).getByRole("button", { name: "Fermer les détails" }),
+  );
+}
+
 /** happy-dom lays nothing out: a test that clicks "outside" or "inside" a
  *  dialog first hands it the box it would occupy on screen. */
 function giveDialogBox(dialog: HTMLElement): void {
@@ -4887,6 +4897,158 @@ describe("<LibraryRoute />", () => {
     ).toHaveAccessibleDescription("Opération en cours…");
   });
 
+  it("opens the transfer details at once when a story is sent from the selection bar", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue({
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    // The send never settles: the transfer stays in flight.
+    mockSendPack.mockImplementation(() => new Promise(() => {}));
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const send = within(bar).getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(send);
+
+    // The gesture that starts the send shows its progress: no second click
+    // on `Voir le transfert`.
+    const details = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(
+      await within(details).findByRole("progressbar"),
+    ).toBeInTheDocument();
+
+    // Closing them stops nothing: the notice keeps the transfer one click
+    // away.
+    closeTransferDetails();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Voir le transfert" }),
+    ).toBeInTheDocument();
+    expect(mockSendPack).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps following a send in the selection details it was started from, without a second dialog", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue({
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    mockSendPack.mockImplementation(() => new Promise(() => {}));
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const panel = openDetails();
+    const send = within(panel).getByRole("button", {
+      name: /envoyer vers la lunii/i,
+    });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(1));
+
+    // The selection details already follow the send of their one story.
+    expect(screen.getAllByRole("dialog")).toEqual([panel]);
+    expect(
+      await within(panel).findByRole("progressbar"),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    ["the selection bar", false],
+    ["the selection details, which give way to them", true],
+  ] as const)(
+    "opens the transfer details at once when several stories are sent from %s",
+    async (_origin, fromDetails) => {
+      const user = userEvent.setup();
+      mockGet.mockResolvedValue({
+        stories: [
+          { id: "s1", title: "Le soleil", sendable: true },
+          { id: "s2", title: "La lune", sendable: true },
+        ],
+      });
+      mockDevice.mockResolvedValue({
+        ...supportedV3,
+        supportedOperations: {
+          ...supportedV3.supportedOperations,
+          sendArchive: true,
+          reorderStories: false,
+        },
+      });
+      mockDeviceLibrary.mockResolvedValue(readableTwo);
+      mockSendPack.mockImplementation(() => new Promise(() => {}));
+      renderLibrary();
+
+      await user.click(
+        await screen.findByRole("button", { name: /le soleil/i }),
+      );
+      await user.keyboard("{Control>}");
+      await user.click(screen.getByRole("button", { name: /la lune/i }));
+      await user.keyboard("{/Control}");
+      const bar = screen.getByRole("region", {
+        name: "Actions pour la sélection",
+      });
+      const batch = await within(bar).findByRole("button", {
+        name: "Ajouter 2 histoires à la Lunii",
+      });
+      if (fromDetails) {
+        const panel = openDetails();
+        await user.click(
+          within(panel).getByRole("button", {
+            name: /envoyer vers la lunii/i,
+          }),
+        );
+      } else {
+        await user.click(batch);
+      }
+
+      // One dialog, the transfer's: the batch, the story in progress and
+      // the way to stop it are in front of the user without another click.
+      const details = screen.getByRole("dialog", {
+        name: "Détails du transfert",
+      });
+      expect(screen.getAllByRole("dialog")).toEqual([details]);
+      expect(
+        await within(details).findByRole("progressbar", {
+          name: "Envoi en cours… 0 / 2",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        within(details).getByRole("button", {
+          name: "Arrêter après cette histoire",
+        }),
+      ).toBeInTheDocument();
+      expect(mockSendPack).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("says before the click which selected stories are already on the device and will be replaced", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({
@@ -6161,7 +6323,8 @@ describe("<LibraryRoute />", () => {
     ).toBeNull();
 
     // The single send CTA is directly active; clicking it starts the
-    // transfer (which prepares internally) — no modal, no prior step.
+    // transfer (which prepares internally) — no prior step — and its
+    // details open at once, with the gesture.
     const send = within(actions).getByRole("button", {
       name: "Ajouter à la Lunii",
     });
@@ -6173,7 +6336,10 @@ describe("<LibraryRoute />", () => {
       storyId: "s1",
       deviceIdentifier: writableOrigine.deviceIdentifier,
     });
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(
+      screen.getByRole("dialog", { name: "Détails du transfert" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
   });
 
   it.each(["verified", "error"] as const)(
@@ -6213,6 +6379,9 @@ describe("<LibraryRoute />", () => {
       }
       await user.click(send);
       await screen.findByText("Résultat du transfert disponible");
+      // The send opened its details; closing them and clearing the
+      // selection leaves the report one click away.
+      closeTransferDetails();
       await user.click(
         screen.getByRole("button", { name: "Effacer la sélection" }),
       );
@@ -6565,6 +6734,9 @@ describe("<LibraryRoute />", () => {
     await waitFor(() =>
       expect(mockSubscribeJobEvents).toHaveBeenCalledTimes(1),
     );
+    // Closing the details the send opened dismisses nothing: the notice
+    // keeps following the transfer on both screens.
+    closeTransferDetails();
 
     await user.click(screen.getByRole("link", { name: "Sur l'appareil" }));
     expect(router.state.location.pathname).toBe("/device");

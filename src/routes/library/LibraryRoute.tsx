@@ -779,6 +779,16 @@ export function LibraryRoute(): React.JSX.Element {
       : bulkSendGate.kind === "ready"
         ? { kind: "ready" }
         : { kind: "unavailable", reason: bulkSendGate.reason };
+  // A send shows its progress at once, with the gesture that starts it. The
+  // selection details already follow the send of their one story; from
+  // anywhere else — the selection bar, or a batch, which those details do
+  // not follow — the transfer details open, in place of the selection
+  // details if they were open (two stacked dialogs would hide the first).
+  const showSendProgress = (batch: boolean): void => {
+    if (detailsOpen && !batch) return;
+    setDetailsOpen(false);
+    setOperationDetails("transfer");
+  };
   const handleSendSelected = (): void => {
     if (deviceMutationInFlight) return;
     if (bulkSendGate !== null) {
@@ -787,16 +797,19 @@ export function LibraryRoute(): React.JSX.Element {
         // A lingering single-send terminal would read as part of the batch.
         devicePackSend.dismissStatus();
         void devicePackBulkSend.start(sendableDeviceId, bulkSendGate.stories);
+        showSendProgress(true);
       }
       return;
     }
     if (!singleSelectedStoryId) return;
     if (writableDeviceId) {
       storyTransfer.send(singleSelectedStoryId, writableDeviceId);
+      showSendProgress(false);
     } else if (sendableDeviceId) {
       // A settled batch steps aside for the new single send.
       devicePackBulkSend.dismiss();
       void devicePackSend.triggerSend(sendableDeviceId, singleSelectedStoryId);
+      showSendProgress(false);
     }
   };
   // Dismiss / retry are backend-aware so the single CTA's terminals settle
