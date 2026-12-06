@@ -858,14 +858,16 @@ Contract of `reorder_device_stories` (`application::device::reorder_device_stori
 | Permutation check | the requested list must be a STRICT permutation of the index just read under the mount write lock — same UUIDs, same count, no extra, no missing. Any drift is refused as `reorder_diverged` (`Réorganisation impossible: la liste des histoires de l'appareil a changé entre-temps.` → `Relance la lecture de l'appareil, puis déplace à nouveau l'histoire.`), ZERO byte written |
 | Identity | an order identical to the device's answers `changed = false` and writes nothing |
 | Write | the new index is produced by `domain::transfer::reorder_pack_index` (pure: bytes in, bytes out; the 16-byte entries are moved, never re-encoded) and written through the same atomic `.pi` writer as the send / delete flows (temp file → fsync → rename), under the mount write lock. Hidden entries (`.pi.hidden`) are never touched |
-| Outcome | `{ count, changed }` + a `DeviceStoriesReordered` diagnostics event (`family`, `firmware_cohort`, `count`, `changed`, `elapsed_ms`); a refusal logs `DeviceStoriesReorderFailed { source, elapsed_ms }` |
+| Outcome | `{ count, changed, deviceIdentifier }` + a `DeviceStoriesReordered` diagnostics event (`family`, `firmware_cohort`, `count`, `changed`, `elapsed_ms`); a refusal logs `DeviceStoriesReorderFailed { source, elapsed_ms }` |
+| Identifier after the write | `deviceIdentifier` is the identifier the device answers to ONCE the order is written — it follows the pack index, which a reorder rewrites. Read back by a re-scan of the same mount after a write; the engaged identifier when nothing was written (`changed = false`); `null` when the device can no longer be read as that volume (unplugged right after the write, another device in its place). It lets the next move name the same device at once, with no detection in between |
 | Budget | 60 s (`REORDER_DEVICE_STORIES_BUDGET`), same timeout discipline as the other device writes |
 
 Content folders are never moved, renamed or rewritten: the wheel order is
 the index order alone, so a reorder can never leave the device with a
 partial pack — the two honest terminals of a send (`échoué` / `incomplet`)
-do not exist here. The frontend never reorders optimistically: it re-reads
-the inventory after a successful write (see
+do not exist here. The frontend shows the order asked for at once, as a
+request and never as a truth: it is dropped on a refusal, and the inventory
+read after the write stays the authority (see
 [ui-states.md#Order on the device (wheel order)](./ui-states.md)).
 
 ## Node Media Source Formats

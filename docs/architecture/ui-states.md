@@ -304,7 +304,7 @@ progress/results visible independently of selection and screen.
 - Missing cover art uses a decorative illustration, never a fake content preview.
 - Unimplemented filter placeholders are removed from navigation.
 - Device search matches its real titles and identifiers without changing device
-  order. Reordering arrows are hidden while filtering to avoid confusing visual
+  order. A story cannot be moved while filtering, to avoid confusing visual
   positions with actual wheel order. Grid/list presentation is independent of
   the two local collections.
 - Creation uses a choice screen then a title or import-source screen. The title
@@ -488,31 +488,71 @@ The device plays its stories in the order of its visible index (the
 `.pi` order on a Lunii — the order the child scrolls through on the
 wheel). That order is **editable in place** on any supported profile whose
 `reorderStories` capability is `true` (every Lunii cohort; FLAM stays
-`false`, its index write being unproven). Each visible entry then carries
-two arrows, `Monter` (▲) and `Descendre` (▼), accessibly named after the
-entry (`Monter — <titre>`; an unrecognized pack is named `Histoire non
-reconnue, identifiant <shortId>` so every arrow name stays unique). The
-first entry's `Monter` and the last entry's `Descendre` are disabled; a
-`Masquée` entry (`.pi.hidden`) shows no arrow at all — it lives in another
-file and never takes part in the wheel order.
+`false`, its index write being unproven). A visible entry is then moved by
+carrying it to its new place — no per-entry arrow:
 
-One move = one write: the frontend hook `useDeviceStoryReorder` derives the
-COMPLETE new visible order (the moved uuid swapped with its neighbour) and
-sends it through `reorder_device_stories`. Rust re-scans the device,
-passes the `ReorderStories` gate, checks that the requested list is a strict
+- **Pointer.** Press an entry and carry it. Past a 6 px threshold the entry
+  is carried (dimmed where it sits) and a mark shows the gap it would land
+  in: before or after the nearest entry, along the axis of the layout
+  (side by side in the grid, one under the other in the list). Releasing
+  writes the order; `Échap` gives the move up. The page scrolls on its own
+  while the entry is held near the top or the bottom edge of the scrolling
+  area. A press that never passes the threshold stays a click (selection,
+  inspection), and the click that ends a carry selects nothing. Pointer
+  events, not the HTML drag-and-drop API: the window itself takes file
+  drops.
+- **Keyboard.** `Alt` + an arrow on the focused entry steps it one place
+  (left/up towards the start of the wheel, right/down towards its end); the
+  focus follows the entry, so the key can be pressed again.
+- **Said, not shown.** A polite status region says where the entry now sits
+  (`« <titre> » : place <k> sur <n>`; an unrecognized pack is named
+  `Histoire non reconnue, identifiant <shortId>`) and that the order is
+  being written.
+
+A `Masquée` entry (`.pi.hidden`) cannot be moved — it lives in another file
+and never takes part in the wheel order. No entry can be moved while a
+search filters the list (filtered neighbours are not adjacent on the
+device) nor while another device operation runs (a send, a copy to the
+library, a deletion).
+
+One move = one order: the collection hands the route the COMPLETE new
+visible order and the hook `useDeviceStoryReorder` sends it through
+`reorder_device_stories`. Rust re-scans the device, passes the
+`ReorderStories` gate, checks that the requested list is a strict
 permutation of the index it just read, and rewrites the index atomically
 under the mount lock (see
 [device-support-profile.md#Reordering the wheel order](./device-support-profile.md)).
-The list is **never reordered optimistically**: every arrow freezes while a
-move is in flight (`movingUuid`), a success triggers a re-read of the
-inventory so the list follows the device's own order, and a failure keeps the
-list exactly as read.
+
+The order asked for is **shown at once**, and a move never waits for the
+device on screen:
+
+- `pendingOrder` — the order asked for — stands in for the order last read
+  for as long as it is being written and the device is read again. It is
+  what was ASKED, never a truth: a refusal drops it and the list goes back
+  to what the device lists.
+- While an order is being written, the next one WAITS behind it and replaces
+  any order already waiting: only the latest is worth writing.
+- A device's identifier follows its index, so a reorder changes it. Each
+  write returns the identifier the device answers to afterwards and the
+  next write presents that one: a burst of moves needs no detection in
+  between. From a write until the screen has read the device again, the
+  identifier that write returned is the one presented, whatever the
+  detection still names; after that, and after any refusal, the detected
+  identifier is the only one trusted. Nothing is inferred from identifiers
+  seen earlier: an identifier is a digest of the index, so an order the
+  device listed before brings its identifier back.
+- Once the last order of a burst is written, the route hands the read cache
+  the same stories in the written order under the new identifier
+  (`seedDeviceLibraryCache`) and detects the device again: the list does
+  not blank for the time of a read, and the read that follows stays the
+  authority.
 
 | Move state | Center-column rendering | Notes |
 | --- | --- | --- |
-| moving | every arrow disabled | The list keeps its read order until the device confirms the write. |
-| reordered | list re-read | The moved entry appears at its new place only once the device says so. |
-| failed | inline `role="alert"` under the section heading: the refusal `message` + its `userAction`, with a `Fermer` gesture | Recoverable, in-context, never a toast; the list stays as read. |
+| carried | the entry dimmed where it sits, a mark in the gap it would land in | Nothing is written before the release. |
+| saving | the order asked for; entries can still be moved | Said to assistive technology only. |
+| written | the order asked for, then the device's own once it is read again | The same order unless the device changed in between. |
+| failed | inline `role="alert"` under the section heading: the refusal `message` + its `userAction`, with a `Fermer` gesture | Recoverable, in-context, never a toast; the list goes back to what the device lists and the orders that waited are dropped. |
 
 Refusals carry a stable `details.source`: `reorder_diverged` (the device's
 index changed between the read and the write — the message names it and the
