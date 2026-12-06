@@ -898,6 +898,7 @@ fn delete_failure_source(err: &AppError) -> &'static str {
             "device_changed" => "device_changed",
             "capability_gate" => "capability_gate",
             "delete_rejected" => "delete_rejected",
+            "last_story" => "last_story",
             "spawn_blocking_join" => "spawn_blocking_join",
             _ => "other",
         })

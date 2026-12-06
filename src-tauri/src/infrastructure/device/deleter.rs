@@ -7,7 +7,10 @@
 //!   1. acquire the per-mount write lock (shared with the writer, so a delete
 //!      and a transfer on the same volume never race the `.pi` read-modify-write);
 //!   2. read the FRESHEST `.pi` (F7 corruption guard); if the UUID is not listed,
-//!      the delete is a no-op ([`DeleteOutcome::NotPresent`], idempotent);
+//!      the delete is a no-op ([`DeleteOutcome::NotPresent`], idempotent); if it
+//!      is the ONLY pack listed, it stays ([`DeleteOutcome::LastPackKept`]) — an
+//!      index is never emptied, because a volume is recognized as a device by
+//!      the packs its `.pi` lists;
 //!   3. **INDEX FIRST** — rewrite `.pi` WITHOUT the UUID, atomically (temp +
 //!      `rename` + fsync). The story disappears from the library the instant this
 //!      lands;
@@ -33,8 +36,8 @@ use crate::domain::transfer::{
 
 use super::writer::{fsync_dir, mount_write_lock, read_pi, write_pi_atomically};
 
-/// What a delete CONSTATED. Both variants are successes: the story is not on the
-/// device's list afterward.
+/// What a delete CONSTATED. After `Deleted` and `NotPresent` the story is not
+/// on the device's list; after `LastPackKept` it still is, untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteOutcome {
     /// The UUID was listed and has been delisted; its content folder was removed
@@ -43,6 +46,10 @@ pub enum DeleteOutcome {
     /// The UUID was not in the index — nothing to delete (a re-issued delete, or
     /// a stale selection after a concurrent re-read).
     NotPresent,
+    /// The UUID is the ONLY pack the index lists: nothing was written. An
+    /// emptied `.pi` reads as a volume whose device markers are incomplete —
+    /// the device could no longer be identified, added to or deleted from.
+    LastPackKept,
 }
 
 /// A delete failure plus whether the DEVICE was already mutated (`.pi`
@@ -108,9 +115,14 @@ impl DevicePackDeleter for SystemDevicePackDeleter {
             return Ok(DeleteOutcome::NotPresent);
         }
 
+        // Never empty the index: the only pack it lists stays, untouched.
+        let updated = remove_pack_uuid(&current, &uuid_bytes);
+        if parse_pack_index(&updated).uuids.is_empty() {
+            return Ok(DeleteOutcome::LastPackKept);
+        }
+
         // INDEX FIRST: delist atomically. A failure here leaves the ORIGINAL
         // `.pi` intact (temp + persist is atomic), so the device is not mutated.
-        let updated = remove_pack_uuid(&current, &uuid_bytes);
         write_pi_atomically(mount_path, &pi_path, &updated).map_err(clean)?;
 
         // CONTENT SECOND (best-effort, non-fatal): the story is already gone from
@@ -160,6 +172,45 @@ mod tests {
             fs::write(cdir.join("ni"), b"opaque-bytes").unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn keeps_the_only_listed_pack_and_writes_nothing() {
+        let dir = setup_device(&[TARGET]);
+        let pi_before = fs::read(dir.path().join(LUNII_DEVICE_ID_MARKER)).unwrap();
+
+        let out = SystemDevicePackDeleter
+            .delete_pack(dir.path(), TARGET)
+            .expect("a kept pack is not a failure");
+
+        assert_eq!(out, DeleteOutcome::LastPackKept);
+        // The index still lists it and its content is untouched.
+        assert_eq!(
+            fs::read(dir.path().join(LUNII_DEVICE_ID_MARKER)).unwrap(),
+            pi_before
+        );
+        let content = dir.path().join(LUNII_CONTENT_DIR).join(short(TARGET));
+        assert_eq!(fs::read(content.join("ni")).unwrap(), b"opaque-bytes");
+    }
+
+    #[test]
+    fn deletes_down_to_one_pack_then_keeps_it() {
+        let dir = setup_device(&[A, TARGET]);
+
+        assert_eq!(
+            SystemDevicePackDeleter.delete_pack(dir.path(), A).unwrap(),
+            DeleteOutcome::Deleted
+        );
+        assert_eq!(
+            SystemDevicePackDeleter
+                .delete_pack(dir.path(), TARGET)
+                .unwrap(),
+            DeleteOutcome::LastPackKept
+        );
+        assert_eq!(
+            fs::read(dir.path().join(LUNII_DEVICE_ID_MARKER)).unwrap(),
+            pack_uuid_bytes(TARGET).unwrap().to_vec()
+        );
     }
 
     #[test]

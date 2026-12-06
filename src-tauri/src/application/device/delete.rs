@@ -31,7 +31,8 @@ pub struct DeleteDeviceStoryRequest {
 
 /// Result of a settled delete, echoed to the UI. `was_present` is `false` when
 /// the pack was already absent (a re-issued delete, or a stale selection) — an
-/// idempotent no-op success, not an error. `family` / `firmware_cohort` come
+/// idempotent no-op success, not an error. The ONLY story a device lists is
+/// never deleted: that is a refusal ([`last_story_kept_error`]), not a result. `family` / `firmware_cohort` come
 /// from the re-scanned profile and feed the diagnostic event only (they never
 /// cross the wire — the outcome DTO stays family-neutral).
 #[derive(Debug, Clone)]
@@ -81,6 +82,7 @@ pub fn delete_device_story(
     // 3. Delist + remove content (INDEX FIRST). Idempotent: an unlisted UUID is
     //    a no-op success (`was_present = false`).
     match deleter.delete_pack(&mount_path, &request.pack_uuid) {
+        Ok(DeleteOutcome::LastPackKept) => Err(last_story_kept_error()),
         Ok(outcome) => Ok(DeletedDeviceStory {
             pack_uuid: request.pack_uuid.clone(),
             was_present: matches!(outcome, DeleteOutcome::Deleted),
@@ -99,6 +101,18 @@ fn device_changed_error(cause: &'static str) -> AppError {
     .with_details(serde_json::json!({
         "source": "device_changed",
         "cause": cause,
+    }))
+}
+
+/// The pack is the only story the device lists: it stays. Deleting it would
+/// empty the index a device is recognized by.
+fn last_story_kept_error() -> AppError {
+    AppError::device_delete_failed(
+        "Suppression impossible: c'est la dernière histoire de l'appareil.",
+        "Ajoute une autre histoire à l'appareil avant de supprimer celle-ci.",
+    )
+    .with_details(serde_json::json!({
+        "source": "last_story",
     }))
 }
 
@@ -203,5 +217,27 @@ mod tests {
             "DEVICE_DELETE_FAILED"
         );
         assert_eq!(deleter.call_count(), 0);
+    }
+
+    #[test]
+    fn refuses_to_delete_the_only_story_the_device_lists() {
+        let scanner = MockDeviceScanner::new();
+        scanner.enqueue_supported_lunii(V3_METADATA_VERSION);
+        let deleter = MockDevicePackDeleter::new();
+        deleter.enqueue_success(DeleteOutcome::LastPackKept);
+
+        let err = delete_device_story(&scanner, &deleter, &request(), budget())
+            .expect_err("the last story stays");
+        let wire = serde_json::to_value(&err).unwrap();
+        assert_eq!(wire["code"], "DEVICE_DELETE_FAILED");
+        assert_eq!(wire["details"]["source"], "last_story");
+        assert_eq!(
+            wire["message"],
+            "Suppression impossible: c'est la dernière histoire de l'appareil."
+        );
+        assert_eq!(
+            wire["userAction"],
+            "Ajoute une autre histoire à l'appareil avant de supprimer celle-ci."
+        );
     }
 }

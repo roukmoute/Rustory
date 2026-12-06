@@ -143,7 +143,7 @@ pub enum Event {
         elapsed_ms: u64,
     },
     /// A device-story delete failed. `source` is the closed delete taxonomy
-    /// (`device_changed`, `capability_gate`, `delete_rejected`,
+    /// (`device_changed`, `capability_gate`, `delete_rejected`, `last_story`,
     /// `spawn_blocking_join`, `other`).
     DeviceStoryDeleteFailed {
         source: &'static str,
