@@ -708,10 +708,16 @@ function renderTransfer(
           ? "Vérification de l'appareil…"
           : view.phase === "transfer"
             ? "Envoi en cours…"
-            : // The `prepare` phase (local re-assembly, before any device write) AND
-              // the optimistic window before the 1st job:progress both name a NEUTRAL
-              // "preparing" phase — never the wrong "envoi en cours" (C2/AC1).
-              "Préparation de l'envoi…";
+            : view.phase === "compare"
+              ? // The device seems to hold the very story: it is read back
+                // and compared, and nothing is written meanwhile.
+                deviceFamily === "flam"
+                ? "Comparaison avec l'appareil…"
+                : "Comparaison avec la Lunii…"
+              : // The `prepare` phase (local re-assembly, before any device write) AND
+                // the optimistic window before the 1st job:progress both name a NEUTRAL
+                // "preparing" phase — never the wrong "envoi en cours" (C2/AC1).
+                "Préparation de l'envoi…";
       const percent =
         view.progress != null
           ? Math.min(99, Math.round(view.progress * 100))

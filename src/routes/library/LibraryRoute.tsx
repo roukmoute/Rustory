@@ -2911,10 +2911,18 @@ export function mapArchiveSendToTransferView(
       // The send streams an integer percent (0..99) over a channel as the pack
       // is normalized then written; convert to the fraction the bar expects.
       // `null` before the first tick keeps the bar honestly indeterminate.
+      // The bar says `Envoi en cours…` only once Rust writes to the device:
+      // until then the pack is being prepared, then compared with what the
+      // device holds, and a story found there is never "sent".
       return {
         kind: "transferring",
         progress: status.progress == null ? null : status.progress / 100,
-        phase: "transfer",
+        phase:
+          status.phase === "writing"
+            ? "transfer"
+            : status.phase === "comparing"
+              ? "compare"
+              : "prepare",
       };
     case "sent":
       // Rust settled the send without a write: the device already held

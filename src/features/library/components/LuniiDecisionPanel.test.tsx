@@ -1821,6 +1821,38 @@ describe("<LuniiDecisionPanel /> — transfer", () => {
     ).toBeInTheDocument();
   });
 
+  it("says the story is compared with the device while it is read back, never that it is sent", () => {
+    const { rerender } = render(
+      <LuniiDecisionPanel
+        deviceState="idle"
+        transfer={{ kind: "transferring", progress: 0.3, phase: "compare" }}
+        onEdit={noop}
+      />,
+    );
+    const region = screen.getByRole("region", { name: /^transfert$/i });
+    expect(
+      within(region).getByRole("progressbar", {
+        name: "Comparaison avec la Lunii… 30\u00a0%",
+      }),
+    ).toHaveAttribute("aria-valuenow", "30");
+    expect(within(region).queryByText(/envoi en cours/i)).toBeNull();
+    // Another family: the same phase, worded for it.
+    rerender(
+      <LuniiDecisionPanel
+        deviceState="idle"
+        deviceFamily="flam"
+        transfer={{ kind: "transferring", progress: null, phase: "compare" }}
+        onEdit={noop}
+      />,
+    );
+    expect(
+      within(screen.getByRole("region", { name: /^transfert$/i })).getByRole(
+        "progressbar",
+        { name: "Comparaison avec l'appareil…" },
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("caps the determinate bar at 99 % while transferring — 100 % is reserved for the terminal (F6)", () => {
     render(
       <LuniiDecisionPanel

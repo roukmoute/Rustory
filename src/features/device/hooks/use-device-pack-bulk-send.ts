@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { sendPackToDevice } from "../../../ipc/commands/device-send";
 import { toAppError, type AppError } from "../../../shared/errors/app-error";
+import type { SendPackPhase } from "../../../shared/ipc-contracts/device-send";
 
 /** One story of a batch send, as the caller names it. */
 export interface BulkSendStory {
@@ -34,6 +35,9 @@ export type DevicePackBulkSendStatus =
       current: BulkSendStory;
       /** Its integer percent (0..99), `null` before its first tick. */
       progress: number | null;
+      /** What its send is doing: `preparing`, `comparing` with the device
+       *  (nothing written), then `writing` once Rust says it writes. */
+      phase: SendPackPhase;
       sent: number;
       /** Stories the device already held as they are: not sent again. */
       upToDate: number;
@@ -162,6 +166,7 @@ export function useDevicePackBulkSend(
               done: results.length,
               current: story,
               progress: null,
+              phase: "preparing",
               sent,
               upToDate,
               failed,
@@ -171,13 +176,13 @@ export function useDevicePackBulkSend(
           try {
             const outcome = await sendPackToDevice(
               { deviceIdentifier: currentDevice, storyId: story.id },
-              (percent) => {
+              ({ percent, phase }) => {
                 if (!mountedRef.current) return;
                 // Only the bar of the story in progress — a late tick must
                 // never move the next story's bar nor resurrect "sending".
                 setStatus((prev) =>
                   prev.kind === "sending" && prev.current.id === story.id
-                    ? { ...prev, progress: percent }
+                    ? { ...prev, progress: percent, phase }
                     : prev,
                 );
               },

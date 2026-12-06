@@ -6,6 +6,7 @@ vi.mock("../../../ipc/commands/device-send", () => ({
 }));
 
 import { sendPackToDevice } from "../../../ipc/commands/device-send";
+import type { SendPackProgress } from "../../../shared/ipc-contracts/device-send";
 import { useDevicePackSend } from "./use-device-pack-send";
 
 const DEVICE_ID = "0123456789abcdef0123456789abcdef";
@@ -84,8 +85,8 @@ describe("useDevicePackSend", () => {
     expect(onSent).toHaveBeenCalledWith(SENT_OUTCOME);
   });
 
-  it("streams the percent into the in-flight sending state", async () => {
-    let emit!: (p: number) => void;
+  it("streams the percent and the phase into the in-flight sending state", async () => {
+    let emit!: (p: SendPackProgress) => void;
     let finish!: () => void;
     vi.mocked(sendPackToDevice).mockImplementation(
       (_input, onProgress) =>
@@ -99,10 +100,33 @@ describe("useDevicePackSend", () => {
     act(() => {
       pending = result.current.triggerSend(DEVICE_ID, STORY_ID);
     });
-    // Before the first tick the bar is honestly indeterminate.
-    expect(result.current.status).toEqual({ kind: "sending", progress: null });
-    act(() => emit(42));
-    expect(result.current.status).toEqual({ kind: "sending", progress: 42 });
+    // Before the first tick the bar is honestly indeterminate, and nothing
+    // says the device is being written to.
+    expect(result.current.status).toEqual({
+      kind: "sending",
+      progress: null,
+      phase: "preparing",
+    });
+    act(() => emit({ percent: 42, phase: "preparing" }));
+    expect(result.current.status).toEqual({
+      kind: "sending",
+      progress: 42,
+      phase: "preparing",
+    });
+    // Rust says when the device is read back to be compared…
+    act(() => emit({ percent: 42, phase: "comparing" }));
+    expect(result.current.status).toEqual({
+      kind: "sending",
+      progress: 42,
+      phase: "comparing",
+    });
+    // …and when the device write starts — never the percent alone.
+    act(() => emit({ percent: 42, phase: "writing" }));
+    expect(result.current.status).toEqual({
+      kind: "sending",
+      progress: 42,
+      phase: "writing",
+    });
     await act(async () => {
       finish();
       await pending;

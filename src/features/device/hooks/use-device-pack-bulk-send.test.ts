@@ -6,6 +6,7 @@ vi.mock("../../../ipc/commands/device-send", () => ({
 }));
 
 import { sendPackToDevice } from "../../../ipc/commands/device-send";
+import type { SendPackProgress } from "../../../shared/ipc-contracts/device-send";
 import {
   useDevicePackBulkSend,
   type BulkSendStory,
@@ -105,9 +106,9 @@ describe("useDevicePackBulkSend", () => {
     expect(onCompleted).toHaveBeenCalledTimes(1);
   });
 
-  it("shows the story in progress and its percent", async () => {
+  it("shows the story in progress, its percent and its phase", async () => {
     const first = deferred<ReturnType<typeof sentOutcome>>();
-    let tick: ((percent: number) => void) | undefined;
+    let tick: ((progress: SendPackProgress) => void) | undefined;
     vi.mocked(sendPackToDevice)
       .mockImplementationOnce((_input, onProgress) => {
         tick = onProgress;
@@ -126,20 +127,29 @@ describe("useDevicePackBulkSend", () => {
       done: 0,
       current: STORIES[0],
       progress: null,
+      phase: "preparing",
       sent: 0,
       upToDate: 0,
       failed: 0,
       stopRequested: false,
     });
-    act(() => tick?.(40));
-    expect(result.current.status).toMatchObject({ progress: 40 });
+    act(() => tick?.({ percent: 40, phase: "preparing" }));
+    expect(result.current.status).toMatchObject({
+      progress: 40,
+      phase: "preparing",
+    });
+    act(() => tick?.({ percent: 60, phase: "writing" }));
+    expect(result.current.status).toMatchObject({
+      progress: 60,
+      phase: "writing",
+    });
 
     await act(async () => {
       first.resolve(sentOutcome("a", DEVICE_1));
       await done;
     });
     // A late tick of the first story never resurrects "sending".
-    act(() => tick?.(90));
+    act(() => tick?.({ percent: 90, phase: "writing" }));
     expect(result.current.status.kind).toBe("done");
   });
 

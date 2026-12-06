@@ -92,6 +92,31 @@ const COMPARE_COST: f64 = 0.5;
 const IMAGE_COST_BYTES: f64 = 256.0 * 1024.0;
 const PROGRESS_END: u8 = 99;
 
+/// The phases a send reports its progress in, in the order it goes through
+/// them. NOTHING is written to the device before [`SendPhase::Writing`] — and
+/// a send that finds the story there never reaches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendPhase {
+    /// The pack is read from the library and converted to the device format.
+    Preparing,
+    /// The device seems to hold the very pack: its media are read back and
+    /// compared, byte for byte, with the ones about to be written. Skipped
+    /// when the device does not hold the pack or is already known to differ.
+    Comparing,
+    /// The pack is being written to the device.
+    Writing,
+}
+
+/// One tick of a send's progress: the integer percent (0..=99) of the whole
+/// work — the preparation, the comparison with the device, the write, on one
+/// scale — and the phase the send is in, so the screen never calls "sending"
+/// what writes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendProgress {
+    pub percent: u8,
+    pub phase: SendPhase,
+}
+
 /// Input of [`send_archive_to_device`]. `device_identifier` is validated at the
 /// IPC boundary; `archive_path` is the story's retained source `.zip`.
 #[derive(Debug, Clone)]
@@ -208,7 +233,7 @@ pub fn send_archive_to_device(
     writer: &dyn DeviceV3PackWriter,
     request: &SendArchiveRequest,
     budget: Duration,
-    on_progress: &dyn Fn(u8),
+    on_progress: &dyn Fn(SendProgress),
 ) -> Result<SentToDevice, AppError> {
     send_archive_unless_held(scanner, writer, request, &[], budget, on_progress)
 }
@@ -225,7 +250,7 @@ pub fn send_archive_unless_held(
     request: &SendArchiveRequest,
     known_sends: &[KnownSend],
     budget: Duration,
-    on_progress: &dyn Fn(u8),
+    on_progress: &dyn Fn(SendProgress),
 ) -> Result<SentToDevice, AppError> {
     let started = Instant::now();
     let (profile, mount_path) =
@@ -261,7 +286,7 @@ pub fn send_story_pack_to_device(
     writer: &dyn DeviceV3PackWriter,
     request: &SendStoryPackRequest,
     budget: Duration,
-    on_progress: &dyn Fn(u8),
+    on_progress: &dyn Fn(SendProgress),
 ) -> Result<SentToDevice, AppError> {
     send_story_pack_unless_held(scanner, writer, request, &[], budget, on_progress)
 }
@@ -274,7 +299,7 @@ pub fn send_story_pack_unless_held(
     request: &SendStoryPackRequest,
     known_sends: &[KnownSend],
     budget: Duration,
-    on_progress: &dyn Fn(u8),
+    on_progress: &dyn Fn(SendProgress),
 ) -> Result<SentToDevice, AppError> {
     let started = Instant::now();
     let (profile, mount_path) =
@@ -472,7 +497,7 @@ fn send_pack(
     pack: &StudioStoryPack,
     source: &mut dyn PackAssetSource,
     known_sends: &[KnownSend],
-    on_progress: &dyn Fn(u8),
+    on_progress: &dyn Fn(SendProgress),
 ) -> Result<SentToDevice, AppError> {
     let pack_uuid = pack_entry_uuid(pack).ok_or_else(|| pack_error("no_entry_node"))?;
     let short_id = short_id_from_pack_uuid(&pack_uuid).ok_or_else(|| pack_error("bad_uuid"))?;
@@ -557,9 +582,12 @@ fn send_pack(
     let mut device_ready_bytes: u64 = 0;
 
     let mut done_cost = 0.0f64;
-    let report = |done: f64| {
+    let report = |done: f64, phase: SendPhase| {
         let pct = (done / plan.total * f64::from(PROGRESS_END)).round() as u8;
-        on_progress(pct.min(PROGRESS_END));
+        on_progress(SendProgress {
+            percent: pct.min(PROGRESS_END),
+            phase,
+        });
     };
 
     // A source file that a picture AND a sound both name is one asset: it
@@ -623,7 +651,7 @@ fn send_pack(
             }
             files.push(file);
             done_cost += plan.cost_of(filename);
-            report(done_cost);
+            report(done_cost, SendPhase::Preparing);
         }
     }
     let assets_done = plan.asset_cost;
@@ -633,6 +661,7 @@ fn send_pack(
     // about to be written. A media edited in its middle keeps its name and
     // may keep its size — nothing short of its bytes tells.
     if device_copy.may_be_same() {
+        report(assets_done, SendPhase::Comparing);
         let media_files = &files[index_file_count..];
         let media_bytes: u64 = media_files.iter().map(|file| file.bytes.len() as u64).sum();
         device_copy.compare_media(media_files, &|compared| {
@@ -641,7 +670,7 @@ fn send_pack(
             } else {
                 (compared as f64 / media_bytes as f64).min(1.0)
             };
-            report(assets_done + frac * plan.compare_cost);
+            report(assets_done + frac * plan.compare_cost, SendPhase::Comparing);
         });
     }
 
@@ -684,17 +713,20 @@ fn send_pack(
     let required_bytes: u64 = files.iter().map(|file| file.bytes.len() as u64).sum();
     ensure_device_room(free_space, required_bytes, SpaceProof::Exact)?;
 
-    // Write to the device (atomic staging + promotion + `.pi`). The writer's
-    // per-file byte progress fills the write share of the scale so the bar
-    // keeps moving through the (I/O-bound) device write. The share of the
-    // comparison is behind either way: run, or skipped.
+    // Write to the device (atomic staging + promotion + `.pi`). The phase
+    // is named before the first byte, so the screen says "sending" from the
+    // moment — and only from the moment — the device is written to. The
+    // writer's per-file byte progress then fills the write share of the
+    // scale so the bar keeps moving through the (I/O-bound) device write.
+    // The share of the comparison is behind either way: run, or skipped.
     let write_start = assets_done + plan.compare_cost;
+    report(write_start, SendPhase::Writing);
     let write_report = |p: WriteProgress| {
         if p.bytes_total == 0 {
             return;
         }
         let frac = (p.bytes_done as f64 / p.bytes_total as f64).min(1.0);
-        report(write_start + frac * plan.write_cost);
+        report(write_start + frac * plan.write_cost, SendPhase::Writing);
     };
     writer
         .write_pack(mount_path, &pack_uuid, &files, &write_report)
@@ -1658,7 +1690,7 @@ mod tests {
                 media_dir: media.path().to_path_buf(),
             },
             Duration::from_millis(500),
-            &|pct| progress.lock().unwrap().push(pct),
+            &|tick| progress.lock().unwrap().push(tick.percent),
         )
         .expect("send the story pack");
 
@@ -1993,7 +2025,7 @@ mod tests {
             },
             known,
             Duration::from_millis(500),
-            &|pct| progress.lock().unwrap().push(pct),
+            &|tick| progress.lock().unwrap().push(tick.percent),
         )
         .expect("the send settles")
     }
@@ -2294,6 +2326,100 @@ mod tests {
         assert!(progress.lock().unwrap().is_empty(), "no work, no progress");
         assert_eq!(writer.writes(), 1);
         assert_eq!(writer.files_read_back(), 7, "nothing read back either");
+    }
+
+    /// The phases a send went through, in order, each once.
+    fn phases(ticks: &[SendProgress]) -> Vec<SendPhase> {
+        let mut seen: Vec<SendPhase> = Vec::new();
+        for tick in ticks {
+            if seen.last() != Some(&tick.phase) {
+                seen.push(tick.phase);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_send_tells_what_it_is_doing_and_never_says_it_writes_before_it_does() {
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let writer = CountingWriter::default();
+        let send = || {
+            let ticks = std::sync::Mutex::new(Vec::new());
+            let (scanner, device_identifier) = scratch_v3_mount_at(mount.path());
+            let sent = send_story_pack_to_device(
+                &scanner,
+                &writer,
+                &SendStoryPackRequest {
+                    device_identifier,
+                    pack: scratch_story_pack(&audio_name, &image_name),
+                    media_dir: media.path().to_path_buf(),
+                },
+                Duration::from_millis(500),
+                &|tick| ticks.lock().unwrap().push(tick),
+            )
+            .expect("send");
+            let ticks = ticks.into_inner().unwrap();
+            // One scale: the percent never goes back, whatever the phase.
+            assert!(
+                ticks.windows(2).all(|w| w[0].percent <= w[1].percent),
+                "{ticks:?}"
+            );
+            (sent, ticks)
+        };
+
+        // A story the device does not hold: prepared, then written. Nothing
+        // is read back, and the write is named BEFORE the first device byte,
+        // where the preparation ended.
+        let (written, ticks) = send();
+        assert!(!written.already_up_to_date());
+        assert_eq!(
+            phases(&ticks),
+            vec![SendPhase::Preparing, SendPhase::Writing]
+        );
+        let first_write = ticks
+            .iter()
+            .position(|tick| tick.phase == SendPhase::Writing)
+            .expect("the write is reported");
+        assert_eq!(ticks[first_write].percent, ticks[first_write - 1].percent);
+        assert_eq!(ticks.last().map(|tick| tick.percent), Some(PROGRESS_END));
+        assert_eq!(writer.files_read_back(), 0);
+
+        // The same story again, nothing remembered: prepared, compared with
+        // the device — and never said to be written.
+        let (found, ticks) = send();
+        assert!(found.already_up_to_date());
+        assert_eq!(
+            phases(&ticks),
+            vec![SendPhase::Preparing, SendPhase::Comparing]
+        );
+        assert!(
+            ticks.iter().all(|tick| tick.percent < PROGRESS_END),
+            "the share of the write is never reached: {ticks:?}"
+        );
+
+        // A media of the device differs by its bytes alone: prepared,
+        // compared, THEN written — the three phases, on one scale.
+        let sound = mount
+            .path()
+            .join(".content")
+            .join(&written.short_id)
+            .join("sf/000/1234ABCD");
+        let mut bytes = std::fs::read(&sound).expect("read the sound");
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        std::fs::write(&sound, bytes).expect("damage the sound");
+        let (repaired, ticks) = send();
+        assert!(!repaired.already_up_to_date());
+        assert_eq!(
+            phases(&ticks),
+            vec![
+                SendPhase::Preparing,
+                SendPhase::Comparing,
+                SendPhase::Writing
+            ]
+        );
+        assert_eq!(ticks.last().map(|tick| tick.percent), Some(PROGRESS_END));
     }
 
     #[test]
@@ -3469,7 +3595,12 @@ mod tests {
                 media_dir: media.path().to_path_buf(),
             },
             Duration::from_secs(30),
-            &|pct| ticks.lock().unwrap().push((pct, started.elapsed())),
+            &|tick| {
+                ticks
+                    .lock()
+                    .unwrap()
+                    .push((tick.percent, started.elapsed()))
+            },
         )
         .expect("send the real episode story pack");
         let elapsed = started.elapsed();

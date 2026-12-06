@@ -24,6 +24,14 @@ const mockDeleteDevice = vi.fn();
 const mockDeleteDeviceStories = vi.fn();
 const mockReorder = vi.fn();
 const mockSendPack = vi.fn();
+/** The progress callback the route handed the last send, so a test can
+ *  stream the ticks Rust would. */
+let lastSendProgress:
+  | ((progress: {
+      percent: number;
+      phase: "preparing" | "comparing" | "writing";
+    }) => void)
+  | undefined;
 const mockTransferPreview = vi.fn();
 const mockStoryValidation = vi.fn();
 const mockCatalogStatus = vi.fn();
@@ -219,7 +227,13 @@ vi.mock("../../ipc/commands/device-send", async () => {
   >("../../ipc/commands/device-send");
   return {
     ...actual,
-    sendPackToDevice: (input: unknown) => mockSendPack(input),
+    sendPackToDevice: (
+      input: unknown,
+      onProgress?: typeof lastSendProgress,
+    ) => {
+      lastSendProgress = onProgress;
+      return mockSendPack(input);
+    },
   };
 });
 
@@ -511,6 +525,7 @@ describe("<LibraryRoute />", () => {
     mockDeleteDeviceStories.mockReset();
     mockReorder.mockReset();
     mockSendPack.mockReset();
+    lastSendProgress = undefined;
     // Default: the transfer-preview read folds away (noDevice) so the
     // comparison stays sober unless a test opts into a readable comparison.
     mockTransferPreview.mockReset();
@@ -5320,6 +5335,159 @@ describe("<LibraryRoute />", () => {
     expect(mockSendPack).toHaveBeenCalledTimes(1);
   }, 15000);
 
+  it("says a send is being prepared until it writes, and never calls sent a story found on the device", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    const sendableV3 = {
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    };
+    mockDevice.mockResolvedValue(sendableV3);
+    const packUuid = "abababab-abab-abab-abab-ababfac5562d";
+    // The story IS on the device, and nothing vouches for it yet: it went
+    // there before sends were remembered, or from another computer. No
+    // `upToDate` stamp, so its send is offered.
+    mockDeviceLibrary.mockResolvedValue({
+      ...readableTwo,
+      stories: [
+        ...readableTwo.stories,
+        {
+          ...readableTwo.stories[0],
+          uuid: packUuid,
+          shortId: "FAC5562D",
+          alreadyImported: true,
+          localStoryId: "s1",
+          title: "Le soleil",
+          titleSource: "unofficial",
+        },
+      ],
+    });
+    mockStoryValidation.mockResolvedValue(presumedTransferableValidation);
+    let settle!: (outcome: unknown) => void;
+    mockSendPack.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          settle = resolve;
+        }),
+    );
+    renderLibrary();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Le soleil, Sur la Lunii" }),
+    );
+    const panel = openDetails();
+    const send = within(panel).getByRole("button", {
+      name: /envoyer vers la lunii/i,
+    });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(1));
+
+    // Before the first tick, and while Rust prepares the pack and compares
+    // it with what the device holds: a preparation, never a send.
+    expect(
+      within(panel).getByRole("progressbar", {
+        name: "Préparation de l'envoi…",
+      }),
+    ).toBeInTheDocument();
+    act(() => lastSendProgress?.({ percent: 40, phase: "preparing" }));
+    expect(
+      within(panel).getByRole("progressbar", {
+        name: "Préparation de l'envoi… 40\u00a0%",
+      }),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText(/Envoi en cours/)).not.toBeInTheDocument();
+    // Everything says "the same story": Rust reads the device back and
+    // compares, and the bar says that — still not a send.
+    act(() => lastSendProgress?.({ percent: 55, phase: "comparing" }));
+    expect(
+      within(panel).getByRole("progressbar", {
+        name: "Comparaison avec la Lunii… 55\u00a0%",
+      }),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText(/Envoi en cours/)).not.toBeInTheDocument();
+
+    // The device held the story as it is: nothing was written, and nothing
+    // on the way said otherwise.
+    await act(async () => {
+      settle({
+        packUuid,
+        imageCount: 2,
+        audioCount: 3,
+        alreadyUpToDate: true,
+        deviceIdentifier: sendableV3.deviceIdentifier,
+      });
+    });
+    expect(
+      await within(panel).findByText("déjà à jour sur la Lunii"),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByText(
+        "Rien à renvoyer : l'appareil a déjà cette histoire telle qu'elle est.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).queryByText("Pack envoyé sur l'appareil."),
+    ).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("progressbar")).not.toBeInTheDocument();
+  });
+
+  it("says a send is in progress from the moment Rust writes to the device", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    const sendableV3 = {
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    };
+    mockDevice.mockResolvedValue(sendableV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    mockStoryValidation.mockResolvedValue(presumedTransferableValidation);
+    mockSendPack.mockImplementation(() => new Promise(() => {}));
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const panel = openDetails();
+    const send = within(panel).getByRole("button", {
+      name: /envoyer vers la lunii/i,
+    });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(1));
+
+    act(() => lastSendProgress?.({ percent: 55, phase: "preparing" }));
+    expect(
+      within(panel).getByRole("progressbar", {
+        name: "Préparation de l'envoi… 55\u00a0%",
+      }),
+    ).toBeInTheDocument();
+    // The same percent, another phase: Rust names the write before its
+    // first byte, and the screen follows the phase — never a threshold.
+    act(() => lastSendProgress?.({ percent: 55, phase: "writing" }));
+    expect(
+      within(panel).getByRole("progressbar", { name: "Envoi en cours… 55\u00a0%" }),
+    ).toBeInTheDocument();
+    act(() => lastSendProgress?.({ percent: 80, phase: "writing" }));
+    expect(
+      within(panel).getByRole("progressbar", { name: "Envoi en cours… 80\u00a0%" }),
+    ).toBeInTheDocument();
+  });
+
   // ----- SEVERAL selected stories sent in one gesture -----
 
   it("mapBulkSendGate sends every selected story that can become a pack, on the pack engine only", () => {
@@ -6474,6 +6642,44 @@ describe("<LibraryRoute />", () => {
         true,
       ),
     ).toEqual({ kind: "sent", imageCount: 1, audioCount: 7 });
+  });
+
+  it("names the phase of a running send: its preparation, then its write", () => {
+    // Preparing — the pack is read, converted and compared with what the
+    // device holds — is never worded as a send in progress.
+    expect(
+      mapArchiveSendToTransferView(
+        { kind: "sending", progress: null, phase: "preparing" },
+        "s1",
+        1,
+        true,
+      ),
+    ).toEqual({ kind: "transferring", progress: null, phase: "prepare" });
+    expect(
+      mapArchiveSendToTransferView(
+        { kind: "sending", progress: 40, phase: "preparing" },
+        "s1",
+        1,
+        true,
+      ),
+    ).toEqual({ kind: "transferring", progress: 0.4, phase: "prepare" });
+    // Comparing — the device is read back — is no send either.
+    expect(
+      mapArchiveSendToTransferView(
+        { kind: "sending", progress: 40, phase: "comparing" },
+        "s1",
+        1,
+        true,
+      ),
+    ).toEqual({ kind: "transferring", progress: 0.4, phase: "compare" });
+    expect(
+      mapArchiveSendToTransferView(
+        { kind: "sending", progress: 40, phase: "writing" },
+        "s1",
+        1,
+        true,
+      ),
+    ).toEqual({ kind: "transferring", progress: 0.4, phase: "transfer" });
   });
 
   it("copies a device story: authoritative re-reads on both sides, preserved selection, flipped CTA (AC1+AC2)", async () => {

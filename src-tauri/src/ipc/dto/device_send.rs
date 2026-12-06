@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::application::device::send::SentToDevice;
+use crate::application::device::send::{SendPhase, SendProgress, SentToDevice};
 
 /// Input accepted by the `send_pack_to_device` Tauri command. EXACTLY the two
 /// identifiers the UI legitimately holds: the opaque hashed `deviceIdentifier`
@@ -14,6 +14,43 @@ use crate::application::device::send::SentToDevice;
 pub struct SendPackToDeviceInputDto {
     pub device_identifier: String,
     pub story_id: String,
+}
+
+/// One tick of a running `send_pack_to_device`, streamed over its progress
+/// channel: the integer percent (0..=99) of the whole work, and the phase the
+/// send is in. A SIGNAL only — the settled outcome is the command's return
+/// value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendPackProgressDto {
+    pub percent: u8,
+    pub phase: SendPackPhaseDto,
+}
+
+/// The phase of a running send, in the order it goes through them:
+/// `preparing` (the pack is read and converted), `comparing` (the device
+/// seems to hold the very pack: its media are read back and compared byte
+/// for byte — skipped otherwise), `writing`. NOTHING is written before
+/// `writing`, and a send that finds the story on the device never reaches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendPackPhaseDto {
+    Preparing,
+    Comparing,
+    Writing,
+}
+
+impl SendPackProgressDto {
+    pub fn from_progress(progress: SendProgress) -> Self {
+        Self {
+            percent: progress.percent,
+            phase: match progress.phase {
+                SendPhase::Preparing => SendPackPhaseDto::Preparing,
+                SendPhase::Comparing => SendPackPhaseDto::Comparing,
+                SendPhase::Writing => SendPackPhaseDto::Writing,
+            },
+        }
+    }
 }
 
 /// Outcome of a settled `send_pack_to_device`: the pack facts the UI echoes.
@@ -122,6 +159,29 @@ mod tests {
         assert!(v.get("firmwareCohort").is_none());
         assert!(v.get("shortId").is_none());
         assert!(v.get("effect").is_none());
+    }
+
+    #[test]
+    fn a_progress_tick_names_its_percent_and_its_phase() {
+        let tick = |percent, phase| {
+            serde_json::to_value(SendPackProgressDto::from_progress(SendProgress {
+                percent,
+                phase,
+            }))
+            .expect("ser")
+        };
+        assert_eq!(
+            tick(12, SendPhase::Preparing),
+            serde_json::json!({ "percent": 12, "phase": "preparing" })
+        );
+        assert_eq!(
+            tick(40, SendPhase::Comparing),
+            serde_json::json!({ "percent": 40, "phase": "comparing" })
+        );
+        assert_eq!(
+            tick(99, SendPhase::Writing),
+            serde_json::json!({ "percent": 99, "phase": "writing" })
+        );
     }
 
     #[test]

@@ -42,6 +42,7 @@ describe("<DevicePackBulkSendStatus />", () => {
       done: 1,
       current: SECOND,
       progress: 50,
+      phase: "writing",
       sent: 1,
       upToDate: 0,
       failed: 0,
@@ -52,26 +53,81 @@ describe("<DevicePackBulkSendStatus />", () => {
       name: "Envoi en cours… 1 / 4",
     });
     expect(bar).toHaveAttribute("aria-valuenow", "38");
-    expect(screen.getByText("La deuxième : 50 %")).toBeInTheDocument();
+    expect(screen.getByText("La deuxième : envoi 50 %")).toBeInTheDocument();
     await userEvent.click(
       screen.getByRole("button", { name: "Arrêter après cette histoire" }),
     );
     expect(onStop).toHaveBeenCalledTimes(1);
   });
 
-  it("names the story alone before its first tick, and acknowledges a requested stop", () => {
+  it("says a story is being prepared until its send writes to the device", () => {
+    const { unmount } = renderStatus({
+      kind: "sending",
+      total: 2,
+      done: 0,
+      current: FIRST,
+      progress: 30,
+      phase: "preparing",
+      sent: 0,
+      upToDate: 0,
+      failed: 0,
+      stopRequested: false,
+    });
+    // Nothing is written yet: a story the device already holds stops here,
+    // and was never said to be sent.
+    expect(
+      screen.getByText("La première : préparation 30 %"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/envoi \d+ %/)).not.toBeInTheDocument();
+    unmount();
+    // The device seems to hold the story: it is read back and compared —
+    // still nothing written.
+    const compared = renderStatus({
+      kind: "sending",
+      total: 2,
+      done: 0,
+      current: FIRST,
+      progress: 50,
+      phase: "comparing",
+      sent: 0,
+      upToDate: 0,
+      failed: 0,
+      stopRequested: false,
+    });
+    expect(
+      screen.getByText("La première : comparaison 50 %"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/envoi \d+ %/)).not.toBeInTheDocument();
+    compared.unmount();
+    renderStatus({
+      kind: "sending",
+      total: 2,
+      done: 0,
+      current: FIRST,
+      progress: 70,
+      phase: "writing",
+      sent: 0,
+      upToDate: 0,
+      failed: 0,
+      stopRequested: false,
+    });
+    expect(screen.getByText("La première : envoi 70 %")).toBeInTheDocument();
+  });
+
+  it("names the story and its preparation before its first tick, and acknowledges a requested stop", () => {
     renderStatus({
       kind: "sending",
       total: 2,
       done: 0,
       current: FIRST,
       progress: null,
+      phase: "preparing",
       sent: 0,
       upToDate: 0,
       failed: 0,
       stopRequested: true,
     });
-    expect(screen.getByText("La première")).toBeInTheDocument();
+    expect(screen.getByText("La première : préparation")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Arrêt après cette histoire…" }),
     ).toBeDisabled();

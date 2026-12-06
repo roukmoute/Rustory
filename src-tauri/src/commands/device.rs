@@ -9,7 +9,9 @@ use crate::application::device::delete::{
 use crate::application::device::import::ImportDeviceStoryRequest;
 use crate::application::device::library::DeviceLibraryOutcome;
 use crate::application::device::reorder::ReorderDeviceStoriesRequest;
-use crate::application::device::send::{SendArchiveRequest, SendEffect, SendStoryPackRequest};
+use crate::application::device::send::{
+    SendArchiveRequest, SendEffect, SendProgress, SendStoryPackRequest,
+};
 use crate::application::device::send_record::{known_sends, packs_held_as_sent, record_send};
 use crate::application::device::story_pack::plan_story_pack;
 use crate::application::device::title::{
@@ -26,8 +28,8 @@ use crate::ipc::dto::{
     DeleteDeviceStoryInputDto, DeleteDeviceStoryOutcomeDto, DeviceLibraryDto, DeviceStoryTitleDto,
     ImportDeviceStoryInputDto, ImportDeviceStoryOutcomeDto, ReadStoryValidationInputDto,
     ReadTransferPreviewInputDto, ReorderDeviceStoriesInputDto, ReorderDeviceStoriesOutcomeDto,
-    SendPackToDeviceInputDto, SendPackToDeviceOutcomeDto, SetDeviceStoryTitleInputDto,
-    StoryValidationDto, TransferPreviewDto,
+    SendPackProgressDto, SendPackToDeviceInputDto, SendPackToDeviceOutcomeDto,
+    SetDeviceStoryTitleInputDto, StoryValidationDto, TransferPreviewDto,
 };
 use crate::AppState;
 
@@ -804,10 +806,12 @@ pub async fn send_pack_to_device(
     app: AppHandle,
     state: State<'_, AppState>,
     input: SendPackToDeviceInputDto,
-    // Streams the send's integer percent (0..99) so a big pack never looks
-    // frozen. Progress is a SIGNAL only — the settled outcome is the return
-    // value; a dropped channel never changes what was written.
-    on_progress: Channel<u8>,
+    // Streams the send's integer percent (0..99) and the phase it is in —
+    // preparing, comparing with the device (nothing written) or writing —
+    // so a big pack never looks frozen and the screen never calls "sending"
+    // what writes nothing. Progress is a SIGNAL only — the settled outcome
+    // is the return value; a dropped channel never changes what was written.
+    on_progress: Channel<SendPackProgressDto>,
 ) -> Result<SendPackToDeviceOutcomeDto, AppError> {
     if !is_32_lowercase_hex(&input.device_identifier) {
         return Err(invalid_send_input("invalid_device_identifier"));
@@ -861,13 +865,14 @@ pub async fn send_pack_to_device(
     let started = Instant::now();
 
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        // Forward only on an integer-percent CHANGE — the send already reports
-        // integers, so this just dedups (bounded IPC, no per-file flood).
-        let last = std::cell::Cell::new(-1i16);
-        let forward = |pct: u8| {
-            if i16::from(pct) != last.get() {
-                last.set(i16::from(pct));
-                let _ = on_progress.send(pct);
+        // Forward only on a CHANGE of the integer percent or of the phase —
+        // the send already reports integers, so this just dedups (bounded
+        // IPC, no per-file flood).
+        let last = std::cell::Cell::new(None);
+        let forward = |tick: SendProgress| {
+            if last.get() != Some(tick) {
+                last.set(Some(tick));
+                let _ = on_progress.send(SendPackProgressDto::from_progress(tick));
             }
         };
         match source {

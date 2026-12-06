@@ -2,13 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { sendPackToDevice } from "../../../ipc/commands/device-send";
 import { toAppError, type AppError } from "../../../shared/errors/app-error";
-import type { SendPackToDeviceOutcome } from "../../../shared/ipc-contracts/device-send";
+import type {
+  SendPackPhase,
+  SendPackToDeviceOutcome,
+} from "../../../shared/ipc-contracts/device-send";
 
 export type DevicePackSendStatus =
   | { kind: "idle" }
   // `progress` is the integer percent (0..99) streamed by the send, or `null`
   // before the first tick (a fresh send with no reliable fraction yet).
-  | { kind: "sending"; progress: number | null }
+  // `phase` is what the send is doing: `preparing`, then `comparing` when
+  // Rust reads the device back, `writing` only once it writes there — a
+  // send that finds the story on the device never does.
+  | { kind: "sending"; progress: number | null; phase: SendPackPhase }
   | {
       kind: "sent";
       packUuid: string;
@@ -75,19 +81,19 @@ export function useDevicePackSend(
       try {
         if (mountedRef.current) {
           setTargetStoryId(storyId);
-          setStatus({ kind: "sending", progress: null });
+          setStatus({ kind: "sending", progress: null, phase: "preparing" });
         }
         let outcome: SendPackToDeviceOutcome;
         try {
           outcome = await sendPackToDevice(
             { deviceIdentifier, storyId },
-            (percent) => {
+            ({ percent, phase }) => {
               if (!mountedRef.current) return;
               // Only refresh the in-flight bar — a late tick after the flow
               // settled (sent / failed) must never resurrect "sending".
               setStatus((prev) =>
                 prev.kind === "sending"
-                  ? { kind: "sending", progress: percent }
+                  ? { kind: "sending", progress: percent, phase }
                   : prev,
               );
             },

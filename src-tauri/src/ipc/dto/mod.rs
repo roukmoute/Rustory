@@ -29,7 +29,9 @@ pub use device_delete::{
 pub use device_import::{ImportDeviceStoryInputDto, ImportDeviceStoryOutcomeDto};
 pub use device_library::{DeviceLibraryDto, DeviceStoryDto, PackTitleSourceDto};
 pub use device_reorder::{ReorderDeviceStoriesInputDto, ReorderDeviceStoriesOutcomeDto};
-pub use device_send::{SendPackToDeviceInputDto, SendPackToDeviceOutcomeDto};
+pub use device_send::{
+    SendPackPhaseDto, SendPackProgressDto, SendPackToDeviceInputDto, SendPackToDeviceOutcomeDto,
+};
 pub use device_title::{DeviceStoryTitleDto, SetDeviceStoryTitleInputDto};
 pub use import_export::{
     AcceptArchiveCreationInputDto, AcceptArtifactImportInputDto, AcceptStructuredCreationInputDto,

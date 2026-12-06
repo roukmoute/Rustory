@@ -3,6 +3,7 @@ import type React from "react";
 import { Button, ProgressIndicator, StateChip } from "../../../shared/ui";
 import type { StateChipTone } from "../../../shared/ui/StateChip";
 import type { SupportedFamilyDto } from "../../../shared/ipc-contracts/device";
+import type { SendPackPhase } from "../../../shared/ipc-contracts/device-send";
 import type {
   BulkSendResult,
   DevicePackBulkSendStatus as BulkSendStatus,
@@ -21,6 +22,13 @@ export interface DevicePackBulkSendStatusProps {
    *  batch that left nothing to look into. */
   onDismiss?: () => void;
 }
+
+/** What the story in progress of a batch is at, in one word. */
+const BULK_PHASE_LABEL: Record<SendPackPhase, string> = {
+  preparing: "préparation",
+  comparing: "comparaison",
+  writing: "envoi",
+};
 
 /** `sur la Lunii` for a Lunii, `sur l'appareil` for another family. */
 function onTheDevice(family: SupportedFamilyDto | null | undefined): string {
@@ -73,7 +81,11 @@ export function DevicePackBulkSendStatus({
         />
         <p className="device-bulk-send__current">
           {status.current.title}
-          {status.progress != null ? ` : ${status.progress} %` : ""}
+          {/* What the story in progress is at: neither its preparation
+              nor its comparison with the device writes anything — a story
+              the device already holds stops there. */}
+          {` : ${BULK_PHASE_LABEL[status.phase]}`}
+          {status.progress != null ? ` ${status.progress} %` : ""}
         </p>
         <Button
           variant="quiet"

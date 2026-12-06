@@ -14,7 +14,45 @@
  * the identifier the device answers to once the send settled.
  * Family-neutral (no family/cohort on the wire). There is no `cancelled`
  * variant — the gesture is a single CTA click, like the delete flow.
+ *
+ * Progress: while the send runs, ticks arrive over a channel — the integer
+ * percent of the whole work and the PHASE the send is in, in this order:
+ * `preparing` (the pack is read and converted), `comparing` (the device
+ * seems to hold the very pack: its media are read back and compared byte
+ * for byte — skipped otherwise), `writing` (the device write). Nothing is
+ * written before `writing`, and a send that finds the story on the device
+ * never reaches it.
  */
+
+/** The phase of a running send. */
+export type SendPackPhase = "preparing" | "comparing" | "writing";
+
+/** One tick of a running send. */
+export interface SendPackProgress {
+  /** Integer percent of the whole work, 0..99 (100 is the settled outcome). */
+  percent: number;
+  phase: SendPackPhase;
+}
+
+/** Normalize a raw progress tick: the percent rounded and clamped to 0..99,
+ *  the phase one of the two known. `null` for anything else — a tick is a
+ *  signal, a malformed one is dropped, never surfaced. */
+export function parseSendPackProgress(value: unknown): SendPackProgress | null {
+  if (typeof value !== "object" || value === null) return null;
+  const c = value as Record<string, unknown>;
+  if (typeof c.percent !== "number" || !Number.isFinite(c.percent)) return null;
+  if (
+    c.phase !== "preparing" &&
+    c.phase !== "comparing" &&
+    c.phase !== "writing"
+  ) {
+    return null;
+  }
+  return {
+    percent: Math.max(0, Math.min(99, Math.round(c.percent))),
+    phase: c.phase,
+  };
+}
 
 export interface SendPackToDeviceInput {
   /** 32 lowercase hex chars — mirrors `compute_device_identifier`. */
@@ -31,9 +69,9 @@ export interface SendPackToDeviceOutcome {
   /** Distinct audio assets written with the pack. */
   audioCount: number;
   /** `true` when NOTHING was written: the device already held this exact
-   *  story — sent before from the same source, every file still there.
-   *  Rust decides it at the moment of the send, whatever the screen said
-   *  before the click. */
+   *  story — a send the library remembered, or the device's own files
+   *  compared with the pack about to be written. Rust decides it at the
+   *  moment of the send, whatever the screen said before the click. */
   alreadyUpToDate: boolean;
   /** The identifier the device answers to NOW that the pack is written: it
    *  follows the device's pack index, which a pack ADDED to the device
