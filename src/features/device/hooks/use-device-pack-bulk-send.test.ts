@@ -26,6 +26,7 @@ function sentOutcome(pack: string, deviceIdentifier: string | null) {
     packUuid: `abababab-abab-abab-abab-00000000000${pack}`,
     imageCount: 1,
     audioCount: 2,
+    alreadyUpToDate: false,
     deviceIdentifier,
   };
 }
@@ -90,6 +91,7 @@ describe("useDevicePackBulkSend", () => {
     expect(status).toMatchObject({
       total: 3,
       sent: 3,
+      upToDate: 0,
       failed: 0,
       notSent: 0,
       stoppedBy: null,
@@ -125,6 +127,7 @@ describe("useDevicePackBulkSend", () => {
       current: STORIES[0],
       progress: null,
       sent: 0,
+      upToDate: 0,
       failed: 0,
       stopRequested: false,
     });
@@ -138,6 +141,42 @@ describe("useDevicePackBulkSend", () => {
     // A late tick of the first story never resurrects "sending".
     act(() => tick?.(90));
     expect(result.current.status.kind).toBe("done");
+  });
+
+  it("counts apart a story the device already held, and goes on with the same device", async () => {
+    vi.mocked(sendPackToDevice)
+      .mockResolvedValueOnce(sentOutcome("a", DEVICE_1))
+      // Rust found the device already holding the second story as it is:
+      // nothing written, the pack index did not move.
+      .mockResolvedValueOnce({
+        ...sentOutcome("b", DEVICE_1),
+        alreadyUpToDate: true,
+      })
+      .mockResolvedValueOnce(sentOutcome("c", DEVICE_2));
+    const { result } = renderHook(() => useDevicePackBulkSend());
+
+    await act(async () => {
+      await result.current.start(DEVICE_0, STORIES);
+    });
+
+    expect(
+      vi.mocked(sendPackToDevice).mock.calls.map(([input]) => input.deviceIdentifier),
+    ).toEqual([DEVICE_0, DEVICE_1, DEVICE_1]);
+    const status = result.current.status;
+    if (status.kind !== "done") throw new Error("done expected");
+    expect(status).toMatchObject({
+      total: 3,
+      sent: 2,
+      upToDate: 1,
+      failed: 0,
+      notSent: 0,
+      stoppedBy: null,
+    });
+    expect(status.results.map((r) => [r.kind, r.story.title])).toEqual([
+      ["sent", "La première"],
+      ["upToDate", "La deuxième"],
+      ["sent", "La troisième"],
+    ]);
   });
 
   it("never aborts the batch on one story's own refusal, and keeps the same device", async () => {
@@ -179,6 +218,7 @@ describe("useDevicePackBulkSend", () => {
     if (status.kind !== "done") throw new Error("done expected");
     expect(status).toMatchObject({
       sent: 1,
+      upToDate: 0,
       failed: 1,
       notSent: 1,
       stoppedBy: "deviceLost",
@@ -203,6 +243,7 @@ describe("useDevicePackBulkSend", () => {
     expect(result.current.status).toMatchObject({
       kind: "done",
       sent: 1,
+      upToDate: 0,
       failed: 0,
       notSent: 2,
       stoppedBy: "deviceLost",
@@ -232,6 +273,7 @@ describe("useDevicePackBulkSend", () => {
     if (status.kind !== "done") throw new Error("done expected");
     expect(status).toMatchObject({
       sent: 1,
+      upToDate: 0,
       failed: 0,
       notSent: 2,
       stoppedBy: "stopRequested",

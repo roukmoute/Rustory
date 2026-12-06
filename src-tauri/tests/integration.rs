@@ -27,6 +27,9 @@ mod pack_batch_send;
 #[path = "integration/device_batch_delete.rs"]
 mod device_batch_delete;
 
+#[path = "integration/send_unchanged.rs"]
+mod send_unchanged;
+
 #[path = "integration/story_drafts_migration.rs"]
 mod story_drafts_migration;
 

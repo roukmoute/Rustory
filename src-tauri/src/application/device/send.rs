@@ -16,21 +16,32 @@
 //! flow re-keys the ciphering for the TARGET device (its own `.md` content
 //! key), so a pack made for one device plays on another. Synchronous by
 //! design (the command hands it to `spawn_blocking`).
+//!
+//! A story the device ALREADY holds as it is now is not sent again
+//! ([`send_archive_unless_held`] / [`send_story_pack_unless_held`]): what a
+//! send is built from is summed up in a fingerprint BEFORE any conversion
+//! ([`source_fingerprint`]), and compared with the one remembered for this
+//! very device. Equal fingerprints and a device that still holds the files
+//! that send wrote mean there is nothing to write.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::domain::device::{
     check_device_space, format_device_bytes, transcode_pack, DeviceFamily, DeviceProfile,
-    DeviceSpaceVerdict, FirmwareCohort, StudioStoryPack, SupportedOperation, LUNII_PRIMARY_MARKER,
+    DeviceSpaceVerdict, FirmwareCohort, StudioStoryPack, SupportedOperation, TranscodedPack,
+    LUNII_PRIMARY_MARKER,
 };
 use crate::domain::import::MAX_ARCHIVE_MEDIA_BYTES;
 use crate::domain::shared::AppError;
 use crate::domain::transfer::short_id_from_pack_uuid;
 use crate::infrastructure::device::{
-    assemble_v3_pack, audio_is_device_ready, to_device_audio, to_device_image, AssembleError,
-    AssetConvertError, DeviceScanner, DeviceV3PackWriter, WriteProgress,
+    assemble_v3_pack, audio_is_device_ready, compute_device_key, pack_manifest, to_device_audio,
+    to_device_image, AssembleError, AssetConvertError, DeviceScanner, DeviceV3PackWriter,
+    WriteProgress,
 };
 use crate::infrastructure::filesystem::{read_media, NodeMediaError, WEB_MAX_MEDIA_BYTES};
 
@@ -85,6 +96,29 @@ pub struct SendStoryPackRequest {
     pub media_dir: PathBuf,
 }
 
+/// A past send of the story being sent, as the library remembers it: the
+/// device it went to, the pack it was written as, what it was built from and
+/// the files it left there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownSend {
+    /// The device's stable key ([`compute_device_key`]).
+    pub device_key: String,
+    pub pack_uuid: String,
+    /// See [`source_fingerprint`].
+    pub source_fingerprint: String,
+    /// See [`pack_manifest`].
+    pub content_manifest: String,
+}
+
+/// What a send that WROTE a pack leaves to remember, so the same story is
+/// not sent to the same device twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendRecord {
+    pub device_key: String,
+    pub source_fingerprint: String,
+    pub content_manifest: String,
+}
+
 /// Result of a settled send, echoed to the UI. Family/cohort feed the
 /// diagnostic event only (never the wire — family-neutral outcome).
 #[derive(Debug, Clone)]
@@ -95,6 +129,13 @@ pub struct SentToDevice {
     pub audio_count: usize,
     pub family: DeviceFamily,
     pub firmware_cohort: FirmwareCohort,
+    /// `true` when NOTHING was written: the device already held this exact
+    /// story. The pack facts above still describe it.
+    pub already_up_to_date: bool,
+    /// What to remember of a send that wrote a pack. `None` when nothing
+    /// was written, or when the source has no fingerprint (the next send of
+    /// that story is then simply not skipped).
+    pub record: Option<SendRecord>,
     /// The identifier the device answers to ONCE the pack is written. A
     /// device's identifier follows its pack index, so a pack ADDED to it
     /// changes it (a pack replaced leaves it as it was). Read back from the
@@ -125,10 +166,26 @@ fn identifier_after_write(scanner: &dyn DeviceScanner, mount_path: &Path) -> Opt
     }
 }
 
+/// Send the archive, whatever the device already holds.
 pub fn send_archive_to_device(
     scanner: &dyn DeviceScanner,
     writer: &dyn DeviceV3PackWriter,
     request: &SendArchiveRequest,
+    budget: Duration,
+    on_progress: &dyn Fn(u8),
+) -> Result<SentToDevice, AppError> {
+    send_archive_unless_held(scanner, writer, request, &[], budget, on_progress)
+}
+
+/// Send the archive UNLESS the device already holds it as it is: one of the
+/// story's `known_sends` went to this very device, from the same source, and
+/// the device still holds the files it wrote. Nothing is then written and
+/// the result says so ([`SentToDevice::already_up_to_date`]).
+pub fn send_archive_unless_held(
+    scanner: &dyn DeviceScanner,
+    writer: &dyn DeviceV3PackWriter,
+    request: &SendArchiveRequest,
+    known_sends: &[KnownSend],
     budget: Duration,
     on_progress: &dyn Fn(u8),
 ) -> Result<SentToDevice, AppError> {
@@ -151,16 +208,32 @@ pub fn send_archive_to_device(
         &mount_path,
         &pack,
         &mut source,
+        known_sends,
         on_progress,
     )?;
-    sent.device_identifier_after = identifier_after_write(scanner, &mount_path);
+    sent.device_identifier_after =
+        identifier_once_settled(scanner, &mount_path, &request.device_identifier, &sent);
     Ok(sent)
 }
 
+/// Send the story's pack, whatever the device already holds.
 pub fn send_story_pack_to_device(
     scanner: &dyn DeviceScanner,
     writer: &dyn DeviceV3PackWriter,
     request: &SendStoryPackRequest,
+    budget: Duration,
+    on_progress: &dyn Fn(u8),
+) -> Result<SentToDevice, AppError> {
+    send_story_pack_unless_held(scanner, writer, request, &[], budget, on_progress)
+}
+
+/// Send the story's pack UNLESS the device already holds it as it is — see
+/// [`send_archive_unless_held`].
+pub fn send_story_pack_unless_held(
+    scanner: &dyn DeviceScanner,
+    writer: &dyn DeviceV3PackWriter,
+    request: &SendStoryPackRequest,
+    known_sends: &[KnownSend],
     budget: Duration,
     on_progress: &dyn Fn(u8),
 ) -> Result<SentToDevice, AppError> {
@@ -174,10 +247,109 @@ pub fn send_story_pack_to_device(
         &mount_path,
         &request.pack,
         &mut source,
+        known_sends,
         on_progress,
     )?;
-    sent.device_identifier_after = identifier_after_write(scanner, &mount_path);
+    sent.device_identifier_after =
+        identifier_once_settled(scanner, &mount_path, &request.device_identifier, &sent);
     Ok(sent)
+}
+
+/// The identifier the device answers to once the send settled: read back
+/// after a write (a pack added changes it), and the one the send was engaged
+/// with when nothing was written (the index did not move).
+fn identifier_once_settled(
+    scanner: &dyn DeviceScanner,
+    mount_path: &Path,
+    engaged_identifier: &str,
+    sent: &SentToDevice,
+) -> Option<String> {
+    if sent.already_up_to_date {
+        Some(engaged_identifier.to_string())
+    } else {
+        identifier_after_write(scanner, mount_path)
+    }
+}
+
+/// The fingerprint of the pack archive at `archive_path` as a send would
+/// build it — what [`send_archive_unless_held`] compares. `None` when the
+/// archive cannot be read as a pack (its send would be refused anyway).
+pub fn archive_send_fingerprint(archive_path: &Path) -> Option<String> {
+    let mut source = ArchiveSource::open(archive_path).ok()?;
+    let story_json = source.read_descriptor()?;
+    let pack: StudioStoryPack = serde_json::from_slice(&story_json).ok()?;
+    pack_send_fingerprint(&pack, &mut source)
+}
+
+/// The fingerprint of a pack synthesized from a library story as a send
+/// would build it — what [`send_story_pack_unless_held`] compares. The media
+/// store names its files by content, so no file is opened.
+pub fn story_pack_send_fingerprint(pack: &StudioStoryPack) -> Option<String> {
+    pack_send_fingerprint(pack, &mut MediaStoreSource::new(PathBuf::new()))
+}
+
+fn pack_send_fingerprint(
+    pack: &StudioStoryPack,
+    source: &mut dyn PackAssetSource,
+) -> Option<String> {
+    let pack_uuid = pack_entry_uuid(pack)?;
+    let transcoded = transcode_pack(pack).ok()?;
+    source_fingerprint(&pack_uuid, &transcoded, source)
+}
+
+/// Bumped whenever the SAME source would be WRITTEN DIFFERENTLY — a change
+/// to the graph transcoding, to the image or audio normalization, to the
+/// pack assembly. Every fingerprint then differs from the ones remembered,
+/// and each story is sent once more instead of being wrongly skipped.
+const SEND_PIPELINE_VERSION: &[u8] = b"rustory-send-1";
+
+/// What a send is built FROM, summed up in one SHA-256 (lowercase hex): the
+/// pack's identity, its transcoded graph (the four index files, the night
+/// mode), and for each media the name it takes on the device and the
+/// IDENTITY of its source bytes ([`PackAssetSource::asset_identity`]).
+/// Computed before any media is read or converted, so it is cheap however
+/// big the pack is. `None` when a media has no identity (it is missing, or
+/// its source cannot tell): such a send is never skipped.
+fn source_fingerprint(
+    pack_uuid: &str,
+    transcoded: &TranscodedPack,
+    source: &mut dyn PackAssetSource,
+) -> Option<String> {
+    fn field(hasher: &mut Sha256, bytes: &[u8]) {
+        // Length-prefixed, so two fields can never be read as one.
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let mut hasher = Sha256::new();
+    field(&mut hasher, SEND_PIPELINE_VERSION);
+    field(&mut hasher, pack_uuid.as_bytes());
+    field(&mut hasher, &transcoded.ni);
+    field(&mut hasher, &transcoded.li);
+    field(&mut hasher, &transcoded.ri);
+    field(&mut hasher, &transcoded.si);
+    field(&mut hasher, &[u8::from(transcoded.night_mode)]);
+    for (kind, assets) in [
+        (b"images".as_slice(), &transcoded.images),
+        (b"audios".as_slice(), &transcoded.audios),
+    ] {
+        field(&mut hasher, kind);
+        for asset in assets {
+            field(&mut hasher, asset.device_name.as_bytes());
+            field(
+                &mut hasher,
+                source.asset_identity(&asset.source_ref)?.as_bytes(),
+            );
+        }
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut acc, b| {
+                acc.push_str(&format!("{b:02x}"));
+                acc
+            }),
+    )
 }
 
 /// Steps shared by both sends BEFORE any pack is read: the authoritative
@@ -242,6 +414,15 @@ pub(crate) trait PackAssetSource {
     fn read_asset(&mut self, name: &str) -> Result<Vec<u8>, AssetUnavailable>;
     /// The SEND refusal for an asset this source cannot provide.
     fn unavailable_asset_error(&self, name: &str, reason: AssetUnavailable) -> AppError;
+    /// A short text that changes whenever the asset's BYTES do, obtained
+    /// without reading them — what lets a send be recognized as the one
+    /// already on the device. `None` when the asset is absent or the source
+    /// has no such identity: the send is then never skipped. The default
+    /// answers `None`.
+    fn asset_identity(&mut self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
 }
 
 /// The engine proper, from a parsed pack + its asset source to the device.
@@ -251,6 +432,7 @@ fn send_pack(
     mount_path: &Path,
     pack: &StudioStoryPack,
     source: &mut dyn PackAssetSource,
+    known_sends: &[KnownSend],
     on_progress: &dyn Fn(u8),
 ) -> Result<SentToDevice, AppError> {
     let pack_uuid = pack_entry_uuid(pack).ok_or_else(|| pack_error("no_entry_node"))?;
@@ -258,6 +440,41 @@ fn send_pack(
 
     // Transcode the graph → binary index files + ordered asset lists.
     let transcoded = transcode_pack(pack).map_err(|_| pack_error("transcode"))?;
+
+    // The TARGET device's `.md` (content key + IV + SNU): it re-keys the pack
+    // for THIS device, and it is what names the device from one send to the
+    // next (its identifier follows its pack index, its metadata does not).
+    let md = std::fs::read(mount_path.join(LUNII_PRIMARY_MARKER))
+        .map_err(|_| device_write_error("md_unreadable"))?;
+    let device_key = compute_device_key(&md);
+
+    // What this send is built from, BEFORE any media is read or converted.
+    let fingerprint = source_fingerprint(&pack_uuid, &transcoded, source);
+
+    // Nothing to write: this very device was sent this very story, from the
+    // same source, and still holds every file that send wrote.
+    if let Some(fingerprint) = &fingerprint {
+        let held = known_sends.iter().any(|known| {
+            known.device_key == device_key
+                && known.pack_uuid == pack_uuid
+                && &known.source_fingerprint == fingerprint
+                && writer.holds_pack(mount_path, &pack_uuid, &known.content_manifest)
+        });
+        if held {
+            return Ok(SentToDevice {
+                pack_uuid,
+                short_id,
+                image_count: transcoded.images.len(),
+                audio_count: transcoded.audios.len(),
+                family: profile.family,
+                firmware_cohort: profile.firmware_cohort,
+                already_up_to_date: true,
+                record: None,
+                // Set by the entry points: the index did not move.
+                device_identifier_after: None,
+            });
+        }
+    }
 
     // Plan the progress: the cost of every asset (a transcode is what it
     // is BEFORE the work starts — a cheap header peek decides), then the
@@ -320,11 +537,6 @@ fn send_pack(
     }
     let assets_done = plan.asset_cost;
 
-    // The TARGET device's `.md` (content key + IV + SNU) — re-keys the pack
-    // for THIS device.
-    let md = std::fs::read(mount_path.join(LUNII_PRIMARY_MARKER))
-        .map_err(|_| device_write_error("md_unreadable"))?;
-
     // Assemble every `.content/<SHORTID>/` file (cleartext + ciphered).
     let files =
         assemble_v3_pack(&transcoded, &md, &|f| assets.get(f).cloned()).map_err(|e| match e {
@@ -360,6 +572,19 @@ fn send_pack(
         .write_pack(mount_path, &pack_uuid, &files, &write_report)
         .map_err(|_| device_write_error("write_rejected"))?;
 
+    // What to remember so this story is not sent to this device again as
+    // long as neither changes: where it went, what it was built from, and
+    // the files it left there.
+    let record = fingerprint.map(|source_fingerprint| SendRecord {
+        device_key,
+        source_fingerprint,
+        content_manifest: pack_manifest(
+            files
+                .iter()
+                .map(|file| (file.rel_path.as_str(), file.bytes.len() as u64)),
+        ),
+    });
+
     Ok(SentToDevice {
         pack_uuid,
         short_id,
@@ -367,6 +592,8 @@ fn send_pack(
         audio_count: transcoded.audios.len(),
         family: profile.family,
         firmware_cohort: profile.firmware_cohort,
+        already_up_to_date: false,
+        record,
         // Read back by the entry points, which hold the scanner.
         device_identifier_after: None,
     })
@@ -504,6 +731,20 @@ impl ArchiveSource {
 }
 
 impl PackAssetSource for ArchiveSource {
+    /// The entry's CRC-32 and size, as the archive's own directory records
+    /// them: the entry is not decompressed.
+    fn asset_identity(&mut self, name: &str) -> Option<String> {
+        for candidate in entry_candidates(name) {
+            if let Ok(entry) = self.archive.by_name(&candidate) {
+                if !entry.is_file() {
+                    return None;
+                }
+                return Some(format!("zip:{:08x}:{}", entry.crc32(), entry.size()));
+            }
+        }
+        None
+    }
+
     fn asset_size(&mut self, name: &str) -> Result<u64, AssetUnavailable> {
         for candidate in entry_candidates(name) {
             if let Ok(entry) = self.archive.by_name(&candidate) {
@@ -607,6 +848,12 @@ impl MediaStoreSource {
 }
 
 impl PackAssetSource for MediaStoreSource {
+    /// The store names each file by its content (`<hash>.<ext>`): the name
+    /// IS the identity, and no file is opened.
+    fn asset_identity(&mut self, name: &str) -> Option<String> {
+        is_bare_file_name(name).then(|| format!("store:{name}"))
+    }
+
     fn asset_size(&mut self, name: &str) -> Result<u64, AssetUnavailable> {
         if !is_bare_file_name(name) {
             return Err(AssetUnavailable::Missing);
@@ -1507,6 +1754,452 @@ mod tests {
         enqueue_v3_scan(&scanner, elsewhere.path(), b"MOCK_PI");
         let sent = send_scratch_pack(&scanner, device_identifier).expect("the send succeeded");
         assert_eq!(sent.device_identifier_after, None);
+    }
+
+    // ===== A story the device already holds is not sent again =====
+
+    /// The real writer, counting the packs it was asked to write.
+    #[derive(Default)]
+    struct CountingWriter {
+        writes: std::sync::Mutex<u32>,
+    }
+    impl CountingWriter {
+        fn writes(&self) -> u32 {
+            *self.writes.lock().unwrap()
+        }
+    }
+    impl DeviceV3PackWriter for CountingWriter {
+        fn write_pack(
+            &self,
+            mount: &Path,
+            pack_uuid: &str,
+            files: &[crate::infrastructure::device::AssembledFile],
+            progress: &dyn Fn(WriteProgress),
+        ) -> Result<(), crate::domain::transfer::TransferFailureCause> {
+            *self.writes.lock().unwrap() += 1;
+            crate::infrastructure::device::SystemDeviceV3PackWriter
+                .write_pack(mount, pack_uuid, files, progress)
+        }
+
+        fn holds_pack(&self, mount: &Path, pack_uuid: &str, manifest: &str) -> bool {
+            crate::infrastructure::device::SystemDeviceV3PackWriter
+                .holds_pack(mount, pack_uuid, manifest)
+        }
+    }
+
+    /// What the library would remember of `sent`, a send that wrote a pack.
+    fn remembered(sent: &SentToDevice) -> KnownSend {
+        let record = sent
+            .record
+            .clone()
+            .expect("a send that wrote leaves a record");
+        KnownSend {
+            device_key: record.device_key,
+            pack_uuid: sent.pack_uuid.clone(),
+            source_fingerprint: record.source_fingerprint,
+            content_manifest: record.content_manifest,
+        }
+    }
+
+    /// Send the scratch story pack to the V3 scratch mount at `root`, with
+    /// the sends the library remembers for it.
+    fn send_scratch_pack_unless_held(
+        root: &Path,
+        writer: &CountingWriter,
+        media: &Path,
+        pack: crate::domain::device::StudioStoryPack,
+        known: &[KnownSend],
+        progress: &std::sync::Mutex<Vec<u8>>,
+    ) -> SentToDevice {
+        let (scanner, device_identifier) = scratch_v3_mount_at(root);
+        send_story_pack_unless_held(
+            &scanner,
+            writer,
+            &SendStoryPackRequest {
+                device_identifier,
+                pack,
+                media_dir: media.to_path_buf(),
+            },
+            known,
+            Duration::from_millis(500),
+            &|pct| progress.lock().unwrap().push(pct),
+        )
+        .expect("the send settles")
+    }
+
+    #[test]
+    fn a_story_the_device_already_holds_is_not_written_again() {
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let writer = CountingWriter::default();
+        let progress = std::sync::Mutex::new(Vec::new());
+
+        // A first send writes the pack and says what to remember of it.
+        let first = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        assert!(!first.already_up_to_date);
+        assert_eq!(writer.writes(), 1);
+        let known = remembered(&first);
+        assert_eq!(known.device_key.len(), 64);
+        assert_eq!(known.source_fingerprint.len(), 64);
+        assert_eq!(known.content_manifest.len(), 64);
+
+        // The same story, to the same device: nothing is read, converted
+        // or written — the send settles at once and says so.
+        progress.lock().unwrap().clear();
+        let second = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            std::slice::from_ref(&known),
+            &progress,
+        );
+        assert!(second.already_up_to_date);
+        assert_eq!(writer.writes(), 1, "no second write");
+        assert!(second.record.is_none(), "nothing new to remember");
+        assert_eq!(second.pack_uuid, first.pack_uuid);
+        assert_eq!(
+            (second.image_count, second.audio_count),
+            (first.image_count, first.audio_count)
+        );
+        assert!(progress.lock().unwrap().is_empty(), "no work, no progress");
+        // The pack index did not move: the device still answers to the
+        // identifier the send was engaged with, without a second scan.
+        assert_eq!(second.device_identifier_after, Some(mock_identifier()));
+    }
+
+    #[test]
+    fn a_story_that_changed_since_its_send_is_written_again() {
+        use crate::domain::device::{synthesize_sequential_pack, EpisodeAssets};
+
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let writer = CountingWriter::default();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let first = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        let known = remembered(&first);
+
+        // The story lost its second episode: same pack, another graph.
+        let shorter = synthesize_sequential_pack(
+            STORY_ID,
+            &[EpisodeAssets {
+                audio_ref: audio_name.clone(),
+                image_ref: Some(image_name.clone()),
+            }],
+        );
+        let second = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            shorter,
+            std::slice::from_ref(&known),
+            &progress,
+        );
+        assert!(!second.already_up_to_date);
+        assert_eq!(writer.writes(), 2);
+        let again = remembered(&second);
+        assert_ne!(again.source_fingerprint, known.source_fingerprint);
+        // Same device: the same key, whatever its pack index became.
+        assert_eq!(again.device_key, known.device_key);
+    }
+
+    #[test]
+    fn a_story_is_written_again_when_the_device_no_longer_holds_what_was_sent() {
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let writer = CountingWriter::default();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let first = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        let known = remembered(&first);
+
+        // A sound of the pack was removed from the device behind our back.
+        let content = mount.path().join(".content").join(&first.short_id);
+        std::fs::remove_file(content.join("sf/000/1234ABCD")).expect("remove a sound");
+        let second = send_scratch_pack_unless_held(
+            mount.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            std::slice::from_ref(&known),
+            &progress,
+        );
+        assert!(!second.already_up_to_date);
+        assert_eq!(writer.writes(), 2);
+        assert!(
+            content.join("sf/000/1234ABCD").is_file(),
+            "the pack is whole again"
+        );
+    }
+
+    #[test]
+    fn a_story_sent_to_one_device_is_still_written_to_another() {
+        let first_device = tempfile::tempdir().expect("first device");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let writer = CountingWriter::default();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let first = send_scratch_pack_unless_held(
+            first_device.path(),
+            &writer,
+            media.path(),
+            scratch_story_pack(&audio_name, &image_name),
+            &[],
+            &progress,
+        );
+        let known = remembered(&first);
+
+        // Another Lunii: its own metadata marker, hence its own key. It
+        // even holds the very same files — copied from the first — and is
+        // written all the same: what the library remembers is a send to
+        // the FIRST device, and a pack is ciphered for the device it plays
+        // on.
+        let second_device = tempfile::tempdir().expect("second device");
+        scratch_v3_mount_at(second_device.path());
+        let mut md = std::fs::read(second_device.path().join(LUNII_PRIMARY_MARKER)).expect(".md");
+        md[0x1A] ^= 0xFF;
+        let writer_b = CountingWriter::default();
+        let (scanner, device_identifier) = {
+            use crate::infrastructure::device::{
+                CandidateFacts, DeviceCandidate, DeviceScanReport,
+            };
+            std::fs::write(second_device.path().join(LUNII_PRIMARY_MARKER), &md).expect(".md");
+            let scanner = MockDeviceScanner::new();
+            scanner.enqueue(Ok(DeviceScanReport {
+                candidates: vec![DeviceCandidate {
+                    mount_path: second_device.path().to_path_buf(),
+                    volume_serial: Some("MOCK_SERIAL".into()),
+                    facts: CandidateFacts::Lunii {
+                        metadata_payload: md.clone(),
+                        pi_payload: b"MOCK_PI".to_vec(),
+                        has_bt: true,
+                    },
+                }],
+                elapsed: Duration::from_millis(2),
+                truncated_due_to_timeout: false,
+            }));
+            (scanner, mock_identifier())
+        };
+        let second = send_story_pack_unless_held(
+            &scanner,
+            &writer_b,
+            &SendStoryPackRequest {
+                device_identifier,
+                pack: scratch_story_pack(&audio_name, &image_name),
+                media_dir: media.path().to_path_buf(),
+            },
+            std::slice::from_ref(&known),
+            Duration::from_millis(500),
+            &|_| {},
+        )
+        .expect("the send settles");
+        assert!(!second.already_up_to_date);
+        assert_eq!(writer_b.writes(), 1);
+        let on_second = remembered(&second);
+        assert_ne!(on_second.device_key, known.device_key);
+        // Built from the same source: the same fingerprint, on two devices.
+        assert_eq!(on_second.source_fingerprint, known.source_fingerprint);
+    }
+
+    #[test]
+    fn a_send_without_known_sends_always_writes() {
+        // The plain entry point: whatever the device holds, it writes.
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let writer = CountingWriter::default();
+        for expected in 1..=2 {
+            let (scanner, device_identifier) = scratch_v3_mount_at(mount.path());
+            let sent = send_story_pack_to_device(
+                &scanner,
+                &writer,
+                &SendStoryPackRequest {
+                    device_identifier,
+                    pack: scratch_story_pack(&audio_name, &image_name),
+                    media_dir: media.path().to_path_buf(),
+                },
+                Duration::from_millis(500),
+                &|_| {},
+            )
+            .expect("send");
+            assert!(!sent.already_up_to_date);
+            assert_eq!(writer.writes(), expected);
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_of_a_story_pack_is_the_one_its_send_remembers() {
+        use crate::domain::device::{synthesize_sequential_pack, EpisodeAssets};
+
+        let mount = tempfile::tempdir().expect("mount");
+        let (media, audio_name, image_name) = scratch_media_store();
+        let pack = scratch_story_pack(&audio_name, &image_name);
+        // Computed from the pack alone — no media directory, no device.
+        let fingerprint = story_pack_send_fingerprint(&pack).expect("a fingerprint");
+
+        let sent = send_scratch_pack_unless_held(
+            mount.path(),
+            &CountingWriter::default(),
+            media.path(),
+            pack.clone(),
+            &[],
+            &std::sync::Mutex::new(Vec::new()),
+        );
+        assert_eq!(remembered(&sent).source_fingerprint, fingerprint);
+        // Stable: the same pack, the same fingerprint.
+        assert_eq!(
+            story_pack_send_fingerprint(&pack),
+            Some(fingerprint.clone())
+        );
+
+        // Another sound (the store names a file by its content, so another
+        // name IS another content), another graph, another story: each
+        // gives another fingerprint.
+        let other_sound = format!("{}.wav", "c".repeat(56) + "1234abcd");
+        assert_ne!(
+            story_pack_send_fingerprint(&scratch_story_pack(&other_sound, &image_name)),
+            Some(fingerprint.clone())
+        );
+        let one_episode = synthesize_sequential_pack(
+            STORY_ID,
+            &[EpisodeAssets {
+                audio_ref: audio_name.clone(),
+                image_ref: Some(image_name.clone()),
+            }],
+        );
+        assert_ne!(
+            story_pack_send_fingerprint(&one_episode),
+            Some(fingerprint.clone())
+        );
+        let other_story = synthesize_sequential_pack(
+            "01a06ed9-2040-77c1-9e03-b8f429f4e955",
+            &[
+                EpisodeAssets {
+                    audio_ref: audio_name.clone(),
+                    image_ref: Some(image_name.clone()),
+                },
+                EpisodeAssets {
+                    audio_ref: audio_name,
+                    image_ref: None,
+                },
+            ],
+        );
+        assert_ne!(story_pack_send_fingerprint(&other_story), Some(fingerprint));
+    }
+
+    /// Write a zip holding `entries`, stored as they are.
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("create the zip"));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            zip.start_file(*name, options).expect("start an entry");
+            zip.write_all(bytes).expect("write an entry");
+        }
+        zip.finish().expect("finish the zip");
+    }
+
+    #[test]
+    fn the_fingerprint_of_a_pack_archive_follows_the_bytes_of_its_media_without_reading_them() {
+        let dir = tempfile::tempdir().expect("dir");
+        let descriptor = one_sound_descriptor("son.mp3");
+        let archive = |name: &str, sound: &[u8], descriptor: &str| {
+            let path = dir.path().join(name);
+            write_zip(
+                &path,
+                &[
+                    ("story.json", descriptor.as_bytes()),
+                    ("assets/son.mp3", sound),
+                ],
+            );
+            path
+        };
+        let original = archive("a.zip", b"un premier son", &descriptor);
+        let fingerprint = archive_send_fingerprint(&original).expect("a fingerprint");
+        assert_eq!(fingerprint.len(), 64);
+        // The same archive written again: the same fingerprint.
+        assert_eq!(
+            archive_send_fingerprint(&archive("b.zip", b"un premier son", &descriptor)),
+            Some(fingerprint.clone())
+        );
+        // A sound of the SAME size and name with other bytes: the archive's
+        // own checksum of the entry tells them apart.
+        assert_ne!(
+            archive_send_fingerprint(&archive("c.zip", b"un deuxiEme son", &descriptor)),
+            Some(fingerprint.clone())
+        );
+        // Another story around the same sound.
+        let other_story = descriptor.replace(STORY_ID, "01a06ed9-2040-77c1-9e03-b8f429f4e955");
+        assert_ne!(
+            archive_send_fingerprint(&archive("d.zip", b"un premier son", &other_story)),
+            Some(fingerprint)
+        );
+
+        // A media the descriptor names but the archive lacks: no
+        // fingerprint — such a send is refused anyway, never skipped.
+        let missing = dir.path().join("e.zip");
+        write_zip(&missing, &[("story.json", descriptor.as_bytes())]);
+        assert_eq!(archive_send_fingerprint(&missing), None);
+        // Not an archive at all.
+        assert_eq!(
+            archive_send_fingerprint(&dir.path().join("absent.zip")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_source_that_cannot_identify_its_media_is_never_skipped() {
+        // The default identity is "none": no fingerprint, hence no record
+        // and no skip, whatever the library remembers.
+        struct Anonymous(MediaStoreSource);
+        impl PackAssetSource for Anonymous {
+            fn asset_size(&mut self, name: &str) -> Result<u64, AssetUnavailable> {
+                self.0.asset_size(name)
+            }
+            fn peek_asset(&mut self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
+                self.0.peek_asset(name, max_bytes)
+            }
+            fn read_asset(&mut self, name: &str) -> Result<Vec<u8>, AssetUnavailable> {
+                self.0.read_asset(name)
+            }
+            fn unavailable_asset_error(&self, name: &str, reason: AssetUnavailable) -> AppError {
+                self.0.unavailable_asset_error(name, reason)
+            }
+        }
+        let (media, audio_name, image_name) = scratch_media_store();
+        let pack = scratch_story_pack(&audio_name, &image_name);
+        let transcoded = transcode_pack(&pack).expect("transcode");
+        let mut anonymous = Anonymous(MediaStoreSource::new(media.path().to_path_buf()));
+        assert_eq!(
+            source_fingerprint(STORY_ID, &transcoded, &mut anonymous),
+            None
+        );
+        // The store itself does identify them.
+        assert!(source_fingerprint(
+            STORY_ID,
+            &transcoded,
+            &mut MediaStoreSource::new(media.path().to_path_buf())
+        )
+        .is_some());
     }
 
     #[test]

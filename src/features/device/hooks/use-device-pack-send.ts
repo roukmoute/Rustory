@@ -9,7 +9,15 @@ export type DevicePackSendStatus =
   // `progress` is the integer percent (0..99) streamed by the send, or `null`
   // before the first tick (a fresh send with no reliable fraction yet).
   | { kind: "sending"; progress: number | null }
-  | { kind: "sent"; packUuid: string; imageCount: number; audioCount: number }
+  | {
+      kind: "sent";
+      packUuid: string;
+      imageCount: number;
+      audioCount: number;
+      /** `true` when nothing was written: the device already held this
+       *  exact story (Rust's verdict at the moment of the send). */
+      alreadyUpToDate: boolean;
+    }
   | { kind: "failed"; error: AppError };
 
 export interface UseDevicePackSend {
@@ -95,6 +103,7 @@ export function useDevicePackSend(
           packUuid: outcome.packUuid,
           imageCount: outcome.imageCount,
           audioCount: outcome.audioCount,
+          alreadyUpToDate: outcome.alreadyUpToDate,
         });
         // The device inventory changed → let the route re-read it so the new
         // pack appears. Guarded so a throwing callback never reclassifies a

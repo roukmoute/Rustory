@@ -37,6 +37,12 @@ export interface DeviceStoryDto {
    *  library uses to stamp its own cards « Sur la Lunii ». Absent
    *  otherwise. */
   localStoryId?: string;
+  /** That local story has NOT changed since it was sent to THIS device, and
+   *  the pack's payload folder is there: sending it again would write the
+   *  very same pack. Stamped by RUST from the send it remembers for this
+   *  device. `false` for a pack never sent from this library, sent before
+   *  sends were remembered, or changed since. */
+  upToDate: boolean;
   /** Recognized title, or `null` when no index covers this pack ("non
    *  reconnue"). Composed by RUST from the local UUID→title index. */
   title: string | null;
@@ -89,6 +95,7 @@ const ALLOWED_STORY_KEYS: ReadonlySet<string> = new Set([
   "contentPresent",
   "alreadyImported",
   "localStoryId",
+  "upToDate",
   "title",
   "titleSource",
   "thumbnail",
@@ -130,6 +137,9 @@ function isDeviceStoryDto(value: unknown): value is DeviceStoryDto {
     }
     if (!s.alreadyImported) return false;
   }
+  // "Unchanged since its send" is said of a local story: never without one.
+  if (typeof s.upToDate !== "boolean") return false;
+  if (s.upToDate && s.localStoryId === undefined) return false;
 
   // Recognition fields. `title` is either null (unrecognized) or a
   // non-empty string; `titleSource` must be null exactly when `title` is

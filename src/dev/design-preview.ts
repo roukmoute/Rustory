@@ -192,6 +192,7 @@ const deviceLibrary: DeviceLibraryDto =
           contentPresent: true,
           alreadyImported: true,
           localStoryId: story.id,
+          upToDate: false,
           title: story.title,
           titleSource: "user",
           thumbnail: null,

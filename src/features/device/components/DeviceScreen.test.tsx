@@ -32,6 +32,7 @@ function readyCollection(): DeviceStoryCollectionProps {
           hidden: false,
           contentPresent: true,
           alreadyImported: false,
+          upToDate: false,
           title: "Le voyage de Lila",
           titleSource: "user",
           thumbnail: null,

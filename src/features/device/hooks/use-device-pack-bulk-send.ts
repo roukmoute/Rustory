@@ -12,6 +12,8 @@ export interface BulkSendStory {
 /** What became of one story of the batch. */
 export type BulkSendResult =
   | { kind: "sent"; story: BulkSendStory; packUuid: string }
+  /** Nothing was written: the device already held this exact story. */
+  | { kind: "upToDate"; story: BulkSendStory; packUuid: string }
   | { kind: "failed"; story: BulkSendStory; error: AppError }
   /** Never attempted: the batch stopped before reaching it. */
   | { kind: "notSent"; story: BulkSendStory };
@@ -33,6 +35,8 @@ export type DevicePackBulkSendStatus =
       /** Its integer percent (0..99), `null` before its first tick. */
       progress: number | null;
       sent: number;
+      /** Stories the device already held as they are: not sent again. */
+      upToDate: number;
       failed: number;
       /** The user asked to stop once the story in progress is settled. */
       stopRequested: boolean;
@@ -41,6 +45,8 @@ export type DevicePackBulkSendStatus =
       kind: "done";
       total: number;
       sent: number;
+      /** Stories the device already held as they are: not sent again. */
+      upToDate: number;
       failed: number;
       /** Stories the batch never attempted. */
       notSent: number;
@@ -136,6 +142,7 @@ export function useDevicePackBulkSend(
       const total = stories.length;
       const results: BulkSendResult[] = [];
       let sent = 0;
+      let upToDate = 0;
       let failed = 0;
       let stoppedBy: BulkSendStop | null = null;
       // The identifier the NEXT send presents: the one the device was
@@ -156,6 +163,7 @@ export function useDevicePackBulkSend(
               current: story,
               progress: null,
               sent,
+              upToDate,
               failed,
               stopRequested: false,
             });
@@ -174,8 +182,19 @@ export function useDevicePackBulkSend(
                 );
               },
             );
-            sent += 1;
-            results.push({ kind: "sent", story, packUuid: outcome.packUuid });
+            if (outcome.alreadyUpToDate) {
+              // Rust found the device already holding this exact story:
+              // nothing was written, and the batch moves on at once.
+              upToDate += 1;
+              results.push({
+                kind: "upToDate",
+                story,
+                packUuid: outcome.packUuid,
+              });
+            } else {
+              sent += 1;
+              results.push({ kind: "sent", story, packUuid: outcome.packUuid });
+            }
             if (outcome.deviceIdentifier === null) {
               // Written, but the device could not be read back: nothing
               // more can be sent to it without a fresh detection.
@@ -215,8 +234,9 @@ export function useDevicePackBulkSend(
             kind: "done",
             total,
             sent,
+            upToDate,
             failed,
-            notSent: total - sent - failed,
+            notSent: total - sent - upToDate - failed,
             results,
             stoppedBy,
           });

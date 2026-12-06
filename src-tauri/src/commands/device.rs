@@ -10,6 +10,7 @@ use crate::application::device::import::ImportDeviceStoryRequest;
 use crate::application::device::library::DeviceLibraryOutcome;
 use crate::application::device::reorder::ReorderDeviceStoriesRequest;
 use crate::application::device::send::{SendArchiveRequest, SendStoryPackRequest};
+use crate::application::device::send_record::{known_sends, record_send, unchanged_sent_packs};
 use crate::application::device::story_pack::plan_story_pack;
 use crate::application::device::title::{
     record_sent_pack, resolve_local_truth, set_user_title, LocalTruth,
@@ -274,6 +275,7 @@ pub async fn read_device_library(
             family,
             firmware_cohort,
             library,
+            ..
         }) => Some(device_log::Event::DeviceLibraryRead {
             device_identifier: device_identifier.clone(),
             family: family.diagnostic_tag(),
@@ -305,7 +307,7 @@ pub async fn read_device_library(
     // device's own pack UUIDs. Fail-closed: a local-store read failure
     // surfaces a recoverable error rather than lying about local truth (which
     // would invite a duplicate copy and hide the user's own stories).
-    let local_truth = match &outcome {
+    let mut local_truth = match &outcome {
         DeviceLibraryOutcome::Readable { library, .. } => {
             let uuids: Vec<String> = library.entries.iter().map(|e| e.uuid.clone()).collect();
             resolve_device_local_truth(&state, &uuids)?
@@ -314,6 +316,19 @@ pub async fn read_device_library(
             LocalTruth::default()
         }
     };
+
+    // Which of the device's packs are UNCHANGED since they were sent from
+    // this library to this very device — so the library never offers to
+    // send a story the device already holds as it is.
+    if let DeviceLibraryOutcome::Readable {
+        device_key: Some(device_key),
+        ..
+    } = &outcome
+    {
+        if let Ok(app_data_dir) = app.path().app_data_dir() {
+            local_truth.up_to_date = unchanged_sent_packs(&state.db, &app_data_dir, device_key);
+        }
+    }
 
     Ok(DeviceLibraryDto::from_outcome(outcome, &local_truth))
 }
@@ -808,6 +823,18 @@ pub async fn send_pack_to_device(
         }
     };
 
+    // The sends remembered for this story, one per device it went to: what
+    // lets the engine recognize a device that already holds it as it is.
+    // Best-effort — a record that cannot be read is a record that is not
+    // there, and the send goes ahead.
+    let known = {
+        let db = state
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        known_sends(&db, &input.story_id)
+    };
+
     let scanner = state.device_scanner.clone();
     let writer = state.pack_writer_v3.clone();
     let device_identifier = input.device_identifier;
@@ -824,17 +851,18 @@ pub async fn send_pack_to_device(
             }
         };
         match source {
-            PackSource::Archive(archive_path) => device::send::send_archive_to_device(
+            PackSource::Archive(archive_path) => device::send::send_archive_unless_held(
                 scanner.as_ref(),
                 writer.as_ref(),
                 &SendArchiveRequest {
                     device_identifier,
                     archive_path,
                 },
+                &known,
                 SEND_PACK_TO_DEVICE_BUDGET,
                 &forward,
             ),
-            PackSource::Story { pack, media_dir } => device::send::send_story_pack_to_device(
+            PackSource::Story { pack, media_dir } => device::send::send_story_pack_unless_held(
                 scanner.as_ref(),
                 writer.as_ref(),
                 &SendStoryPackRequest {
@@ -842,6 +870,7 @@ pub async fn send_pack_to_device(
                     pack,
                     media_dir,
                 },
+                &known,
                 SEND_PACK_TO_DEVICE_BUDGET,
                 &forward,
             ),
@@ -852,6 +881,11 @@ pub async fn send_pack_to_device(
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let event = match &outcome {
+        Ok(sent) if sent.already_up_to_date => device_log::Event::DevicePackAlreadyUpToDate {
+            family: sent.family.diagnostic_tag(),
+            firmware_cohort: sent.firmware_cohort.diagnostic_tag(),
+            elapsed_ms,
+        },
         Ok(sent) => device_log::Event::DevicePackSent {
             family: sent.family.diagnostic_tag(),
             firmware_cohort: sent.firmware_cohort.diagnostic_tag(),
@@ -878,6 +912,11 @@ pub async fn send_pack_to_device(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = record_sent_pack(&db, &input.story_id, &sent.pack_uuid);
+        // …and what the send was built from and left on THIS device, so the
+        // same story is not sent to it again as long as neither changes.
+        if let Some(record) = &sent.record {
+            let _ = record_send(&db, &input.story_id, &sent.pack_uuid, record);
+        }
         let title: Result<String, _> = db.conn().query_row(
             "SELECT title FROM stories WHERE id = ?1",
             rusqlite::params![&input.story_id],

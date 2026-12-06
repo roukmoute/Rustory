@@ -55,6 +55,11 @@ pub struct LocalTruth {
     /// Resolved titles keyed by device pack UUID. A UUID absent from the
     /// map is genuinely unrecognized ("non reconnue").
     pub titles: HashMap<String, PackTitle>,
+    /// Device pack UUIDs whose local story has NOT changed since it was
+    /// sent to this very device: sending it again would write the same
+    /// pack. Composed by the caller that knows the device (its stable key)
+    /// — empty until then. Drives the `upToDate` stamp.
+    pub up_to_date: HashSet<String>,
 }
 
 /// Gather every local fact about the given device pack UUIDs in ONE place,
@@ -188,6 +193,8 @@ pub fn resolve_local_truth(db: &DbHandle, uuids: &[String]) -> Result<LocalTruth
         imported,
         local_story_ids,
         titles,
+        // Composed by the caller that knows which device this is.
+        up_to_date: HashSet::new(),
     })
 }
 

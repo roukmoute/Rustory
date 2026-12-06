@@ -9,10 +9,11 @@
  * refuses unknown fields. This is the V3 branch of the SINGLE "Envoyer vers la
  * Lunii" gesture — there is no file picker.
  *
- * Outcome: the pack facts the UI echoes, and the identifier the device
- * answers to once the pack is written. Family-neutral (no family/cohort on
- * the wire). There is no `cancelled` variant — the gesture is a single CTA
- * click, like the delete flow.
+ * Outcome: the pack facts the UI echoes, whether anything was written at
+ * all (a story the device already holds as it is, is not sent again), and
+ * the identifier the device answers to once the send settled.
+ * Family-neutral (no family/cohort on the wire). There is no `cancelled`
+ * variant — the gesture is a single CTA click, like the delete flow.
  */
 
 export interface SendPackToDeviceInput {
@@ -29,6 +30,11 @@ export interface SendPackToDeviceOutcome {
   imageCount: number;
   /** Distinct audio assets written with the pack. */
   audioCount: number;
+  /** `true` when NOTHING was written: the device already held this exact
+   *  story — sent before from the same source, every file still there.
+   *  Rust decides it at the moment of the send, whatever the screen said
+   *  before the click. */
+  alreadyUpToDate: boolean;
   /** The identifier the device answers to NOW that the pack is written: it
    *  follows the device's pack index, which a pack ADDED to the device
    *  changes. It is what the next send of a batch must present. `null`
@@ -46,6 +52,7 @@ const ALLOWED_OUTCOME_KEYS: ReadonlySet<string> = new Set([
   "packUuid",
   "imageCount",
   "audioCount",
+  "alreadyUpToDate",
   "deviceIdentifier",
 ]);
 
@@ -99,6 +106,7 @@ export function isSendPackToDeviceOutcome(
   ) {
     return false;
   }
+  if (typeof c.alreadyUpToDate !== "boolean") return false;
   return (
     typeof c.imageCount === "number" &&
     Number.isInteger(c.imageCount) &&

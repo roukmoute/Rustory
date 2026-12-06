@@ -48,6 +48,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: 117,
         audioCount: 223,
+        alreadyUpToDate: false,
         deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(true);
@@ -59,6 +60,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: 0,
         audioCount: 0,
+        alreadyUpToDate: false,
         deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(true);
@@ -70,6 +72,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID.toUpperCase(),
         imageCount: 1,
         audioCount: 1,
+        alreadyUpToDate: false,
         deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
@@ -81,6 +84,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: -1,
         audioCount: 0,
+        alreadyUpToDate: false,
         deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
@@ -89,6 +93,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: 1.5,
         audioCount: 0,
+        alreadyUpToDate: false,
         deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
@@ -101,6 +106,7 @@ describe("isSendPackToDeviceOutcome", () => {
         imageCount: 1,
         audioCount: 1,
         family: "lunii",
+        alreadyUpToDate: false,
         deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
@@ -111,6 +117,7 @@ describe("isSendPackToDeviceOutcome", () => {
       isSendPackToDeviceOutcome({
         packUuid: PACK_UUID,
         imageCount: 1,
+        alreadyUpToDate: false,
         deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
@@ -122,13 +129,47 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: 1,
         audioCount: 1,
+        alreadyUpToDate: false,
         deviceIdentifier: null,
       }),
     ).toBe(true);
   });
 
+  it("accepts a send settled without a write: the device already held the story", () => {
+    expect(
+      isSendPackToDeviceOutcome({
+        packUuid: PACK_UUID,
+        imageCount: 1,
+        audioCount: 7,
+        alreadyUpToDate: true,
+        deviceIdentifier: DEVICE_ID,
+      }),
+    ).toBe(true);
+  });
+
+  it("rejects an outcome that does not say whether anything was written", () => {
+    const outcome = {
+      packUuid: PACK_UUID,
+      imageCount: 1,
+      audioCount: 1,
+      deviceIdentifier: DEVICE_ID,
+    };
+    // Missing: "sent" could not be told from "nothing to send".
+    expect(isSendPackToDeviceOutcome(outcome)).toBe(false);
+    for (const alreadyUpToDate of ["yes", 1, null]) {
+      expect(isSendPackToDeviceOutcome({ ...outcome, alreadyUpToDate })).toBe(
+        false,
+      );
+    }
+  });
+
   it("rejects an outcome whose device identifier is missing or malformed", () => {
-    const outcome = { packUuid: PACK_UUID, imageCount: 1, audioCount: 1 };
+    const outcome = {
+      packUuid: PACK_UUID,
+      imageCount: 1,
+      audioCount: 1,
+      alreadyUpToDate: false,
+    };
     // Missing: the batch could not tell "unreadable" from "forgotten".
     expect(isSendPackToDeviceOutcome(outcome)).toBe(false);
     for (const deviceIdentifier of ["", "abc", DEVICE_ID.toUpperCase(), 42]) {

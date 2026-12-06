@@ -620,6 +620,18 @@ export function LibraryRoute(): React.JSX.Element {
       ),
     );
   }, [deviceLibrary.state]);
+  // The local stories the device already holds AS THEY ARE: unchanged since
+  // their send to this very device (`upToDate`, composed by Rust from the
+  // send it remembers). Sending one again would write nothing new, so the
+  // library does not offer it; Rust re-decides at the moment of a send.
+  const upToDateStoryIds = useMemo<ReadonlySet<string>>(() => {
+    if (deviceLibrary.state.kind !== "ready") return EMPTY_STORY_ID_SET;
+    return new Set(
+      deviceLibrary.state.stories.flatMap((story) =>
+        story.localStoryId && story.upToDate ? [story.localStoryId] : [],
+      ),
+    );
+  }, [deviceLibrary.state]);
   const deviceStampLabel =
     deviceFamily === "lunii" ? "Sur la Lunii" : "Sur l'appareil";
 
@@ -644,7 +656,11 @@ export function LibraryRoute(): React.JSX.Element {
         ? { kind: "none", reason: "multi-selection" }
         : readableDeviceId === null
           ? { kind: "none", reason: "no-device" }
-          : mapTransferPreviewToComparison(transferPreview.state);
+          : withUpToDate(
+              mapTransferPreviewToComparison(transferPreview.state),
+              singleSelectedStoryId !== null &&
+                upToDateStoryIds.has(singleSelectedStoryId),
+            );
 
   // Pre-transfer validation verdict (read-only). Composed in Rust and only
   // presented. Same gating as the comparison: trigger ONLY for a single local
@@ -718,6 +734,8 @@ export function LibraryRoute(): React.JSX.Element {
           deviceState,
           writableDeviceId !== null,
           sendableDeviceId !== null,
+          upToDateStoryIds,
+          deviceFamily,
         )
       : null;
   // Two durable facts of the selected card, read straight from the overview (no
@@ -766,6 +784,9 @@ export function LibraryRoute(): React.JSX.Element {
           presentSelectedIds.size,
           selectedStorySendable,
           selectedStorySendBlocker,
+          singleSelectedStoryId !== null &&
+            upToDateStoryIds.has(singleSelectedStoryId),
+          deviceFamily,
         )
       : mapTransferView(
           storyTransfer.state,
@@ -2222,10 +2243,13 @@ export function LibraryRoute(): React.JSX.Element {
                   activeSection !== "device" &&
                   bulkSendGate?.kind === "ready" ? (
                     bulkSendNote(
-                      selectedCards.length - bulkSendGate.stories.length,
+                      selectedCards.length -
+                        bulkSendGate.stories.length -
+                        bulkSendGate.upToDate,
                       bulkSendGate.stories.filter((s) =>
                         onDeviceStoryIds.has(s.id),
                       ).length,
+                      bulkSendGate.upToDate,
                       deviceFamily,
                     )
                   ) : activeSection === "device" &&
@@ -2757,6 +2781,10 @@ export function mapArchiveSendToTransferView(
   selectionCount: number,
   sendable: boolean,
   sendBlocker?: SendBlocker,
+  /** The device already holds the selected story as it is now (Rust's
+   *  `upToDate` stamp): there is nothing to send. */
+  upToDate = false,
+  family?: SupportedFamilyDto | null,
 ): TransferView {
   switch (status.kind) {
     case "sending":
@@ -2769,6 +2797,9 @@ export function mapArchiveSendToTransferView(
         phase: "transfer",
       };
     case "sent":
+      // Rust settled the send without a write: the device already held
+      // this exact story.
+      if (status.alreadyUpToDate) return { kind: "upToDate" };
       return {
         kind: "sent",
         imageCount: status.imageCount,
@@ -2794,7 +2825,31 @@ export function mapArchiveSendToTransferView(
   if (selectedStoryId === null || !sendable) {
     return { kind: "unavailable", reason: sendBlockerReason(sendBlocker) };
   }
+  if (upToDate) {
+    return { kind: "unavailable", reason: sendNeedlessReason(family) };
+  }
   return { kind: "ready" };
+}
+
+/** The pre-click reason for a story the device already holds as it is: a
+ *  send would write nothing new. `Envoi inutile`, not `indisponible` — the
+ *  device could take it, there is simply nothing to send. */
+export function sendNeedlessReason(
+  family: SupportedFamilyDto | null | undefined,
+): string {
+  return `Envoi inutile: déjà à jour ${family === "flam" ? "sur l'appareil" : "sur la Lunii"}`;
+}
+
+/** Stamp the comparison of the selected story with Rust's `upToDate`: the
+ *  panel then says a send would change nothing, instead of announcing a
+ *  replacement that would write the same pack. */
+function withUpToDate(
+  view: TransferComparisonView,
+  upToDate: boolean,
+): TransferComparisonView {
+  return view.kind === "ready" && view.onDevice && upToDate
+    ? { ...view, upToDate: true }
+    : view;
 }
 
 /** The pre-click reason for a story a V3 cannot receive, per the card's
@@ -2911,7 +2966,14 @@ export function mapTransferView(
 /** Whether SEVERAL selected stories can be sent in one gesture, and which
  *  ones the batch will send. */
 export type BulkSendGate =
-  | { kind: "ready"; stories: BulkSendStory[] }
+  | {
+      kind: "ready";
+      /** The stories the batch sends. */
+      stories: BulkSendStory[];
+      /** Selected stories the device already holds as they are: left out,
+       *  there is nothing to send. */
+      upToDate: number;
+    }
   | { kind: "unavailable"; reason: string };
 
 /**
@@ -2919,13 +2981,17 @@ export type BulkSendGate =
  * batch goes through the pack engine only (`sendable`: a device that
  * receives packs): the round-trip of a writable V1/V2 takes ONE story at a
  * time and keeps its `sélection multiple` reason. The batch sends every
- * selected story that can become a pack; it is unavailable when none can.
+ * selected story that can become a pack AND that the device does not already
+ * hold as it is (`upToDateIds`, Rust's stamp); it is unavailable when none
+ * can be sent, and when there is nothing left to send.
  */
 export function mapBulkSendGate(
   selected: readonly { id: string; title: string; sendable?: boolean }[],
   deviceState: LuniiDeviceState,
   writable: boolean,
   sendable: boolean,
+  upToDateIds: ReadonlySet<string> = EMPTY_STORY_ID_SET,
+  family?: SupportedFamilyDto | null,
 ): BulkSendGate {
   if (!sendable) {
     return {
@@ -2935,17 +3001,25 @@ export function mapBulkSendGate(
         : formatSendDeviceReason(deviceState),
     };
   }
-  const stories = selected
-    .filter((story) => story.sendable === true)
-    .map((story) => ({ id: story.id, title: story.title }));
-  if (stories.length === 0) {
+  const sendableStories = selected.filter((story) => story.sendable === true);
+  if (sendableStories.length === 0) {
     return {
       kind: "unavailable",
       reason:
         "Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée",
     };
   }
-  return { kind: "ready", stories };
+  const stories = sendableStories
+    .filter((story) => !upToDateIds.has(story.id))
+    .map((story) => ({ id: story.id, title: story.title }));
+  const upToDate = sendableStories.length - stories.length;
+  if (stories.length === 0) {
+    return {
+      kind: "unavailable",
+      reason: `Envoi inutile: les histoires sélectionnées sont déjà à jour ${family === "flam" ? "sur l'appareil" : "sur la Lunii"}`,
+    };
+  }
+  return { kind: "ready", stories, upToDate };
 }
 
 /** `Ajouter 3 histoires à la Lunii` — the batch names how many stories it
@@ -2959,17 +3033,24 @@ export function bulkSendLabel(
 }
 
 /** What the batch will NOT do as asked, said before the click: the selected
- *  stories it leaves out, and the ones already on the device, which a send
- *  replaces (no confirmation modal — the bar says it instead). `null` when
- *  there is nothing to say. */
+ *  stories the device already holds as they are, which are not sent again;
+ *  the ones on the device that changed since, which a send replaces (no
+ *  confirmation modal — the bar says it instead); and the ones it cannot
+ *  send. `null` when there is nothing to say. */
 function bulkSendNote(
   leftOut: number,
   alreadyOnDevice: number,
+  upToDate: number,
   family: SupportedFamilyDto | null | undefined,
 ): React.JSX.Element | null {
   const parts: string[] = [];
+  const where = family === "flam" ? "sur l'appareil" : "sur la Lunii";
+  if (upToDate > 0) {
+    parts.push(
+      `${upToDate} déjà à jour ${where}, ${upToDate > 1 ? "elles ne seront pas renvoyées" : "elle ne sera pas renvoyée"}`,
+    );
+  }
   if (alreadyOnDevice > 0) {
-    const where = family === "flam" ? "sur l'appareil" : "sur la Lunii";
     parts.push(
       `${alreadyOnDevice} déjà ${where}, ${alreadyOnDevice > 1 ? "elles seront remplacées" : "elle sera remplacée"}`,
     );

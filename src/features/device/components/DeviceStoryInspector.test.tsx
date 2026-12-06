@@ -18,6 +18,7 @@ const baseStory: DeviceStoryDto = {
   hidden: false,
   contentPresent: true,
   alreadyImported: false,
+  upToDate: false,
   title: null,
   titleSource: null,
   thumbnail: null,

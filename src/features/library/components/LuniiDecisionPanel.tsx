@@ -47,7 +47,14 @@ export type NoComparisonReason =
 export type TransferComparisonView =
   | { kind: "none"; reason: NoComparisonReason }
   | { kind: "loading" }
-  | { kind: "ready"; onDevice: boolean; unchangedCount: number }
+  | {
+      kind: "ready";
+      onDevice: boolean;
+      unchangedCount: number;
+      /** The story on the device is the story as it is now (unchanged since
+       *  its send to this very device): a send would write nothing new. */
+      upToDate?: boolean;
+    }
   | { kind: "error"; error: AppError };
 
 /**
@@ -87,6 +94,9 @@ export type TransferView =
    *  `verified`: the send is NOT re-read/verified, so the copy says
    *  "envoyée", never "vérifiée". Carries the pack's asset counts. */
   | { kind: "sent"; imageCount: number; audioCount: number }
+  /** The send settled WITHOUT a write: the device already held this exact
+   *  story. Not a failure and not a transfer — nothing moved. */
+  | { kind: "upToDate" }
   | { kind: "partial"; message: string; userAction: string }
   | { kind: "retryable"; message: string; userAction: string }
   | { kind: "incomplete"; message: string; userAction: string }
@@ -556,18 +566,27 @@ function renderComparison(
       return (
         <>
           <StateChip
-            tone={view.onDevice ? "warning" : "info"}
+            tone={view.upToDate ? "success" : view.onDevice ? "warning" : "info"}
             label={
-              view.onDevice
-                ? "Déjà présente sur l'appareil"
-                : "Nouvelle sur l'appareil"
+              view.upToDate
+                ? "À jour sur l'appareil"
+                : view.onDevice
+                  ? "Déjà présente sur l'appareil"
+                  : "Nouvelle sur l'appareil"
             }
           />
           <p className="lunii-panel__comparison-verdict">
-            {view.onDevice
-              ? "Déjà présente sur l'appareil — un envoi la remplacerait."
-              : "Cette histoire serait ajoutée à l'appareil."}
+            {view.upToDate
+              ? "Déjà à jour sur l'appareil — un envoi n'y changerait rien."
+              : view.onDevice
+                ? "Déjà présente sur l'appareil — un envoi la remplacerait."
+                : "Cette histoire serait ajoutée à l'appareil."}
           </p>
+          {view.upToDate ? (
+            <p className="lunii-panel__reason">
+              Pour la renvoyer quand même, supprime-la d'abord de l'appareil.
+            </p>
+          ) : null}
           <p className="lunii-panel__reason">
             {formatUnchanged(view.unchangedCount)}
           </p>
@@ -743,6 +762,35 @@ function renderTransfer(
             {`${view.imageCount} image${view.imageCount > 1 ? "s" : ""}, ${
               view.audioCount
             } audio${view.audioCount > 1 ? "s" : ""}.`}
+          </p>
+          {onDismissTransfer ? (
+            <Button
+              variant="quiet"
+              onClick={onDismissTransfer}
+              aria-label="Fermer le compte rendu d'envoi"
+            >
+              Fermer
+            </Button>
+          ) : null}
+        </div>
+      );
+    case "upToDate":
+      // The send settled WITHOUT a write: the device already held this
+      // exact story. Said as what it is — nothing was sent — in the same
+      // `aria-live` section, with the same dismiss as a settled send.
+      return (
+        <div className="lunii-panel__transfer-verified">
+          <StateChip
+            tone="success"
+            label={
+              deviceFamily === "flam"
+                ? "déjà à jour sur l'appareil"
+                : "déjà à jour sur la Lunii"
+            }
+          />
+          <p className="lunii-panel__comparison-verdict">
+            Rien à renvoyer : l'appareil a déjà cette histoire telle qu'elle
+            est.
           </p>
           {onDismissTransfer ? (
             <Button

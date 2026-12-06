@@ -11,6 +11,7 @@ function story(overrides: Record<string, unknown> = {}): Record<string, unknown>
     hidden: false,
     contentPresent: true,
     alreadyImported: false,
+    upToDate: false,
     title: null,
     titleSource: null,
     thumbnail: null,
@@ -214,6 +215,28 @@ describe("isDeviceLibraryDto", () => {
         readable(story({ alreadyImported: false, localStoryId: "s-1" })),
       ),
     ).toBe(false);
+  });
+
+  it("accepts the up-to-date stamp only on a pack that has a local story", () => {
+    const readable = (s: Record<string, unknown>) => ({
+      kind: "readable",
+      deviceIdentifier: VALID_ID,
+      stories: [s],
+    });
+    expect(
+      isDeviceLibraryDto(
+        readable(
+          story({ alreadyImported: true, localStoryId: "s-1", upToDate: true }),
+        ),
+      ),
+    ).toBe(true);
+    // "Unchanged since its send" is said of a local story: never without one.
+    expect(isDeviceLibraryDto(readable(story({ upToDate: true })))).toBe(false);
+    // Rust always composes the stamp: a missing or non-boolean one is drift.
+    const missing = story();
+    delete (missing as Record<string, unknown>).upToDate;
+    expect(isDeviceLibraryDto(readable(missing))).toBe(false);
+    expect(isDeviceLibraryDto(readable(story({ upToDate: "yes" })))).toBe(false);
   });
 
   // --- Title recognition fields (story 2.6) ---

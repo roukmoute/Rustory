@@ -179,6 +179,14 @@ pub enum Event {
         source: &'static str,
         elapsed_ms: u64,
     },
+    /// A send was settled WITHOUT a device write: the device already held
+    /// the story as it is (same source as the send remembered for it, every
+    /// file still there). Family/cohort tags and the elapsed time only.
+    DevicePackAlreadyUpToDate {
+        family: &'static str,
+        firmware_cohort: &'static str,
+        elapsed_ms: u64,
+    },
     /// A pack archive (`.zip`) was sent to the device (transcoded, ciphered
     /// for its `.md` key, written atomically). Carries the family/cohort tags
     /// of the re-scanned profile and the pack's distinct asset COUNTS — never

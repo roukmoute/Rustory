@@ -34,6 +34,7 @@ export function bulkSendOutcomeLabel(
   const parts = [
     `${status.sent} ${status.sent > 1 ? "envoyées" : "envoyée"} ${onTheDevice(family)}`,
   ];
+  if (status.upToDate > 0) parts.push(`${status.upToDate} déjà à jour`);
   if (status.failed > 0) parts.push(`${status.failed} en échec`);
   if (status.notSent > 0) {
     parts.push(
@@ -114,9 +115,11 @@ function ResultRow({ result }: { result: BulkSendResult }): React.JSX.Element {
   const chip: { tone: StateChipTone; label: string } =
     result.kind === "sent"
       ? { tone: "success", label: "envoyée" }
-      : result.kind === "failed"
-        ? { tone: "error", label: "échec" }
-        : { tone: "neutral", label: "non envoyée" };
+      : result.kind === "upToDate"
+        ? { tone: "info", label: "déjà à jour" }
+        : result.kind === "failed"
+          ? { tone: "error", label: "échec" }
+          : { tone: "neutral", label: "non envoyée" };
   return (
     <li className="device-bulk-send__item">
       <div className="device-bulk-send__item-head">

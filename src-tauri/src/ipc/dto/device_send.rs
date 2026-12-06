@@ -26,6 +26,11 @@ pub struct SendPackToDeviceOutcomeDto {
     pub pack_uuid: String,
     pub image_count: u32,
     pub audio_count: u32,
+    /// `true` when NOTHING was written: the device already held this exact
+    /// story — sent before from the same source, every file still there.
+    /// The send is then settled without a single device write, and
+    /// `deviceIdentifier` is the one it was engaged with.
+    pub already_up_to_date: bool,
     /// The opaque identifier the device answers to NOW that the pack is
     /// written (it follows the device's pack index, which a new pack
     /// changes) — what the next send of a batch must present. `null` when
@@ -41,6 +46,7 @@ impl SendPackToDeviceOutcomeDto {
             // Bounded by the archive entry cap, far under u32.
             image_count: outcome.image_count as u32,
             audio_count: outcome.audio_count as u32,
+            already_up_to_date: outcome.already_up_to_date,
             device_identifier: outcome.device_identifier_after,
         }
     }
@@ -83,6 +89,13 @@ mod tests {
             firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                 crate::domain::device::LuniiFirmwareCohort::V3,
             ),
+            already_up_to_date: false,
+            // What a send leaves to remember stays in the library.
+            record: Some(crate::application::device::send::SendRecord {
+                device_key: "k".repeat(64),
+                source_fingerprint: "f".repeat(64),
+                content_manifest: "m".repeat(64),
+            }),
             device_identifier_after: Some("0123456789abcdef0123456789abcdef".into()),
         });
         let v = serde_json::to_value(&dto).expect("ser");
@@ -92,9 +105,13 @@ mod tests {
                 "packUuid": "abababab-abab-abab-abab-ababfac5562d",
                 "imageCount": 117,
                 "audioCount": 223,
+                "alreadyUpToDate": false,
                 "deviceIdentifier": "0123456789abcdef0123456789abcdef",
             })
         );
+        // Neither the device's key nor the fingerprints cross the wire.
+        assert!(v.get("record").is_none());
+        assert!(v.get("deviceKey").is_none());
         // The family/cohort/short id never cross the wire.
         assert!(v.get("family").is_none());
         assert!(v.get("firmwareCohort").is_none());

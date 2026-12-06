@@ -43,6 +43,7 @@ describe("<DevicePackBulkSendStatus />", () => {
       current: SECOND,
       progress: 50,
       sent: 1,
+      upToDate: 0,
       failed: 0,
       stopRequested: false,
     });
@@ -66,6 +67,7 @@ describe("<DevicePackBulkSendStatus />", () => {
       current: FIRST,
       progress: null,
       sent: 0,
+      upToDate: 0,
       failed: 0,
       stopRequested: true,
     });
@@ -80,6 +82,7 @@ describe("<DevicePackBulkSendStatus />", () => {
       kind: "done",
       total: 2,
       sent: 2,
+      upToDate: 0,
       failed: 0,
       notSent: 0,
       results: [
@@ -96,11 +99,56 @@ describe("<DevicePackBulkSendStatus />", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it("counts apart the stories the device already held, each with its own chip", () => {
+    renderStatus({
+      kind: "done",
+      total: 3,
+      sent: 1,
+      upToDate: 2,
+      failed: 0,
+      notSent: 0,
+      results: [
+        { kind: "upToDate", story: FIRST, packUuid: "p1" },
+        { kind: "sent", story: SECOND, packUuid: "p2" },
+        { kind: "upToDate", story: THIRD, packUuid: "p3" },
+      ],
+      stoppedBy: null,
+    });
+    // Not a failure: the outcome stays a success, and says what was skipped.
+    expect(
+      screen.getByText("1 envoyée sur la Lunii, 2 déjà à jour"),
+    ).toBeInTheDocument();
+    expect(
+      within(row("La première")).getByText("déjà à jour"),
+    ).toBeInTheDocument();
+    expect(within(row("La deuxième")).getByText("envoyée")).toBeInTheDocument();
+    expect(
+      within(row("La troisième")).getByText("déjà à jour"),
+    ).toBeInTheDocument();
+  });
+
+  it("says it plainly when every story was already there", () => {
+    renderStatus({
+      kind: "done",
+      total: 1,
+      sent: 0,
+      upToDate: 1,
+      failed: 0,
+      notSent: 0,
+      results: [{ kind: "upToDate", story: FIRST, packUuid: "p1" }],
+      stoppedBy: null,
+    });
+    expect(
+      screen.getByText("0 envoyée sur la Lunii, 1 déjà à jour"),
+    ).toBeInTheDocument();
+  });
+
   it("names what failed with the refusal Rust worded, and what was never attempted", () => {
     renderStatus({
       kind: "done",
       total: 3,
       sent: 1,
+      upToDate: 0,
       failed: 1,
       notSent: 1,
       results: [
@@ -142,6 +190,7 @@ describe("<DevicePackBulkSendStatus />", () => {
       kind: "done",
       total: 2,
       sent: 1,
+      upToDate: 0,
       failed: 0,
       notSent: 1,
       results: [
@@ -163,6 +212,7 @@ describe("<DevicePackBulkSendStatus />", () => {
         kind: "done",
         total: 1,
         sent: 1,
+        upToDate: 0,
         failed: 0,
         notSent: 0,
         results: [{ kind: "sent", story: FIRST, packUuid: "p1" }],

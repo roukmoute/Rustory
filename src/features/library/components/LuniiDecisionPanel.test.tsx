@@ -109,6 +109,36 @@ describe("<LuniiDecisionPanel />", () => {
     },
   );
 
+  it("says a send settled without a write as what it is: nothing was sent", async () => {
+    const user = userEvent.setup();
+    const onDismissTransfer = vi.fn();
+    render(
+      <TransferStatus
+        view={{ kind: "upToDate" }}
+        deviceFamily="lunii"
+        onDismissTransfer={onDismissTransfer}
+      />,
+    );
+    expect(screen.getByText("déjà à jour sur la Lunii")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Rien à renvoyer : l'appareil a déjà cette histoire telle qu'elle est.",
+      ),
+    ).toBeInTheDocument();
+    // Never the words of a transfer that happened.
+    expect(screen.queryByText(/envoyée sur la Lunii/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Pack envoyé/)).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Fermer le compte rendu d'envoi" }),
+    );
+    expect(onDismissTransfer).toHaveBeenCalledOnce();
+  });
+
+  it("words the up-to-date outcome for another family", () => {
+    render(<TransferStatus view={{ kind: "upToDate" }} deviceFamily="flam" />);
+    expect(screen.getByText("déjà à jour sur l'appareil")).toBeInTheDocument();
+  });
+
   it("keeps the actual transfer phase and progress when actions are locked", () => {
     render(
       <TransferStatus
@@ -1053,6 +1083,36 @@ describe("<LuniiDecisionPanel />", () => {
     expect(region).toHaveTextContent(/serait ajoutée à l'appareil/i);
     expect(region).toHaveTextContent(
       /2 autres histoires de l'appareil resteront inchangées/i,
+    );
+  });
+
+  it("renders the 'up to date' verdict instead of announcing a replacement", () => {
+    render(
+      <LuniiDecisionPanel
+        deviceState="idle"
+        comparison={{
+          kind: "ready",
+          onDevice: true,
+          unchangedCount: 1,
+          upToDate: true,
+        }}
+        onEdit={noop}
+      />,
+    );
+    const region = screen.getByRole("region", {
+      name: /comparaison avant envoi/i,
+    });
+    expect(region).toHaveTextContent("À jour sur l'appareil");
+    expect(region).toHaveTextContent(
+      "Déjà à jour sur l'appareil — un envoi n'y changerait rien.",
+    );
+    // The way out, for someone who wants it sent all the same.
+    expect(region).toHaveTextContent(
+      "Pour la renvoyer quand même, supprime-la d'abord de l'appareil.",
+    );
+    expect(region).not.toHaveTextContent(/un envoi la remplacerait/i);
+    expect(region).toHaveTextContent(
+      /1 autre histoire de l'appareil restera inchangée/i,
     );
   });
 

@@ -43,6 +43,11 @@ pub enum DeviceLibraryOutcome {
     /// (they NEVER cross the wire — the DTO stays family-neutral).
     Readable {
         device_identifier: String,
+        /// The device's STABLE key (it does not follow the pack index like
+        /// `device_identifier` does), when its family has one: what the
+        /// sends remembered for THIS device are looked up by. Local only —
+        /// never on the wire.
+        device_key: Option<String>,
         family: DeviceFamily,
         firmware_cohort: FirmwareCohort,
         library: DeviceLibrary,
@@ -106,6 +111,7 @@ pub fn read_device_library(
 
             Ok(DeviceLibraryOutcome::Readable {
                 device_identifier: profile.device_identifier,
+                device_key: resolved.supported_device_key,
                 family: profile.family,
                 firmware_cohort: profile.firmware_cohort,
                 library,
@@ -181,6 +187,7 @@ mod tests {
                 family,
                 firmware_cohort,
                 library,
+                ..
             } => {
                 assert_eq!(device_identifier, mock_identifier());
                 assert_eq!(family, DeviceFamily::Lunii);
@@ -212,6 +219,7 @@ mod tests {
                 family,
                 firmware_cohort,
                 library,
+                ..
             } => {
                 assert_eq!(device_identifier, flam_identifier);
                 assert_eq!(family, DeviceFamily::Flam);

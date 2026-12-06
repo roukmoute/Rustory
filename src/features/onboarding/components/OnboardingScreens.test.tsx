@@ -30,7 +30,7 @@ function discoveryProps(overrides: Partial<DeviceDiscoveryScreenProps> = {}): De
 }
 
 function story(overrides: Partial<DeviceStoryDto> = {}): DeviceStoryDto {
-  return { uuid: "one", shortId: "12345678", hidden: false, contentPresent: true, alreadyImported: false, title: null, titleSource: null, thumbnail: null, ...overrides };
+  return { uuid: "one", shortId: "12345678", hidden: false, contentPresent: true, alreadyImported: false, upToDate: false, title: null, titleSource: null, thumbnail: null, ...overrides };
 }
 
 describe("WelcomeScreen", () => {

@@ -15,6 +15,7 @@ const SENT_OUTCOME = {
   packUuid: "abababab-abab-abab-abab-ababfac5562d",
   imageCount: 117,
   audioCount: 223,
+  alreadyUpToDate: false,
   deviceIdentifier: "fedcba9876543210fedcba9876543210",
 };
 
@@ -36,6 +37,27 @@ describe("useDevicePackSend", () => {
     expect(result.current.targetStoryId).toBeNull();
   });
 
+  it("says when Rust settled the send without a write: the device already held the story", async () => {
+    vi.mocked(sendPackToDevice).mockResolvedValueOnce({
+      ...SENT_OUTCOME,
+      alreadyUpToDate: true,
+    });
+    const onSent = vi.fn();
+    const { result } = renderHook(() => useDevicePackSend({ onSent }));
+    await act(async () => {
+      await result.current.triggerSend(DEVICE_ID, STORY_ID);
+    });
+    expect(result.current.status).toEqual({
+      kind: "sent",
+      packUuid: SENT_OUTCOME.packUuid,
+      imageCount: 117,
+      audioCount: 223,
+      alreadyUpToDate: true,
+    });
+    // Settled like any send: the route re-reads once.
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
   it("transitions sending → sent, scopes to the story and reports to the route", async () => {
     vi.mocked(sendPackToDevice).mockResolvedValueOnce(SENT_OUTCOME);
     const onSent = vi.fn();
@@ -55,6 +77,7 @@ describe("useDevicePackSend", () => {
       packUuid: SENT_OUTCOME.packUuid,
       imageCount: 117,
       audioCount: 223,
+      alreadyUpToDate: false,
     });
     expect(result.current.targetStoryId).toBe(STORY_ID);
     expect(onSent).toHaveBeenCalledTimes(1);

@@ -29,6 +29,7 @@ const VALID_OUTCOME = {
   packUuid: "abababab-abab-abab-abab-ababfac5562d",
   imageCount: 117,
   audioCount: 223,
+  alreadyUpToDate: false,
   deviceIdentifier: "fedcba9876543210fedcba9876543210",
 };
 

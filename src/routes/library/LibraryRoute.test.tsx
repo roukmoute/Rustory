@@ -340,6 +340,7 @@ import {
   mapDeviceForPanel,
   mapStoryValidationToView,
   mapTransferPreviewToComparison,
+  sendNeedlessReason,
   mapTransferView,
 } from "./LibraryRoute";
 
@@ -5060,6 +5061,46 @@ describe("<LibraryRoute />", () => {
         { id: "s1", title: "Le soleil" },
         { id: "s3", title: "La mer" },
       ],
+      upToDate: 0,
+    });
+    // A story the device already holds as it is, is left out: there is
+    // nothing to send.
+    expect(
+      mapBulkSendGate(selected, "idle", false, true, new Set(["s1"]), "lunii"),
+    ).toEqual({
+      kind: "ready",
+      stories: [{ id: "s3", title: "La mer" }],
+      upToDate: 1,
+    });
+    // …and when every sendable story is up to date, nothing is left to send.
+    expect(
+      mapBulkSendGate(
+        selected,
+        "idle",
+        false,
+        true,
+        new Set(["s1", "s3"]),
+        "lunii",
+      ),
+    ).toEqual({
+      kind: "unavailable",
+      reason:
+        "Envoi inutile: les histoires sélectionnées sont déjà à jour sur la Lunii",
+    });
+    expect(
+      mapBulkSendGate(selected, "idle", false, true, new Set(["s1", "s3"]), "flam"),
+    ).toEqual({
+      kind: "unavailable",
+      reason:
+        "Envoi inutile: les histoires sélectionnées sont déjà à jour sur l'appareil",
+    });
+    // A story that cannot be sent at all is not "up to date".
+    expect(
+      mapBulkSendGate([selected[1]!], "idle", false, true, new Set(["s2"])),
+    ).toEqual({
+      kind: "unavailable",
+      reason:
+        "Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée",
     });
     // …unless none of them can be sent.
     expect(mapBulkSendGate([selected[1]!], "idle", false, true)).toEqual({
@@ -5382,6 +5423,232 @@ describe("<LibraryRoute />", () => {
     },
   );
 
+  /** A V3 that takes packs, whose inventory lists the pack of "Le soleil"
+   *  (`s1`) — unchanged since its send when `upToDate`. */
+  const sendableV3ForUpToDate = {
+    ...supportedV3,
+    supportedOperations: {
+      ...supportedV3.supportedOperations,
+      sendArchive: true,
+      reorderStories: false,
+    },
+  };
+  const inventoryHoldingTheSun = (upToDate: boolean) => ({
+    ...readableTwo,
+    stories: [
+      {
+        ...readableTwo.stories[0],
+        alreadyImported: true,
+        localStoryId: "s1",
+        upToDate,
+      },
+      ...readableTwo.stories.slice(1),
+    ],
+  });
+
+  it("does not offer to send a story the device already holds as it is", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue(sendableV3ForUpToDate);
+    mockDeviceLibrary.mockResolvedValue(inventoryHoldingTheSun(true));
+    mockTransferPreview.mockResolvedValue({
+      kind: "ready",
+      deviceIdentifier: supportedV3.deviceIdentifier,
+      story: { id: "s1", title: "Le soleil" },
+      onDevice: true,
+      unchangedCount: 1,
+      transferable: false,
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const send = within(bar).getByRole("button", { name: "Ajouter à la Lunii" });
+    // Withheld, and the bar says why: there is nothing to send.
+    await waitFor(() =>
+      expect(send).toHaveAccessibleDescription(
+        "Envoi inutile: déjà à jour sur la Lunii",
+      ),
+    );
+    expect(send).toHaveAttribute("aria-disabled", "true");
+    await user.click(send);
+    expect(mockSendPack).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // The details say the same, with the way out for who wants it resent.
+    const panel = openDetails();
+    const comparison = within(panel).getByRole("region", {
+      name: /comparaison avant envoi/i,
+    });
+    await waitFor(() =>
+      expect(comparison).toHaveTextContent("À jour sur l'appareil"),
+    );
+    expect(comparison).toHaveTextContent(
+      "Déjà à jour sur l'appareil — un envoi n'y changerait rien.",
+    );
+    expect(comparison).toHaveTextContent(
+      "Pour la renvoyer quand même, supprime-la d'abord de l'appareil.",
+    );
+    expect(comparison).not.toHaveTextContent(/un envoi la remplacerait/i);
+    expect(
+      within(panel).getByRole("button", { name: /envoyer vers la lunii/i }),
+    ).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("still offers to send a story that is on the device but changed since", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue(sendableV3ForUpToDate);
+    mockDeviceLibrary.mockResolvedValue(inventoryHoldingTheSun(false));
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const send = within(
+      screen.getByRole("region", { name: "Actions pour la sélection" }),
+    ).getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+  });
+
+  it("leaves the stories the device already holds as they are out of a batch, and says so before the click", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "s1", title: "Le soleil", sendable: true },
+        { id: "s2", title: "La lune", sendable: true },
+      ],
+    });
+    mockDevice.mockResolvedValue(sendableV3ForUpToDate);
+    mockDeviceLibrary.mockResolvedValue(inventoryHoldingTheSun(true));
+    mockSendPack.mockImplementation(() => new Promise(() => {}));
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    await user.keyboard("{Control>}");
+    await user.click(screen.getByRole("button", { name: /la lune/i }));
+    await user.keyboard("{/Control}");
+
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    // The count is of the stories the gesture really sends.
+    const batch = await within(bar).findByRole("button", {
+      name: "Ajouter 1 histoire à la Lunii",
+    });
+    expect(
+      within(bar).getByText(
+        "1 déjà à jour sur la Lunii, elle ne sera pas renvoyée",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(bar).queryByText(/elle sera remplacée/),
+    ).not.toBeInTheDocument();
+
+    await user.click(batch);
+    // Only the other story is sent.
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(1));
+    expect(mockSendPack.mock.calls[0]![0]).toEqual({
+      deviceIdentifier: supportedV3.deviceIdentifier,
+      storyId: "s2",
+    });
+  });
+
+  it("withholds a batch whose stories are all on the device as they are", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "s1", title: "Le soleil", sendable: true },
+        { id: "s2", title: "La lune", sendable: true },
+      ],
+    });
+    mockDevice.mockResolvedValue(sendableV3ForUpToDate);
+    mockDeviceLibrary.mockResolvedValue({
+      ...readableTwo,
+      stories: [
+        {
+          ...readableTwo.stories[0],
+          alreadyImported: true,
+          localStoryId: "s1",
+          upToDate: true,
+        },
+        {
+          ...readableTwo.stories[1],
+          alreadyImported: true,
+          localStoryId: "s2",
+          upToDate: true,
+        },
+      ],
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    await user.keyboard("{Control>}");
+    await user.click(screen.getByRole("button", { name: /la lune/i }));
+    await user.keyboard("{/Control}");
+
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const send = await within(bar).findByRole("button", {
+      name: "Ajouter à la Lunii",
+    });
+    await waitFor(() =>
+      expect(send).toHaveAccessibleDescription(
+        "Envoi inutile: les histoires sélectionnées sont déjà à jour sur la Lunii",
+      ),
+    );
+    expect(send).toHaveAttribute("aria-disabled", "true");
+    await user.click(send);
+    expect(mockSendPack).not.toHaveBeenCalled();
+  });
+
+  it("says nothing was sent when Rust finds the device already holding the story at the moment of the send", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue(sendableV3ForUpToDate);
+    // The screen does not know the story is up to date (a stale read)…
+    mockDeviceLibrary.mockResolvedValue(inventoryHoldingTheSun(false));
+    // …and Rust, which decides at the moment of the send, writes nothing.
+    mockSendPack.mockResolvedValue({
+      packUuid: "abababab-abab-abab-abab-ababfac5562d",
+      imageCount: 1,
+      audioCount: 7,
+      alreadyUpToDate: true,
+      deviceIdentifier: supportedV3.deviceIdentifier,
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const send = within(
+      screen.getByRole("region", { name: "Actions pour la sélection" }),
+    ).getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+
+    const details = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      await within(details).findByText("déjà à jour sur la Lunii"),
+    ).toBeInTheDocument();
+    expect(details).toHaveTextContent(
+      "Rien à renvoyer : l'appareil a déjà cette histoire telle qu'elle est.",
+    );
+    // Never the words of a transfer that happened.
+    expect(details).not.toHaveTextContent(/Pack envoyé/);
+  });
+
   it("says before the click which selected stories are already on the device and will be replaced", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({
@@ -5530,6 +5797,60 @@ describe("<LibraryRoute />", () => {
     ).toEqual({
       kind: "ready",
     });
+  });
+
+  it("withholds the send of a story the device already holds as it is, with its own reason", () => {
+    const idle = { kind: "idle" } as const;
+    // Sendable, but there is nothing to send: `inutile`, not `indisponible`.
+    expect(
+      mapArchiveSendToTransferView(idle, "s1", 1, true, undefined, true, "lunii"),
+    ).toEqual({
+      kind: "unavailable",
+      reason: "Envoi inutile: déjà à jour sur la Lunii",
+    });
+    expect(sendNeedlessReason("flam")).toBe(
+      "Envoi inutile: déjà à jour sur l'appareil",
+    );
+    expect(sendNeedlessReason(undefined)).toBe(
+      "Envoi inutile: déjà à jour sur la Lunii",
+    );
+    // A story that cannot be sent keeps ITS reason: it is not "up to date".
+    expect(
+      mapArchiveSendToTransferView(idle, "s1", 1, false, "missingAudio", true),
+    ).toEqual({
+      kind: "unavailable",
+      reason: "Envoi indisponible: un ou plusieurs épisodes n'ont pas d'audio",
+    });
+    // A send Rust settled without a write is said as such — never as a
+    // transfer that happened.
+    expect(
+      mapArchiveSendToTransferView(
+        {
+          kind: "sent",
+          packUuid: "abababab-abab-abab-abab-ababfac5562d",
+          imageCount: 1,
+          audioCount: 7,
+          alreadyUpToDate: true,
+        },
+        "s1",
+        1,
+        true,
+      ),
+    ).toEqual({ kind: "upToDate" });
+    expect(
+      mapArchiveSendToTransferView(
+        {
+          kind: "sent",
+          packUuid: "abababab-abab-abab-abab-ababfac5562d",
+          imageCount: 1,
+          audioCount: 7,
+          alreadyUpToDate: false,
+        },
+        "s1",
+        1,
+        true,
+      ),
+    ).toEqual({ kind: "sent", imageCount: 1, audioCount: 7 });
   });
 
   it("copies a device story: authoritative re-reads on both sides, preserved selection, flipped CTA (AC1+AC2)", async () => {

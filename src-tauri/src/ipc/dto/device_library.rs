@@ -88,6 +88,13 @@ pub struct DeviceStoryDto {
     /// otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_story_id: Option<String>,
+    /// That local story has NOT changed since it was sent to THIS device,
+    /// and the pack's payload folder is there: sending it again would write
+    /// the very same pack. Stamped by RUST from the send it remembers for
+    /// this device (what the send was built from, compared with what a send
+    /// would be built from now). `false` for a pack never sent from this
+    /// library, sent before sends were remembered, or changed since.
+    pub up_to_date: bool,
     /// The recognized title, or `null` when no index covers this pack.
     pub title: Option<String>,
     /// Provenance of `title`. `null` exactly when `title` is `null`. Lets
@@ -146,6 +153,9 @@ fn story_dto(entry: DeviceStoryEntry, local: &LocalTruth) -> DeviceStoryDto {
     DeviceStoryDto {
         already_imported,
         local_story_id: local.local_story_ids.get(&entry.uuid).cloned(),
+        // Unchanged since its send AND still there: a listed pack whose
+        // payload folder is gone has nothing left to be up to date.
+        up_to_date: entry.content_present && local.up_to_date.contains(&entry.uuid),
         title: resolved.map(|t| t.title.clone()),
         title_source: resolved.map(|t| t.source.into()),
         thumbnail: resolved.and_then(|t| t.thumbnail.clone()),
@@ -188,6 +198,7 @@ mod tests {
             imported,
             local_story_ids: HashMap::new(),
             titles,
+            up_to_date: HashSet::new(),
         }
     }
 
@@ -197,6 +208,55 @@ mod tests {
 
     fn no_titles() -> HashMap<String, PackTitle> {
         HashMap::new()
+    }
+
+    #[test]
+    fn up_to_date_needs_an_unchanged_send_and_a_payload_folder_that_is_there() {
+        // The identifiers `entry` gives its packs.
+        let present = "00000000-0000-0000-0000-00000000ABCD";
+        let gone = "00000000-0000-0000-0000-00000000BEEF";
+        let changed = "00000000-0000-0000-0000-00000000CAFE";
+        let local = LocalTruth {
+            // The library remembers an unchanged send of the first two.
+            up_to_date: [present.to_string(), gone.to_string()].into(),
+            ..truth(no_imports(), no_titles())
+        };
+        let dto = DeviceLibraryDto::from_outcome(
+            DeviceLibraryOutcome::Readable {
+                device_key: Some("k".repeat(64)),
+                family: crate::domain::device::DeviceFamily::Lunii,
+                firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
+                    crate::domain::device::LuniiFirmwareCohort::V3,
+                ),
+                device_identifier: "0123456789abcdef0123456789abcdef".into(),
+                library: DeviceLibrary {
+                    entries: vec![
+                        entry("0000ABCD", false, true),
+                        // Listed, but its payload folder is gone.
+                        entry("0000BEEF", false, false),
+                        // There, but changed since (or never sent).
+                        entry("0000CAFE", false, true),
+                    ],
+                    had_trailing_bytes: false,
+                },
+            },
+            &local,
+        );
+        let v = serde_json::to_value(&dto).expect("ser");
+        let stamp = |uuid: &str| {
+            v["stories"]
+                .as_array()
+                .expect("stories")
+                .iter()
+                .find(|story| story["uuid"] == uuid)
+                .expect("listed")["upToDate"]
+                .clone()
+        };
+        assert_eq!(stamp(present), true);
+        assert_eq!(stamp(gone), false);
+        assert_eq!(stamp(changed), false);
+        // The device's key stays in the library: it never crosses the wire.
+        assert!(v.get("deviceKey").is_none());
     }
 
     #[test]
@@ -210,6 +270,7 @@ mod tests {
     fn readable_variant_round_trips_with_camel_case_fields() {
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
+                device_key: None,
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
@@ -251,6 +312,7 @@ mod tests {
         let imported: HashSet<String> = [entry("0000ABCD", false, true).uuid].into();
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
+                device_key: None,
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
@@ -285,6 +347,7 @@ mod tests {
         );
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
+                device_key: None,
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
@@ -330,6 +393,7 @@ mod tests {
         );
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
+                device_key: None,
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
@@ -366,6 +430,7 @@ mod tests {
     fn readable_empty_library_serializes_empty_stories_array() {
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
+                device_key: None,
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,

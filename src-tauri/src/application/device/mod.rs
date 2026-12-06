@@ -14,6 +14,7 @@ pub mod library;
 pub mod preflight;
 pub mod reorder;
 pub mod send;
+pub mod send_record;
 pub mod story_pack;
 pub mod title;
 pub mod transfer;
@@ -27,8 +28,9 @@ use crate::domain::device::{
 };
 use crate::domain::shared::AppError;
 use crate::infrastructure::device::{
-    compute_device_identifier, parse_metadata_version, try_automount_lunii_candidates,
-    CandidateFacts, DeviceScanner, MetadataParseError, MountAttempt,
+    compute_device_identifier, compute_device_key, parse_metadata_version,
+    try_automount_lunii_candidates, CandidateFacts, DeviceScanner, MetadataParseError,
+    MountAttempt,
 };
 
 /// Result of `read_connected_lunii`. Mapped 1-to-1 by the IPC layer to
@@ -89,6 +91,12 @@ pub(crate) struct ResolvedScan {
     /// `.pi`), so the transfer `verify` phase uses it to prove device continuity
     /// after a write changed `.pi`. Present ONLY alongside `supported_mount_path`.
     pub(crate) supported_volume_serial: Option<String>,
+    /// The supported candidate's STABLE key (see
+    /// [`compute_device_key`]): unlike `device_identifier` it does not follow
+    /// the pack index, so it names the same device across every send and
+    /// delete. `None` for a family whose sends are not remembered (FLAM).
+    /// Present ONLY alongside `supported_mount_path`; never on the wire.
+    pub(crate) supported_device_key: Option<String>,
     pub(crate) mount_attempts: Vec<MountAttempt>,
 }
 
@@ -129,11 +137,12 @@ pub(crate) fn resolve_connected_lunii(
             outcome: ConnectedLuniiOutcome::None,
             supported_mount_path: None,
             supported_volume_serial: None,
+            supported_device_key: None,
             mount_attempts,
         });
     }
 
-    let mut supported: Vec<(DeviceProfile, PathBuf, Option<String>)> = Vec::new();
+    let mut supported: Vec<(DeviceProfile, PathBuf, Option<String>, Option<String>)> = Vec::new();
     let mut unsupported: Vec<(UnsupportedReason, Option<String>)> = Vec::new();
 
     for candidate in report.candidates {
@@ -141,6 +150,7 @@ pub(crate) fn resolve_connected_lunii(
         // collected; each arm feeds the SAME aggregation (supported /
         // unsupported vectors) so every family flows through the common
         // support contract — no parallel pipeline.
+        let mut device_key: Option<String> = None;
         let classification = match &candidate.facts {
             CandidateFacts::Lunii {
                 metadata_payload,
@@ -167,6 +177,7 @@ pub(crate) fn resolve_connected_lunii(
                 };
                 let identifier =
                     compute_device_identifier(pi_payload, candidate.volume_serial.as_deref());
+                device_key = Some(compute_device_key(metadata_payload));
                 classify_lunii(metadata_version, true, *has_bt, &identifier)
             }
             CandidateFacts::Flam {
@@ -183,9 +194,12 @@ pub(crate) fn resolve_connected_lunii(
             }
         };
         match classification {
-            DeviceProfileClassification::Supported(profile) => {
-                supported.push((profile, candidate.mount_path, candidate.volume_serial))
-            }
+            DeviceProfileClassification::Supported(profile) => supported.push((
+                profile,
+                candidate.mount_path,
+                candidate.volume_serial,
+                device_key,
+            )),
             DeviceProfileClassification::Unsupported {
                 reason,
                 firmware_hint,
@@ -201,14 +215,16 @@ pub(crate) fn resolve_connected_lunii(
             },
             supported_mount_path: None,
             supported_volume_serial: None,
+            supported_device_key: None,
             mount_attempts,
         });
     }
-    if let Some((profile, mount_path, volume_serial)) = supported.into_iter().next() {
+    if let Some((profile, mount_path, volume_serial, device_key)) = supported.into_iter().next() {
         return Ok(ResolvedScan {
             outcome: ConnectedLuniiOutcome::Supported(profile),
             supported_mount_path: Some(mount_path),
             supported_volume_serial: volume_serial,
+            supported_device_key: device_key,
             mount_attempts,
         });
     }
@@ -220,6 +236,7 @@ pub(crate) fn resolve_connected_lunii(
             },
             supported_mount_path: None,
             supported_volume_serial: None,
+            supported_device_key: None,
             mount_attempts,
         });
     }
@@ -227,6 +244,7 @@ pub(crate) fn resolve_connected_lunii(
         outcome: ConnectedLuniiOutcome::None,
         supported_mount_path: None,
         supported_volume_serial: None,
+        supported_device_key: None,
         mount_attempts,
     })
 }

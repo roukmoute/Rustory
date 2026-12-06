@@ -134,6 +134,11 @@ pub const MIGRATIONS: &[(u32, &str, Option<MigrationHook>)] = &[
         include_str!("../../../migrations/0020_story_device_packs.sql"),
         None,
     ),
+    (
+        21,
+        include_str!("../../../migrations/0021_story_device_sends.sql"),
+        None,
+    ),
 ];
 
 /// Migration 0009 hook: re-stamp every v2 story to the v3 graph shape.
