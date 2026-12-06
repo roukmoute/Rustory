@@ -12,7 +12,8 @@ pub mod web_episode_extraction;
 
 pub use archive_creation::{
     accept_structured_archive_creation, analyze_structured_archive, analyze_structured_archive_at,
-    prepare_structured_archive_creation, ArchiveCreationOutcome,
+    prepare_archive_for_send, prepare_structured_archive_creation, ArchiveCreationOutcome,
+    ArchiveNotReadyToSend, ArchiveReadyToSend,
 };
 pub use archive_export::{
     export_story_archive, plan_story_archive_export, ExportedStoryArchive, StoryArchiveExportPlan,

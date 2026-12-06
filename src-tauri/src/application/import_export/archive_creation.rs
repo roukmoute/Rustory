@@ -42,7 +42,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::domain::import::{
     analyze_structured_archive_components, archive_referenced_media, is_artifact_checksum,
@@ -417,6 +417,106 @@ pub fn prepare_structured_archive_creation(
     })
     // `staging` drops here — the promotion copied what it needed into the
     // content-addressed store.
+}
+
+/// A picked archive made ready to be SENT to a device without entering the
+/// library: the documented archive the send engine reads, and the title its
+/// story would bear.
+///
+/// Nothing of it lands in the library — no story, no retained archive, no
+/// media in the store. The documented archive is the picked file itself
+/// when it is one; otherwise it is WRITTEN from it, in the staging area of
+/// the archive store, and removed with this value: it lives exactly as long
+/// as the send that reads it (and the boot sweep reclaims it after a crash).
+#[derive(Debug)]
+pub struct ArchiveReadyToSend {
+    /// The documented archive to read.
+    pub archive_path: PathBuf,
+    /// The title of the story this archive holds — the one a creation from
+    /// it would give the story.
+    pub title: String,
+    /// The folder of the archive written for the send, removed on drop.
+    /// `None` when the picked archive is read as it is.
+    written: Option<tempfile::TempDir>,
+}
+
+impl ArchiveReadyToSend {
+    /// Whether a documented archive had to be written from the picked one.
+    pub fn was_converted(&self) -> bool {
+        self.written.is_some()
+    }
+}
+
+/// Why a picked archive cannot be readied for a send.
+#[derive(Debug)]
+pub enum ArchiveNotReadyToSend {
+    /// The pointer is not an absolute path.
+    InvalidPath,
+    /// The file is no longer where it was picked (moved, deleted, its disk
+    /// unplugged) — or can no longer be looked at.
+    Missing,
+    /// The archive could not be reached at all — the refusal the analysis
+    /// itself words (a name Rustory cannot carry, a file that is gone).
+    Unreachable(AppError),
+    /// The archive holds no pack Rustory reads (its analysis blocks).
+    NotAPack,
+    /// The documented archive could not be written on this computer.
+    Conversion,
+}
+
+/// Ready a picked archive for a send that keeps NOTHING in the library:
+/// analyze it from zero (the wire path is a pointer, never an authority),
+/// and write the documented archive when the picked one is not it — a 7z, a
+/// device pack in the clear. `on_converted(done, total)` follows that
+/// write; it is never called for an archive read as it is.
+pub fn prepare_archive_for_send(
+    app_data_dir: &Path,
+    archive_path: &Path,
+    on_converted: &dyn Fn(u64, u64),
+) -> Result<ArchiveReadyToSend, ArchiveNotReadyToSend> {
+    if !archive_path.is_absolute() {
+        return Err(ArchiveNotReadyToSend::InvalidPath);
+    }
+    // The file was looked at when it was picked; in a batch its turn can
+    // come much later. A file that is gone is said to be gone — the
+    // analysis would only say it holds no pack.
+    if std::fs::metadata(archive_path).is_err() {
+        return Err(ArchiveNotReadyToSend::Missing);
+    }
+    let (outcome, converted) =
+        analyze_picked_archive(archive_path).map_err(ArchiveNotReadyToSend::Unreachable)?;
+    let Some(creatable) = outcome.analysis.creatable.as_ref() else {
+        // Gone while it was being looked at: still a file that is gone.
+        if std::fs::metadata(archive_path).is_err() {
+            return Err(ArchiveNotReadyToSend::Missing);
+        }
+        return Err(ArchiveNotReadyToSend::NotAPack);
+    };
+    let title = creatable.title.clone();
+    let Some(converted) = converted else {
+        return Ok(ArchiveReadyToSend {
+            archive_path: archive_path.to_path_buf(),
+            title,
+            written: None,
+        });
+    };
+    // Written beside the retained archives, never in the system's temporary
+    // folder: a pack can weigh gigabytes.
+    let (_, store_staging) =
+        ensure_source_archive_store(app_data_dir).map_err(|_| ArchiveNotReadyToSend::Conversion)?;
+    let staging = tempfile::Builder::new()
+        .prefix("send-")
+        .tempdir_in(&store_staging)
+        .map_err(|_| ArchiveNotReadyToSend::Conversion)?;
+    let path = staging.path().join("pack.zip");
+    converted
+        .write_documented_archive(archive_path, &path, on_converted)
+        .map_err(|_| ArchiveNotReadyToSend::Conversion)?;
+    Ok(ArchiveReadyToSend {
+        archive_path: path,
+        title,
+        written: Some(staging),
+    })
 }
 
 /// Convenience: prepare + commit under the SAME borrowed handle (tests and

@@ -15,6 +15,7 @@ pub mod library;
 pub mod preflight;
 pub mod reorder;
 pub mod send;
+pub mod send_file;
 pub mod send_record;
 pub mod story_pack;
 pub mod title;

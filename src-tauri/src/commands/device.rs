@@ -12,12 +12,13 @@ use crate::application::device::reorder::ReorderDeviceStoriesRequest;
 use crate::application::device::send::{
     SendArchiveRequest, SendEffect, SendProgress, SendStoryPackRequest,
 };
+use crate::application::device::send_file::SendArchiveFileRequest;
 use crate::application::device::send_record::{
     forget_sends_of_pack, known_sends, packs_held_as_sent, record_send,
 };
 use crate::application::device::story_pack::plan_story_pack;
 use crate::application::device::title::{
-    record_sent_pack, resolve_local_truth, set_user_title, LocalTruth,
+    record_sent_pack, resolve_local_truth, set_archive_title, set_user_title, LocalTruth,
 };
 use crate::application::device::{self, ConnectedLuniiOutcome};
 use crate::domain::device::is_canonical_pack_uuid;
@@ -30,8 +31,9 @@ use crate::ipc::dto::{
     DeleteDeviceStoryInputDto, DeleteDeviceStoryOutcomeDto, DeviceLibraryDto, DeviceStoryTitleDto,
     ImportDeviceStoryInputDto, ImportDeviceStoryOutcomeDto, ReadStoryValidationInputDto,
     ReadTransferPreviewInputDto, ReorderDeviceStoriesInputDto, ReorderDeviceStoriesOutcomeDto,
-    SendPackProgressDto, SendPackToDeviceInputDto, SendPackToDeviceOutcomeDto,
-    SetDeviceStoryTitleInputDto, StoryValidationDto, TransferPreviewDto,
+    SendArchiveFileToDeviceInputDto, SendPackProgressDto, SendPackToDeviceInputDto,
+    SendPackToDeviceOutcomeDto, SetDeviceStoryTitleInputDto, StoryValidationDto,
+    TransferPreviewDto,
 };
 use crate::AppState;
 
@@ -913,6 +915,7 @@ pub async fn send_pack_to_device(
                 family: sent.family.diagnostic_tag(),
                 firmware_cohort: sent.firmware_cohort.diagnostic_tag(),
                 proof: proof.diagnostic_tag(),
+                sent_from: SENT_FROM_LIBRARY,
                 elapsed_ms,
             },
             SendEffect::Written { instead_of } => device_log::Event::DevicePackSent {
@@ -921,11 +924,13 @@ pub async fn send_pack_to_device(
                 image_count: sent.image_count as u32,
                 audio_count: sent.audio_count as u32,
                 device_copy: instead_of.diagnostic_tag(),
+                sent_from: SENT_FROM_LIBRARY,
                 elapsed_ms,
             },
         },
         Err(err) => device_log::Event::DevicePackSendFailed {
             source: send_failure_source(err),
+            sent_from: SENT_FROM_LIBRARY,
             elapsed_ms,
         },
     };
@@ -971,6 +976,127 @@ pub async fn send_pack_to_device(
     }
 
     outcome.map(SendPackToDeviceOutcomeDto::from_outcome)
+}
+
+/// What a send event says was sent: a story of the library…
+const SENT_FROM_LIBRARY: &str = "library";
+/// …or a pack archive sent as a file, kept nowhere on the computer.
+const SENT_FROM_FILE: &str = "file";
+
+/// Send the pack archive FILE at `archivePath` to the connected device
+/// identified by `deviceIdentifier`, WITHOUT adding it to the library — the
+/// gesture of archives dropped on the device's screen when the user answers
+/// that they are not to be kept on the computer.
+///
+/// A DEVICE MUTATION with the discipline of [`send_pack_to_device`]: async +
+/// `spawn_blocking`, authoritative re-scan + capability gate before any byte
+/// is touched, the same engine — the device is compared with the pack before
+/// anything is written. The path is the pointer the drop analysis handed the
+/// frontend; it carries no authority (the archive is analyzed from zero) and
+/// is never logged.
+///
+/// The LIBRARY IS NOT TOUCHED: no story, no retained archive, no media, no
+/// record of the send. An archive that is not the documented zip is written
+/// as one in the staging area of the archive store for the time of the send
+/// and removed when it settles, whatever its outcome. The only local trace
+/// is the pack's TITLE (keyed by its pack UUID, like any sent pack), so the
+/// device's list names the story no library row names.
+#[tauri::command]
+pub async fn send_archive_file_to_device(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: SendArchiveFileToDeviceInputDto,
+    // The same signal as `send_pack_to_device`: the integer percent and the
+    // phase. Writing the documented archive of a converted one is part of
+    // the preparation.
+    on_progress: Channel<SendPackProgressDto>,
+) -> Result<SendPackToDeviceOutcomeDto, AppError> {
+    if !is_32_lowercase_hex(&input.device_identifier) {
+        return Err(invalid_send_input("invalid_device_identifier"));
+    }
+    if input.archive_path.is_empty() {
+        return Err(invalid_send_input("invalid_archive_path"));
+    }
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| send_app_data_unavailable_error())?;
+
+    let scanner = state.device_scanner.clone();
+    let writer = state.pack_writer_v3.clone();
+    let request = SendArchiveFileRequest {
+        device_identifier: input.device_identifier,
+        archive_path: std::path::PathBuf::from(input.archive_path),
+    };
+    let started = Instant::now();
+
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let last = std::cell::Cell::new(None);
+        let forward = |tick: SendProgress| {
+            if last.get() != Some(tick) {
+                last.set(Some(tick));
+                let _ = on_progress.send(SendPackProgressDto::from_progress(tick));
+            }
+        };
+        device::send_file::send_archive_file_to_device(
+            scanner.as_ref(),
+            writer.as_ref(),
+            &app_data_dir,
+            &request,
+            SEND_PACK_TO_DEVICE_BUDGET,
+            &forward,
+        )
+    })
+    .await
+    .map_err(|_| send_join_error())?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let event = match &outcome {
+        Ok(file) => match file.sent.effect {
+            SendEffect::AlreadyThere(proof) => device_log::Event::DevicePackAlreadyUpToDate {
+                family: file.sent.family.diagnostic_tag(),
+                firmware_cohort: file.sent.firmware_cohort.diagnostic_tag(),
+                proof: proof.diagnostic_tag(),
+                sent_from: SENT_FROM_FILE,
+                elapsed_ms,
+            },
+            SendEffect::Written { instead_of } => device_log::Event::DevicePackSent {
+                family: file.sent.family.diagnostic_tag(),
+                firmware_cohort: file.sent.firmware_cohort.diagnostic_tag(),
+                image_count: file.sent.image_count as u32,
+                audio_count: file.sent.audio_count as u32,
+                device_copy: instead_of.diagnostic_tag(),
+                sent_from: SENT_FROM_FILE,
+                elapsed_ms,
+            },
+        },
+        Err(err) => device_log::Event::DevicePackSendFailed {
+            source: send_failure_source(err),
+            sent_from: SENT_FROM_FILE,
+            elapsed_ms,
+        },
+    };
+    let _ = device_log::record_event(&app, event);
+
+    // Best-effort, and never reclassifying a committed send: the title the
+    // archive gives its pack, so the device's list names it — nothing else
+    // of this send is kept. It is an archive's title, not one the user
+    // typed: a typed title, the official catalog and a library story of
+    // that pack all outrank it.
+    if let Ok(file) = &outcome {
+        let db = state
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The pack was WRITTEN from a file: what the library remembered of
+        // that pack on this device, for any story, no longer describes it.
+        if let (SendEffect::Written { .. }, Some(record)) = (&file.sent.effect, &file.sent.record) {
+            let _ = forget_sends_of_pack(&db, &record.device_key, &file.sent.pack_uuid, None);
+        }
+        let _ = set_archive_title(&db, &file.sent.pack_uuid, &file.title);
+    }
+
+    outcome.map(|file| SendPackToDeviceOutcomeDto::from_outcome(file.sent))
 }
 
 /// Name (or rename) a device story that no catalog recognizes.

@@ -184,11 +184,14 @@ pub enum Event {
     /// `remembered_send` (same source as the send remembered for this
     /// device, every file still listed — nothing read) or `device_files`
     /// (the device's files compared with the pack as it was prepared).
-    /// Family/cohort tags and the elapsed time besides.
+    /// `sent_from` says what was sent: `library` (a story of the library)
+    /// or `file` (a pack archive sent as a file, kept nowhere on the
+    /// computer). Family/cohort tags and the elapsed time besides.
     DevicePackAlreadyUpToDate {
         family: &'static str,
         firmware_cohort: &'static str,
         proof: &'static str,
+        sent_from: &'static str,
         elapsed_ms: u64,
     },
     /// A pack archive (`.zip`) was sent to the device (transcoded, ciphered
@@ -199,19 +202,23 @@ pub enum Event {
     /// hence why it was written: `absent` (not on the wheel, no folder),
     /// `other_index` (another graph, another device's ciphering, other media
     /// names) or `other_media` (the same index files, a media that differs).
+    /// `sent_from`: `library` or `file`, as for the event above.
     DevicePackSent {
         family: &'static str,
         firmware_cohort: &'static str,
         image_count: u32,
         audio_count: u32,
         device_copy: &'static str,
+        sent_from: &'static str,
         elapsed_ms: u64,
     },
     /// A pack-archive send failed. `source` is the closed send taxonomy
     /// (`device_changed`, `capability_gate`, `archive`, `device_write`,
-    /// `dialog`, `spawn_blocking_join`, `other`).
+    /// `dialog`, `spawn_blocking_join`, `other`). `sent_from`: `library` or
+    /// `file`, as for the events above.
     DevicePackSendFailed {
         source: &'static str,
+        sent_from: &'static str,
         elapsed_ms: u64,
     },
     /// A story's spoken announcements were generated (`engine` = `system`
@@ -550,11 +557,13 @@ mod tests {
             image_count: 117,
             audio_count: 223,
             device_copy: "other_media",
+            sent_from: "file",
             elapsed_ms: 5400,
         };
         let v = serde_json::to_value(&event).expect("ser");
         assert_eq!(v["category"], "device_pack_sent");
         assert_eq!(v["device_copy"], "other_media");
+        assert_eq!(v["sent_from"], "file");
         assert_eq!(v["family"], "lunii");
         assert_eq!(v["firmware_cohort"], "v3");
         assert_eq!(v["image_count"], 117);
@@ -568,11 +577,13 @@ mod tests {
     fn event_device_pack_send_failed_carries_typed_source() {
         let event = Event::DevicePackSendFailed {
             source: "capability_gate",
+            sent_from: "library",
             elapsed_ms: 12,
         };
         let v = serde_json::to_value(&event).expect("ser");
         assert_eq!(v["category"], "device_pack_send_failed");
         assert_eq!(v["source"], "capability_gate");
+        assert_eq!(v["sent_from"], "library");
         assert_eq!(v["elapsed_ms"], 12);
     }
 

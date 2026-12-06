@@ -644,6 +644,7 @@ pub fn run() {
             commands::presentation::remove_story_announcement,
             commands::settings::restart_for_update,
             commands::device::send_pack_to_device,
+            commands::device::send_archive_file_to_device,
             commands::presentation::set_announcement_voice,
             commands::device::set_device_story_title,
             commands::story::set_node_option_link,

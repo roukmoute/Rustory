@@ -16,6 +16,18 @@ pub struct SendPackToDeviceInputDto {
     pub story_id: String,
 }
 
+/// Input accepted by the `send_archive_file_to_device` Tauri command: the
+/// opaque hashed `deviceIdentifier` and the pointer to a pack archive the
+/// user dropped — the path the drop analysis handed back, round-tripped
+/// here ONLY. It carries no authority: Rust analyzes the archive from zero.
+/// `deny_unknown_fields` refuses anything else.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SendArchiveFileToDeviceInputDto {
+    pub device_identifier: String,
+    pub archive_path: String,
+}
+
 /// One tick of a running `send_pack_to_device`, streamed over its progress
 /// channel: the integer percent (0..=99) of the whole work, and the phase the
 /// send is in. A SIGNAL only — the settled outcome is the command's return
@@ -104,6 +116,24 @@ mod tests {
         .expect("deser");
         assert_eq!(dto.device_identifier, "0123456789abcdef0123456789abcdef");
         assert_eq!(dto.story_id, "0197a5d0-0000-7000-8000-000000000000");
+    }
+
+    #[test]
+    fn archive_file_input_accepts_its_two_fields_and_no_other() {
+        let dto: SendArchiveFileToDeviceInputDto = serde_json::from_value(serde_json::json!({
+            "deviceIdentifier": "0123456789abcdef0123456789abcdef",
+            "archivePath": "/home/moi/histoire.zip",
+        }))
+        .expect("deser");
+        assert_eq!(dto.device_identifier, "0123456789abcdef0123456789abcdef");
+        assert_eq!(dto.archive_path, "/home/moi/histoire.zip");
+        let err = serde_json::from_value::<SendArchiveFileToDeviceInputDto>(serde_json::json!({
+            "deviceIdentifier": "x",
+            "archivePath": "/a.zip",
+            "storyId": "y",
+        }))
+        .expect_err("must reject unknown field");
+        assert!(err.to_string().contains("storyId"));
     }
 
     #[test]

@@ -248,6 +248,42 @@ pub fn set_user_title(
     })
 }
 
+/// Record the title a PACK ARCHIVE gives the pack it holds — what names, on
+/// the device's list, a pack sent from its file that no library story
+/// names. It is stored as an `Unofficial` title, never as a user's: a title
+/// the user typed and the official catalog both outrank it, and so does the
+/// title of a library story of that pack. Held to the same bar as any
+/// title (NFC + trim + denylist + ≤120); a title learnt this way earlier is
+/// replaced.
+pub fn set_archive_title(
+    db: &DbHandle,
+    pack_uuid: &str,
+    raw_title: &str,
+) -> Result<PackTitle, AppError> {
+    if !is_canonical_pack_uuid(pack_uuid) {
+        return Err(invalid_pack_uuid_error());
+    }
+    let title = normalize_title(raw_title);
+    validate_title(&title).map_err(map_error)?;
+    let now = now_iso_ms()?;
+
+    db.conn()
+        .execute(
+            "INSERT INTO pack_metadata (pack_uuid, source, title, thumbnail, updated_at) \
+             VALUES (?1, 'unofficial', ?2, NULL, ?3) \
+             ON CONFLICT(pack_uuid, source) \
+             DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at",
+            rusqlite::params![pack_uuid, &title, &now],
+        )
+        .map_err(|_| write_error("set_archive_title"))?;
+
+    Ok(PackTitle {
+        title,
+        source: PackTitleSource::Unofficial,
+        thumbnail: None,
+    })
+}
+
 /// Replace the cached official catalog wholesale: drop every
 /// `source = 'official'` row, then insert the supplied entries in a single
 /// transaction. The cache is DISPOSABLE — a refresh fully supersedes the
@@ -598,6 +634,84 @@ mod tests {
         assert_eq!(title.source, PackTitleSource::User);
         // The import link still marks the pack as already imported.
         assert!(truth.imported.contains(UUID_A));
+    }
+
+    #[test]
+    fn an_archive_title_names_a_pack_no_story_names_and_never_passes_for_a_typed_one() {
+        let db = fresh_db();
+        let stored = set_archive_title(&db, UUID_A, "  Le renard  ").expect("set");
+        assert_eq!(stored.title, "Le renard");
+        assert_eq!(stored.source, PackTitleSource::Unofficial);
+        let truth = resolve_local_truth(&db, &[UUID_A.to_string()]).expect("resolve");
+        let title = truth.titles.get(UUID_A).expect("title");
+        assert_eq!(title.title, "Le renard");
+        assert_eq!(title.source, PackTitleSource::Unofficial);
+        // No story of the library is that pack: it is not "already imported".
+        assert!(!truth.imported.contains(UUID_A));
+
+        // The same pack sent again from a file named otherwise: one row,
+        // the newest title.
+        set_archive_title(&db, UUID_A, "Le renard et la lune").expect("again");
+        let count: u32 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM pack_metadata WHERE pack_uuid = ?1",
+                rusqlite::params![UUID_A],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 1);
+        let truth = resolve_local_truth(&db, &[UUID_A.to_string()]).expect("resolve");
+        assert_eq!(
+            truth.titles.get(UUID_A).expect("title").title,
+            "Le renard et la lune"
+        );
+    }
+
+    #[test]
+    fn a_typed_title_the_catalog_and_a_library_story_all_outrank_an_archive_title() {
+        // A title the user typed stays, whichever came first.
+        let mut db = fresh_db();
+        set_user_title(&mut db, UUID_A, "Mon préféré").expect("typed");
+        set_archive_title(&db, UUID_A, "Nom du fichier").expect("archive");
+        let truth = resolve_local_truth(&db, &[UUID_A.to_string()]).expect("resolve");
+        let title = truth.titles.get(UUID_A).expect("title");
+        assert_eq!(
+            (title.title.as_str(), title.source),
+            ("Mon préféré", PackTitleSource::User)
+        );
+
+        // The official catalog names its own packs.
+        let db = fresh_db();
+        insert_official(&db, UUID_B, "Titre officiel");
+        set_archive_title(&db, UUID_B, "Nom du fichier").expect("archive");
+        let truth = resolve_local_truth(&db, &[UUID_B.to_string()]).expect("resolve");
+        let title = truth.titles.get(UUID_B).expect("title");
+        assert_eq!(
+            (title.title.as_str(), title.source),
+            ("Titre officiel", PackTitleSource::Official)
+        );
+
+        // A story of the library that IS that pack names it.
+        let db = fresh_db();
+        insert_imported_story(&db, "story-1", UUID_C, "Titre de l'histoire");
+        set_archive_title(&db, UUID_C, "Nom du fichier").expect("archive");
+        let truth = resolve_local_truth(&db, &[UUID_C.to_string()]).expect("resolve");
+        let title = truth.titles.get(UUID_C).expect("title");
+        assert_eq!(
+            (title.title.as_str(), title.source),
+            ("Titre de l'histoire", PackTitleSource::Unofficial)
+        );
+    }
+
+    #[test]
+    fn an_archive_title_is_held_to_the_bar_of_any_title() {
+        let db = fresh_db();
+        let too_long = "x".repeat(121);
+        assert!(set_archive_title(&db, UUID_A, &too_long).is_err());
+        assert!(set_archive_title(&db, "not-a-uuid", "Titre").is_err());
+        let truth = resolve_local_truth(&db, &[UUID_A.to_string()]).expect("resolve");
+        assert!(!truth.titles.contains_key(UUID_A));
     }
 
     #[test]

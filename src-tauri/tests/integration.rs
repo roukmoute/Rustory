@@ -30,6 +30,9 @@ mod device_batch_delete;
 #[path = "integration/send_unchanged.rs"]
 mod send_unchanged;
 
+#[path = "integration/send_archive_file.rs"]
+mod send_archive_file;
+
 #[path = "integration/device_reorder_chain.rs"]
 mod device_reorder_chain;
 

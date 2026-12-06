@@ -416,6 +416,19 @@ fn source_fingerprint(
     )
 }
 
+/// Whether the connected device is the one `device_identifier` names AND
+/// receives packs — the checks every send runs before it reads its pack,
+/// for a caller that has long work to do before the send proper (an archive
+/// to convert): a device that is gone is known before that work, not after.
+/// The send still runs its own, authoritative, check.
+pub fn check_send_target(
+    scanner: &dyn DeviceScanner,
+    device_identifier: &str,
+    budget: Duration,
+) -> Result<(), AppError> {
+    resolve_send_target(scanner, device_identifier, budget, Instant::now()).map(|_| ())
+}
+
 /// Steps shared by both sends BEFORE any pack is read: the authoritative
 /// re-scan (identity + capability re-proven live) and the fail-closed gate.
 fn resolve_send_target(
