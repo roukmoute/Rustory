@@ -7,6 +7,7 @@ export {
 
 export {
   invalidateDeviceLibraryCache,
+  seedDeviceLibraryCache,
   useDeviceLibrary,
   type DeviceLibraryState,
   type UseDeviceLibrary,

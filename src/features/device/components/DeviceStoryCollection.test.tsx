@@ -702,33 +702,37 @@ describe("<DeviceStoryCollection /> — search and display", () => {
     expect(onSelectStory).not.toHaveBeenCalled();
   });
 
-  it("hides physical reordering during a search, including a search matching every title", () => {
-    render(
+  it("does not let a story be moved during a search, including a search matching every title", () => {
+    const onReorder = vi.fn();
+    const { container } = render(
       <DeviceStoryCollection
         state={inventory}
         isRefreshing={false}
         onRetry={() => {}}
-        onMoveStory={vi.fn()}
+        onSelectStory={() => {}}
+        onReorder={onReorder}
       />,
     );
-    expect(screen.getAllByRole("button", { name: /^Monter —/ })).toHaveLength(
-      2,
-    );
+    const movable = (): string[] =>
+      Array.from(
+        container.querySelectorAll<HTMLElement>("[data-reorderable]"),
+      ).map((item) => item.dataset.deviceStory ?? "");
+    // The two visible stories can be moved; the hidden one never.
+    expect(movable()).toEqual(["u-last", "u-first"]);
+
+    // Filtered neighbors are not adjacent on the physical device.
     const search = screen.getByRole("searchbox");
     fireEvent.change(search, { target: { value: "e" } });
-    expect(
-      screen.queryByRole("button", { name: /^Monter —/ }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: /^Descendre —/ }),
-    ).not.toBeInTheDocument();
+    expect(movable()).toEqual([]);
+    fireEvent.keyDown(screen.getByRole("button", { name: /À la mer/ }), {
+      key: "ArrowLeft",
+      altKey: true,
+    });
+    expect(onReorder).not.toHaveBeenCalled();
+
+    // A blank search is no search.
     fireEvent.change(search, { target: { value: "  " } });
-    expect(
-      screen.getByRole("button", { name: "Monter — Zoé et les étoiles" }),
-    ).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "Descendre — À la mer" }),
-    ).toBeDisabled();
+    expect(movable()).toEqual(["u-last", "u-first"]);
   });
 
   it("switches to rows with the same factual flags, order and keyboard selection", () => {
@@ -833,8 +837,102 @@ describe("<DeviceStoryCollection /> — order on the device", () => {
     ],
   };
 
-  it("offers no arrows at all when the device cannot be reordered", () => {
-    renderState(readyThree);
+  // ===== Moving a story on the wheel: dragged to its place, or stepped with
+  // the keyboard. No arrows. =====
+
+  const readyFour = {
+    kind: "ready" as const,
+    deviceIdentifier: "0123456789abcdef0123456789abcdef",
+    stories: [
+      ...(
+        [
+          ["u1", "0000AAAA", "Un"],
+          ["u2", "0000BBBB", "Deux"],
+          ["u3", "0000CCCC", "Trois"],
+          ["u4", "0000DDDD", "Quatre"],
+        ] as const
+      ).map(([uuid, shortId, title]) =>
+        // A named story: its card is called by its title.
+        makeStory({ uuid, shortId, title, titleSource: "user" }),
+      ),
+    ],
+  };
+
+  /** Lay the movable stories out like the screen would — happy-dom lays
+   *  nothing out. Cards: 100 px wide, one row. Rows: 40 px high, one column. */
+  function layOut(container: HTMLElement, axis: "cards" | "rows"): void {
+    container
+      .querySelectorAll<HTMLElement>("[data-reorderable]")
+      .forEach((item, index) => {
+        const box =
+          axis === "cards"
+            ? { left: index * 120, top: 0, width: 100, height: 200 }
+            : { left: 0, top: index * 50, width: 600, height: 40 };
+        vi.spyOn(item, "getBoundingClientRect").mockReturnValue({
+          ...box,
+          right: box.left + box.width,
+          bottom: box.top + box.height,
+          x: box.left,
+          y: box.top,
+          toJSON: () => ({}),
+        } as DOMRect);
+      });
+  }
+
+  /** The middle of the `index`-th card of a row of cards. */
+  const onCard = (index: number) => ({ clientX: index * 120 + 50, clientY: 100 });
+
+  function itemOf(container: HTMLElement, uuid: string): HTMLElement {
+    const item = container.querySelector<HTMLElement>(
+      `[data-device-story="${uuid}"]`,
+    );
+    if (!item) throw new Error(`no item for ${uuid}`);
+    return item;
+  }
+
+  /** Press on `from`, travel to `to`, and — unless told not to — release. */
+  function drag(
+    container: HTMLElement,
+    uuid: string,
+    from: { clientX: number; clientY: number },
+    to: { clientX: number; clientY: number },
+    release = true,
+  ): void {
+    const item = itemOf(container, uuid);
+    const pointer = { pointerId: 1, button: 0, isPrimary: true };
+    fireEvent.pointerDown(item, { ...pointer, ...from });
+    fireEvent.pointerMove(item, { ...pointer, ...to });
+    if (release) fireEvent.pointerUp(item, { ...pointer, ...to });
+  }
+
+  function renderMovable(
+    state: DeviceLibraryState,
+    extra: Partial<React.ComponentProps<typeof DeviceStoryCollection>> = {},
+  ) {
+    const onReorder = vi.fn();
+    const onSelectStory = vi.fn();
+    const view = render(
+      <DeviceStoryCollection
+        state={state}
+        isRefreshing={false}
+        onRetry={() => {}}
+        onSelectStory={onSelectStory}
+        onReorder={onReorder}
+        {...extra}
+      />,
+    );
+    return { ...view, onReorder, onSelectStory };
+  }
+
+  it("offers no way to move a story when the device cannot be reordered, and never an arrow", () => {
+    const { container } = renderState(readyThree);
+    expect(container.querySelector("[data-reorderable]")).toBeNull();
+
+    // Even on a device that can be reordered: the arrows are gone.
+    const movable = renderMovable(readyThree);
+    expect(
+      movable.container.querySelectorAll("[data-reorderable]"),
+    ).toHaveLength(2);
     expect(
       screen.queryByRole("button", { name: /^monter/i }),
     ).not.toBeInTheDocument();
@@ -843,93 +941,312 @@ describe("<DeviceStoryCollection /> — order on the device", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("moves visible stories one step with named arrows, never a hidden one", async () => {
-    const onMoveStory = vi.fn();
-    render(
-      <DeviceStoryCollection
-        state={readyThree}
-        isRefreshing={false}
-        onRetry={() => {}}
-        onMoveStory={onMoveStory}
-      />,
-    );
-    // The hidden entry lives in another file: no arrows for it.
-    expect(
-      screen.queryByRole("button", { name: /caché/i }),
-    ).not.toBeInTheDocument();
-    // Edges are disabled: the first cannot go up, the last cannot go down.
-    expect(
-      screen.getByRole("button", { name: "Monter — Premier" }),
-    ).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "Descendre — Dernier" }),
-    ).toBeDisabled();
+  it("drops a dragged story in the gap under the pointer and hands the whole new order", () => {
+    const { container, onReorder, onSelectStory } = renderMovable(readyFour);
+    layOut(container, "cards");
 
-    await userEvent.click(
-      screen.getByRole("button", { name: "Descendre — Premier" }),
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Monter — Dernier" }),
-    );
-    expect(onMoveStory.mock.calls).toEqual([
-      ["u1", 1],
-      ["u3", -1],
-    ]);
+    // « Un » carried onto the right half of « Trois »: it lands after it.
+    drag(container, "u1", onCard(0), { clientX: 2 * 120 + 80, clientY: 100 });
+    expect(onReorder).toHaveBeenCalledTimes(1);
+    expect(onReorder).toHaveBeenLastCalledWith(["u2", "u3", "u1", "u4"]);
+
+    // « Quatre » carried onto the left half of « Deux »: it lands before it.
+    drag(container, "u4", onCard(3), { clientX: 1 * 120 + 20, clientY: 100 });
+    expect(onReorder).toHaveBeenLastCalledWith(["u1", "u4", "u2", "u3"]);
+
+    // Past the last card: the end of the wheel.
+    drag(container, "u2", onCard(1), { clientX: 900, clientY: 100 });
+    expect(onReorder).toHaveBeenLastCalledWith(["u1", "u3", "u4", "u2"]);
+    // Before the first card: its start.
+    drag(container, "u3", onCard(2), { clientX: -40, clientY: 100 });
+    expect(onReorder).toHaveBeenLastCalledWith(["u3", "u1", "u2", "u4"]);
+
+    // A drag is never a selection — not even through the click the browser
+    // dispatches when the button is released.
+    drag(container, "u1", onCard(0), { clientX: 2 * 120 + 80, clientY: 100 });
+    fireEvent.click(screen.getByRole("button", { name: /^Un/ }));
+    expect(onSelectStory).not.toHaveBeenCalled();
   });
 
-  it("freezes every arrow while a move is being written, then surfaces a refusal", async () => {
-    const onDismissMoveError = vi.fn();
-    const { rerender } = render(
-      <DeviceStoryCollection
-        state={readyThree}
-        isRefreshing={false}
-        onRetry={() => {}}
-        onMoveStory={() => {}}
-        movingUuid="u1"
-      />,
-    );
-    for (const name of ["Descendre — Premier", "Monter — Dernier"]) {
-      expect(screen.getByRole("button", { name })).toBeDisabled();
-    }
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  it("selects again with a click once a drag is over", async () => {
+    const { container, onSelectStory } = renderMovable(readyFour);
+    layOut(container, "cards");
+    drag(container, "u1", onCard(0), { clientX: 2 * 120 + 80, clientY: 100 });
+    // The swallowed click is the one that ENDS the drag, nothing later.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fireEvent.click(screen.getByRole("button", { name: /^Deux/ }));
+    expect(onSelectStory).toHaveBeenCalledWith("u2", "replace");
+  });
 
-    // Still frozen while the inventory is being re-read after the write: a
-    // second move computed on the stale order would mislead.
+  it("leaves the order alone for a story dropped where it was, and a press that does not travel stays a click", async () => {
+    const { container, onReorder, onSelectStory } = renderMovable(readyFour);
+    layOut(container, "cards");
+
+    // Dropped on either half of itself, or on the near half of a neighbor.
+    drag(container, "u2", onCard(1), { clientX: 1 * 120 + 20, clientY: 130 });
+    drag(container, "u2", onCard(1), { clientX: 1 * 120 + 80, clientY: 130 });
+    drag(container, "u2", onCard(1), { clientX: 0 * 120 + 80, clientY: 100 });
+    drag(container, "u2", onCard(1), { clientX: 2 * 120 + 20, clientY: 100 });
+    expect(onReorder).not.toHaveBeenCalled();
+
+    // A press that travels less than the threshold is the click it always
+    // was: the story is selected, nothing moves.
+    const pointer = { pointerId: 1, button: 0, isPrimary: true };
+    const item = itemOf(container, "u2");
+    fireEvent.pointerDown(item, { ...pointer, clientX: 170, clientY: 100 });
+    fireEvent.pointerMove(item, { ...pointer, clientX: 173, clientY: 102 });
+    fireEvent.pointerUp(item, { ...pointer, clientX: 173, clientY: 102 });
+    await userEvent.click(screen.getByRole("button", { name: /^Deux/ }));
+    expect(onReorder).not.toHaveBeenCalled();
+    expect(onSelectStory).toHaveBeenCalledWith("u2", "replace");
+  });
+
+  it("marks the gap the carried story would land in, and fades the story it carries", () => {
+    const { container } = renderMovable(readyFour);
+    layOut(container, "cards");
+    const classes = (uuid: string): string => itemOf(container, uuid).className;
+
+    // « Un » over the left half of « Trois »: a mark before « Trois ».
+    drag(container, "u1", onCard(0), { clientX: 2 * 120 + 20, clientY: 100 }, false);
+    expect(classes("u1")).toContain("device-story-collection__item--carried");
+    expect(classes("u3")).toContain("device-story-collection__item--drop-before");
+    expect(container.querySelectorAll('[class*="--drop-"]')).toHaveLength(1);
+
+    // Over the right half of the last story: a mark after it.
+    fireEvent.pointerMove(itemOf(container, "u1"), {
+      pointerId: 1,
+      clientX: 3 * 120 + 80,
+      clientY: 100,
+    });
+    expect(classes("u4")).toContain("device-story-collection__item--drop-after");
+    expect(classes("u3")).not.toContain("--drop-");
+
+    // Back over itself: dropped there it does not move — no mark.
+    fireEvent.pointerMove(itemOf(container, "u1"), {
+      pointerId: 1,
+      clientX: 30,
+      clientY: 100,
+    });
+    expect(container.querySelector('[class*="--drop-"]')).toBeNull();
+
+    // Released: nothing is carried, nothing is marked.
+    fireEvent.pointerUp(itemOf(container, "u1"), {
+      pointerId: 1,
+      clientX: 30,
+      clientY: 100,
+    });
+    expect(container.querySelector('[class*="--carried"]')).toBeNull();
+  });
+
+  it("gives up a drag on Escape or a cancelled gesture: nothing moves", () => {
+    const { container, onReorder } = renderMovable(readyFour);
+    layOut(container, "cards");
+
+    drag(container, "u1", onCard(0), onCard(2), false);
+    fireEvent.keyDown(itemOf(container, "u1"), { key: "Escape" });
+    expect(container.querySelector('[class*="--carried"]')).toBeNull();
+    fireEvent.pointerUp(itemOf(container, "u1"), { pointerId: 1, ...onCard(2) });
+    expect(onReorder).not.toHaveBeenCalled();
+
+    drag(container, "u1", onCard(0), onCard(2), false);
+    fireEvent.pointerCancel(itemOf(container, "u1"), { pointerId: 1, ...onCard(2) });
+    expect(container.querySelector('[class*="--carried"]')).toBeNull();
+    expect(onReorder).not.toHaveBeenCalled();
+  });
+
+  it("ignores a press of another button and a second pointer", () => {
+    const { container, onReorder } = renderMovable(readyFour);
+    layOut(container, "cards");
+    const item = itemOf(container, "u1");
+
+    fireEvent.pointerDown(item, { pointerId: 1, button: 2, isPrimary: true, ...onCard(0) });
+    fireEvent.pointerMove(item, { pointerId: 1, ...onCard(2) });
+    fireEvent.pointerUp(item, { pointerId: 1, ...onCard(2) });
+    expect(onReorder).not.toHaveBeenCalled();
+
+    // The drag follows the pointer that started it, never another one.
+    fireEvent.pointerDown(item, { pointerId: 1, button: 0, isPrimary: true, ...onCard(0) });
+    fireEvent.pointerMove(item, { pointerId: 2, ...onCard(3) });
+    fireEvent.pointerUp(item, { pointerId: 2, ...onCard(3) });
+    expect(onReorder).not.toHaveBeenCalled();
+    fireEvent.pointerMove(item, { pointerId: 1, ...onCard(1) });
+    fireEvent.pointerUp(item, { pointerId: 1, clientX: 1 * 120 + 80, clientY: 100 });
+    expect(onReorder).toHaveBeenCalledWith(["u2", "u1", "u3", "u4"]);
+  });
+
+  it("reads the gap along the rows when the stories are listed", () => {
+    const { container, onReorder } = renderMovable(readyFour, { view: "list" });
+    layOut(container, "rows");
+
+    // « Un » carried below the middle of the third row: after « Trois ».
+    drag(container, "u1", { clientX: 300, clientY: 20 }, { clientX: 300, clientY: 2 * 50 + 30 });
+    expect(onReorder).toHaveBeenLastCalledWith(["u2", "u3", "u1", "u4"]);
+    // Above the middle of the second row, whatever the horizontal position.
+    drag(container, "u4", { clientX: 300, clientY: 170 }, { clientX: 590, clientY: 1 * 50 + 10 });
+    expect(onReorder).toHaveBeenLastCalledWith(["u1", "u4", "u2", "u3"]);
+  });
+
+  it("never moves a hidden story, and keeps it where it is listed", () => {
+    const { container, onReorder } = renderMovable(readyThree);
+    layOut(container, "cards");
+    // The hidden entry lives in another file of the device: it cannot be
+    // carried, and a press on it starts nothing.
+    expect(itemOf(container, "u2").hasAttribute("data-reorderable")).toBe(false);
+    drag(container, "u2", { clientX: 400, clientY: 100 }, onCard(0));
+    expect(onReorder).not.toHaveBeenCalled();
+
+    // The wheel is the two visible stories: « Dernier » before « Premier ».
+    drag(container, "u3", onCard(1), { clientX: 20, clientY: 100 });
+    expect(onReorder).toHaveBeenCalledWith(["u3", "u1"]);
+  });
+
+  it("steps the focused story along the wheel with Alt and an arrow, and keeps the focus on it", () => {
+    const { rerender, onReorder } = renderMovable(readyFour);
+    const card = (name: RegExp) => screen.getByRole("button", { name });
+    const step = (name: RegExp, key: string) =>
+      fireEvent.keyDown(card(name), { key, altKey: true });
+
+    card(/^Deux/).focus();
+    step(/^Deux/, "ArrowRight");
+    expect(onReorder).toHaveBeenLastCalledWith(["u1", "u3", "u2", "u4"]);
+    step(/^Deux/, "ArrowLeft");
+    expect(onReorder).toHaveBeenLastCalledWith(["u2", "u1", "u3", "u4"]);
+    // Up and down mean the same, for a list read from top to bottom.
+    step(/^Deux/, "ArrowDown");
+    expect(onReorder).toHaveBeenLastCalledWith(["u1", "u3", "u2", "u4"]);
+    step(/^Deux/, "ArrowUp");
+    expect(onReorder).toHaveBeenLastCalledWith(["u2", "u1", "u3", "u4"]);
+    expect(onReorder).toHaveBeenCalledTimes(4);
+
+    // No room: the first cannot go earlier, the last cannot go later.
+    step(/^Un/, "ArrowLeft");
+    step(/^Quatre/, "ArrowRight");
+    // An arrow without Alt is not a move.
+    fireEvent.keyDown(card(/^Deux/), { key: "ArrowRight" });
+    expect(onReorder).toHaveBeenCalledTimes(4);
+
+    // The list re-rendered in the order asked for: the story keeps the
+    // focus, so the next key moves it again.
+    card(/^Deux/).focus();
+    step(/^Deux/, "ArrowRight");
     rerender(
       <DeviceStoryCollection
-        state={readyThree}
-        isRefreshing={true}
-        onRetry={() => {}}
-        onMoveStory={() => {}}
-      />,
-    );
-    for (const name of ["Descendre — Premier", "Monter — Dernier"]) {
-      expect(screen.getByRole("button", { name })).toBeDisabled();
-    }
-
-    rerender(
-      <DeviceStoryCollection
-        state={readyThree}
-        isRefreshing={false}
-        onRetry={() => {}}
-        onMoveStory={() => {}}
-        moveError={{
-          code: "DEVICE_WRITE_FAILED",
-          message:
-            "Réorganisation impossible: la liste des histoires de l'appareil a changé entre-temps.",
-          userAction:
-            "Relance la lecture de l'appareil, puis déplace à nouveau l'histoire.",
-          details: null,
+        state={{
+          ...readyFour,
+          stories: [
+            readyFour.stories[0]!,
+            readyFour.stories[2]!,
+            readyFour.stories[1]!,
+            readyFour.stories[3]!,
+          ],
         }}
-        onDismissMoveError={onDismissMoveError}
+        isRefreshing={false}
+        onRetry={() => {}}
+        onSelectStory={() => {}}
+        onReorder={onReorder}
       />,
     );
+    expect(card(/^Deux/)).toHaveFocus();
+  });
+
+  it("says where a moved story now sits, and that the order is being written", () => {
+    const { rerender, onReorder } = renderMovable(readyFour);
+    const announcement = (): string =>
+      screen
+        .getAllByRole("status")
+        .map((node) => node.textContent ?? "")
+        .find((text) => text.includes("place") || text.includes("enregistrement")) ?? "";
+    expect(announcement()).toBe("");
+
+    fireEvent.keyDown(screen.getByRole("button", { name: /^Deux/ }), {
+      key: "ArrowRight",
+      altKey: true,
+    });
+    expect(announcement()).toBe("« Deux » : place 3 sur 4");
+
+    rerender(
+      <DeviceStoryCollection
+        state={readyFour}
+        isRefreshing={false}
+        onRetry={() => {}}
+        onSelectStory={() => {}}
+        onReorder={onReorder}
+        reorderSaving
+      />,
+    );
+    expect(announcement()).toBe(
+      "« Deux » : place 3 sur 4 — enregistrement de l'ordre sur l'appareil…",
+    );
+  });
+
+  it("names an unrecognized story by its identifier when it says where it sits", () => {
+    renderMovable({
+      ...readyFour,
+      stories: [
+        makeStory({ uuid: "u1", shortId: "0000AAAA" }),
+        makeStory({
+          uuid: "u2",
+          shortId: "0000BBBB",
+          title: "Deux",
+          titleSource: "user",
+        }),
+      ],
+    });
+    fireEvent.keyDown(
+      screen.getByRole("button", { name: /identifiant 0000AAAA/ }),
+      { key: "ArrowRight", altKey: true },
+    );
+    expect(
+      screen.getByText(
+        "« Histoire non reconnue, identifiant 0000AAAA » : place 2 sur 2",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the stories movable while an order is being written, and locks them while something else writes the device", () => {
+    const saving = renderMovable(readyFour, { reorderSaving: true });
+    layOut(saving.container, "cards");
+    // An order being written never makes the next move wait.
+    drag(saving.container, "u1", onCard(0), { clientX: 2 * 120 + 80, clientY: 100 });
+    expect(saving.onReorder).toHaveBeenCalledWith(["u2", "u3", "u1", "u4"]);
+    saving.unmount();
+
+    // A send, a delete, a copy in flight: nothing can be moved.
+    const locked = renderMovable(readyFour, { reorderLocked: true });
+    expect(locked.container.querySelector("[data-reorderable]")).toBeNull();
+    fireEvent.keyDown(screen.getByRole("button", { name: /^Deux/ }), {
+      key: "ArrowRight",
+      altKey: true,
+    });
+    expect(locked.onReorder).not.toHaveBeenCalled();
+  });
+
+  it("explains how to move a story where it explains how to select several", () => {
+    renderMovable(readyFour);
+    expect(
+      screen.getByText("Sélectionner et déplacer des histoires"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Fais glisser une histoire pour changer sa place/),
+    ).toBeInTheDocument();
+  });
+
+  it("surfaces a refused order with the gesture that follows, dismissable", async () => {
+    const onDismissMoveError = vi.fn();
+    renderMovable(readyThree, {
+      moveError: {
+        code: "DEVICE_WRITE_FAILED",
+        message:
+          "Réorganisation impossible: la liste des histoires de l'appareil a changé entre-temps.",
+        userAction:
+          "Relance la lecture de l'appareil, puis déplace à nouveau l'histoire.",
+        details: null,
+      },
+      onDismissMoveError,
+    });
     const alert = screen.getByRole("alert");
     expect(alert).toHaveTextContent(/a changé entre-temps/);
     expect(alert).toHaveTextContent(/relance la lecture de l'appareil/i);
-    expect(
-      screen.getByRole("button", { name: "Descendre — Premier" }),
-    ).toBeEnabled();
     await userEvent.click(
       within(alert).getByRole("button", { name: /fermer/i }),
     );

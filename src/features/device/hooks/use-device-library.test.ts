@@ -18,6 +18,7 @@ import {
 
 import {
   invalidateDeviceLibraryCache,
+  seedDeviceLibraryCache,
   useDeviceLibrary,
 } from "./use-device-library";
 
@@ -230,6 +231,60 @@ describe("useDeviceLibrary", () => {
       ),
     );
     expect(vi.mocked(readDeviceLibrary).mock.lastCall?.[0]).toBe(ID_B);
+  });
+
+  it("shows a seeded inventory at once when the same device comes back under another identifier, and reads on top of it", async () => {
+    // First identifier: read normally.
+    vi.mocked(readDeviceLibrary).mockReturnValueOnce(
+      mockHandle(Promise.resolve(readable("0000ABCD"))) as never,
+    );
+    const { result, rerender } = renderHook(({ id }) => useDeviceLibrary(id), {
+      initialProps: { id: ID_A as string | null },
+    });
+    await waitFor(() => expect(result.current.state.kind).toBe("ready"));
+
+    // An operation rewrote the device's index: it now answers to ID_B, and
+    // the caller knows what it lists there.
+    const seeded = [
+      {
+        uuid: "uuid-0000BEEF",
+        shortId: "0000BEEF",
+        hidden: false,
+        contentPresent: true,
+      },
+    ] as never;
+    seedDeviceLibraryCache(ID_B, seeded);
+    // The read under the new identifier is held.
+    let settle!: (dto: unknown) => void;
+    vi.mocked(readDeviceLibrary).mockReturnValueOnce(
+      mockHandle(
+        new Promise((resolve) => {
+          settle = resolve;
+        }),
+      ) as never,
+    );
+    rerender({ id: ID_B });
+
+    // No "loading" in between: the seeded stories show at once, while the
+    // device is read on top of them.
+    expect(result.current.state).toEqual({
+      kind: "ready",
+      stories: seeded,
+      deviceIdentifier: ID_B,
+    });
+    expect(result.current.isRefreshing).toBe(true);
+    expect(vi.mocked(readDeviceLibrary).mock.lastCall?.[0]).toBe(ID_B);
+
+    // The device stays the authority: what it answers replaces the seed.
+    await act(async () => {
+      settle({ ...readable("0000F00D"), deviceIdentifier: ID_B });
+    });
+    expect(result.current.state).toMatchObject({
+      kind: "ready",
+      deviceIdentifier: ID_B,
+      stories: [{ shortId: "0000F00D" }],
+    });
+    expect(result.current.isRefreshing).toBe(false);
   });
 
   it("clears to idle when the device identifier goes null", async () => {

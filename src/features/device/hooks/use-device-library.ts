@@ -39,6 +39,23 @@ export interface UseDeviceLibrary {
 const cache = new Map<string, DeviceStoryDto[]>();
 const invalidationListeners = new Set<() => void>();
 
+/**
+ * Hand the cache the inventory of the device that now answers to
+ * `deviceIdentifier`, when the caller KNOWS it: an operation that only
+ * rewrote the device's pack index (a reorder) leaves the same stories under
+ * another identifier — a device's identifier follows its index. The hook then
+ * shows them at once when the detection delivers that identifier, and
+ * re-reads on top (stale-while-revalidate) instead of blanking the list for
+ * the time of a read. The device stays the authority: the read that follows
+ * replaces what was seeded.
+ */
+export function seedDeviceLibraryCache(
+  deviceIdentifier: string,
+  stories: DeviceStoryDto[],
+): void {
+  cache.set(deviceIdentifier, stories);
+}
+
 export function invalidateDeviceLibraryCache(): void {
   cache.clear();
   for (const listener of invalidationListeners) listener();

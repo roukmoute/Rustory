@@ -172,8 +172,8 @@ vi.mock("../../ipc/commands/device-library", async () => {
   >("../../ipc/commands/device-library");
   return {
     ...actual,
-    readDeviceLibrary: () => ({
-      promise: mockDeviceLibrary(),
+    readDeviceLibrary: (deviceIdentifier: string) => ({
+      promise: mockDeviceLibrary(deviceIdentifier),
       cancel: () => {},
     }),
   };
@@ -4825,8 +4825,17 @@ describe("<LibraryRoute />", () => {
     expect(mockDeleteDevice).toHaveBeenCalledTimes(1);
   });
 
-  it("moves a device story with the arrows, writes the new order and re-reads the inventory", async () => {
-    const user = userEvent.setup();
+  /** The short identifiers of the device stories, in the order shown. */
+  function shownDeviceOrder(main: HTMLElement): (string | undefined)[] {
+    return within(main)
+      .getAllByRole("button", { name: /identifiant 0000/i })
+      .map(
+        (card) =>
+          /0000[0-9A-F]{4}/.exec(card.getAttribute("aria-label") ?? "")?.[0],
+      );
+  }
+
+  it("moves a device story: the new order shows at once, is written, and the list never blanks", async () => {
     mockGet.mockResolvedValue({ stories: [] });
     const reorderableV3 = {
       ...supportedV3,
@@ -4835,52 +4844,307 @@ describe("<LibraryRoute />", () => {
         reorderStories: true,
       },
     };
+    // The identifier the device answers to once its index is rewritten.
+    const movedIdentifier = "fedcba9876543210fedcba9876543210";
     mockDevice.mockResolvedValue(reorderableV3);
     const swapped = {
       ...readableTwo,
+      deviceIdentifier: movedIdentifier,
       stories: [readableTwo.stories[1], readableTwo.stories[0]],
     };
+    let settleWrite!: (outcome: unknown) => void;
+    mockReorder.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          settleWrite = resolve;
+        }),
+    );
+    // The first read answers; every read after the move is HELD, so the
+    // test sees what the screen shows while the device is read again.
+    let settleReread!: (dto: unknown) => void;
+    mockDeviceLibrary.mockReset();
     mockDeviceLibrary
       .mockResolvedValueOnce(readableTwo)
-      .mockResolvedValue(swapped);
-    mockReorder.mockResolvedValue({ count: 2, changed: true });
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            settleReread = resolve;
+          }),
+      );
     renderLibrary({ initialScreen: "device" });
 
     const main = await screen.findByRole("main", {
       name: /histoires sur l'appareil/i,
     });
-    // Arrows carry the entry's name; the edges are disabled.
-    const downFirst = await within(main).findByRole("button", {
-      name: "Descendre — Histoire non reconnue, identifiant 0000ABCD",
-    });
-    expect(
-      within(main).getByRole("button", {
-        name: "Monter — Histoire non reconnue, identifiant 0000ABCD",
-      }),
-    ).toBeDisabled();
-    await user.click(downFirst);
-
-    // The COMPLETE visible order is written, then the device is re-read: the
-    // list follows the device's own order (no optimistic reordering).
     await waitFor(() =>
-      expect(mockReorder).toHaveBeenCalledWith({
-        deviceIdentifier: reorderableV3.deviceIdentifier,
-        orderedPackUuids: ["u2", "u1"],
-      }),
+      expect(shownDeviceOrder(main)).toEqual(["0000ABCD", "0000BEEF"]),
     );
-    await waitFor(() => {
-      const names = within(main)
-        .getAllByRole("button", { name: /^Monter — / })
-        .map((b) => b.getAttribute("aria-label"));
-      expect(names).toEqual([
-        "Monter — Histoire non reconnue, identifiant 0000BEEF",
-        "Monter — Histoire non reconnue, identifiant 0000ABCD",
-      ]);
+    // No arrows: a story is dragged, or stepped with the keyboard.
+    expect(
+      within(main).queryByRole("button", { name: /^(Monter|Descendre) — / }),
+    ).not.toBeInTheDocument();
+
+    const first = within(main).getByRole("button", {
+      name: /identifiant 0000abcd/i,
+    });
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowRight", altKey: true });
+
+    // AT ONCE: the order asked for is shown while it is being written — the
+    // COMPLETE visible order, in one write.
+    expect(shownDeviceOrder(main)).toEqual(["0000BEEF", "0000ABCD"]);
+    expect(mockReorder).toHaveBeenCalledTimes(1);
+    expect(mockReorder).toHaveBeenCalledWith({
+      deviceIdentifier: reorderableV3.deviceIdentifier,
+      orderedPackUuids: ["u2", "u1"],
+    });
+
+    // The write settles: the device answers to another identifier, which
+    // the detection then delivers.
+    mockDevice.mockResolvedValue({
+      ...reorderableV3,
+      deviceIdentifier: movedIdentifier,
+    });
+    const readsBefore = mockDeviceLibrary.mock.calls.length;
+    await act(async () => {
+      settleWrite({
+        count: 2,
+        changed: true,
+        deviceIdentifier: movedIdentifier,
+      });
+    });
+    // The inventory is read again under the new identifier — and held.
+    await waitFor(() =>
+      expect(mockDeviceLibrary.mock.calls.length).toBeGreaterThan(readsBefore),
+    );
+    // The list never blanks for the time of that read: the stories are
+    // still there, in the order written, and no "reading" state replaces
+    // them.
+    expect(shownDeviceOrder(main)).toEqual(["0000BEEF", "0000ABCD"]);
+    expect(
+      within(main).queryByRole("progressbar", {
+        name: /lecture de la bibliothèque/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    // The device's own answer: the same order.
+    await act(async () => {
+      settleReread(swapped);
+    });
+    expect(shownDeviceOrder(main)).toEqual(["0000BEEF", "0000ABCD"]);
+
+    // The next move names the device by the identifier it now answers to.
+    mockReorder.mockResolvedValueOnce({
+      count: 2,
+      changed: true,
+      deviceIdentifier: reorderableV3.deviceIdentifier,
+    });
+    const moved = within(main).getByRole("button", {
+      name: /identifiant 0000abcd/i,
+    });
+    moved.focus();
+    fireEvent.keyDown(moved, { key: "ArrowLeft", altKey: true });
+    await waitFor(() => expect(mockReorder).toHaveBeenCalledTimes(2));
+    expect(mockReorder).toHaveBeenLastCalledWith({
+      deviceIdentifier: movedIdentifier,
+      orderedPackUuids: ["u1", "u2"],
     });
   });
 
-  it("keeps the arrows away when the device profile closes the reorder, and surfaces a refused move", async () => {
-    const user = userEvent.setup();
+  it("writes only the latest of several quick moves, each on top of the order shown", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    const reorderableV3 = {
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        reorderStories: true,
+      },
+    };
+    const movedIdentifier = "fedcba9876543210fedcba9876543210";
+    mockDevice.mockResolvedValue(reorderableV3);
+    const third = {
+      ...readableTwo.stories[0],
+      uuid: "u3",
+      shortId: "0000CAFE",
+    };
+    mockDeviceLibrary.mockResolvedValue({
+      ...readableTwo,
+      stories: [...readableTwo.stories, third],
+    });
+    let settleFirst!: (outcome: unknown) => void;
+    mockReorder
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            settleFirst = resolve;
+          }),
+      )
+      .mockResolvedValue({
+        count: 3,
+        changed: true,
+        deviceIdentifier: reorderableV3.deviceIdentifier,
+      });
+    renderLibrary({ initialScreen: "device" });
+
+    const main = await screen.findByRole("main", {
+      name: /histoires sur l'appareil/i,
+    });
+    await waitFor(() =>
+      expect(shownDeviceOrder(main)).toEqual([
+        "0000ABCD",
+        "0000BEEF",
+        "0000CAFE",
+      ]),
+    );
+    const step = (identifier: RegExp, key: string): void => {
+      const card = within(main).getByRole("button", { name: identifier });
+      card.focus();
+      fireEvent.keyDown(card, { key, altKey: true });
+    };
+    // Three moves in a row, while the first is still being written: none is
+    // refused, and each starts from the order the screen shows.
+    step(/identifiant 0000abcd/i, "ArrowRight");
+    step(/identifiant 0000abcd/i, "ArrowRight");
+    step(/identifiant 0000beef/i, "ArrowRight");
+    expect(shownDeviceOrder(main)).toEqual([
+      "0000CAFE",
+      "0000BEEF",
+      "0000ABCD",
+    ]);
+    expect(mockReorder).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      settleFirst({ count: 3, changed: true, deviceIdentifier: movedIdentifier });
+    });
+    await waitFor(() => expect(mockReorder).toHaveBeenCalledTimes(2));
+    // The first write, then the LAST order asked for — presented under the
+    // identifier the first write handed back. The order in between is
+    // never written.
+    expect(mockReorder.mock.calls.map(([input]) => input)).toEqual([
+      {
+        deviceIdentifier: reorderableV3.deviceIdentifier,
+        orderedPackUuids: ["u2", "u1", "u3"],
+      },
+      {
+        deviceIdentifier: movedIdentifier,
+        orderedPackUuids: ["u3", "u2", "u1"],
+      },
+    ]);
+  });
+
+  it("keeps naming the device right while stories are moved around and back to an order it listed before", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    const reorderableV3 = {
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        reorderStories: true,
+      },
+    };
+    const third = {
+      ...readableTwo.stories[0],
+      uuid: "u3",
+      shortId: "0000CAFE",
+    };
+    const byUuid = new Map(
+      [...readableTwo.stories, third].map((story) => [story.uuid, story]),
+    );
+    // A faithful device: its identifier is a digest of its pack index. It
+    // changes with every move, COMES BACK with an order listed before, and
+    // every read or write naming another identifier is refused.
+    let order = ["u1", "u2", "u3"];
+    const identifierOf = (uuids: readonly string[]): string =>
+      uuids.join("").replace(/u/g, "").padEnd(32, "0");
+    mockDevice.mockImplementation(async () => ({
+      ...reorderableV3,
+      deviceIdentifier: identifierOf(order),
+    }));
+    mockDeviceLibrary.mockReset();
+    mockDeviceLibrary.mockImplementation(async (deviceIdentifier: string) => {
+      if (deviceIdentifier !== identifierOf(order)) {
+        throw {
+          code: "DEVICE_SCAN_FAILED",
+          message:
+            "Lecture de la bibliothèque appareil indisponible: l'appareil connecté a changé.",
+          userAction: "Rebranche l'appareil souhaité puis réessaie.",
+          details: { source: "device_changed" },
+        };
+      }
+      return {
+        kind: "readable",
+        deviceIdentifier,
+        stories: order.map((uuid) => byUuid.get(uuid)),
+      };
+    });
+    mockReorder.mockImplementation(
+      async (input: { deviceIdentifier: string; orderedPackUuids: string[] }) => {
+        if (input.deviceIdentifier !== identifierOf(order)) {
+          throw {
+            code: "DEVICE_WRITE_FAILED",
+            message: "Réorganisation impossible: l'appareil connecté a changé.",
+            userAction: "Rebranche l'appareil souhaité puis réessaie.",
+            details: { source: "device_changed", cause: "identifier_mismatch" },
+          };
+        }
+        order = [...input.orderedPackUuids];
+        return {
+          count: order.length,
+          changed: true,
+          deviceIdentifier: identifierOf(order),
+        };
+      },
+    );
+    renderLibrary({ initialScreen: "device" });
+
+    const main = await screen.findByRole("main", {
+      name: /histoires sur l'appareil/i,
+    });
+    await waitFor(() =>
+      expect(shownDeviceOrder(main)).toEqual([
+        "0000ABCD",
+        "0000BEEF",
+        "0000CAFE",
+      ]),
+    );
+    /** One step to the right, then the time for the screen to detect the
+     *  device again and read it under the identifier it now answers to. */
+    const stepRight = async (identifier: RegExp): Promise<void> => {
+      const writes = mockReorder.mock.calls.length;
+      const card = within(main).getByRole("button", { name: identifier });
+      card.focus();
+      fireEvent.keyDown(card, { key: "ArrowRight", altKey: true });
+      await waitFor(() =>
+        expect(mockReorder.mock.calls.length).toBe(writes + 1),
+      );
+      await waitFor(() =>
+        expect(mockDeviceLibrary).toHaveBeenLastCalledWith(identifierOf(order)),
+      );
+    };
+    // Six steps through the six orders of three stories, back to the first
+    // one — and to the identifier of the start.
+    await stepRight(/identifiant 0000abcd/i);
+    await stepRight(/identifiant 0000abcd/i);
+    await stepRight(/identifiant 0000beef/i);
+    await stepRight(/identifiant 0000beef/i);
+    await stepRight(/identifiant 0000cafe/i);
+    await stepRight(/identifiant 0000cafe/i);
+    expect(order).toEqual(["u1", "u2", "u3"]);
+    // One more: the device is named by the identifier it answers to NOW,
+    // not by one that replaced it on the way.
+    await stepRight(/identifiant 0000abcd/i);
+
+    expect(order).toEqual(["u2", "u1", "u3"]);
+    expect(mockReorder).toHaveBeenCalledTimes(7);
+    expect(shownDeviceOrder(main)).toEqual([
+      "0000BEEF",
+      "0000ABCD",
+      "0000CAFE",
+    ]);
+    // Never refused, never blanked.
+    expect(within(main).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("offers no way to move a story when the device profile closes the reorder, and falls back to the device's order on a refused move", async () => {
     mockGet.mockResolvedValue({ stories: [] });
     mockDevice.mockResolvedValue(supportedV3);
     mockDeviceLibrary.mockResolvedValue(readableTwo);
@@ -4888,15 +5152,19 @@ describe("<LibraryRoute />", () => {
     const main = await screen.findByRole("main", {
       name: /histoires sur l'appareil/i,
     });
-    await within(main).findByRole("button", { name: /identifiant 0000abcd/i });
-    expect(
-      within(main).queryByRole("button", { name: /^Descendre — / }),
-    ).not.toBeInTheDocument();
+    const card = await within(main).findByRole("button", {
+      name: /identifiant 0000abcd/i,
+    });
+    expect(main.querySelector("[data-reorderable]")).toBeNull();
+    card.focus();
+    fireEvent.keyDown(card, { key: "ArrowRight", altKey: true });
     expect(mockReorder).not.toHaveBeenCalled();
+    expect(shownDeviceOrder(main)).toEqual(["0000ABCD", "0000BEEF"]);
 
     // Same route, a reorderable profile whose device refuses the write
     // (its list changed since the read): the refusal is shown in-context
-    // with the re-read hint, and the list stays as read.
+    // with the re-read hint, and the list goes back to what the device
+    // lists.
     mockDevice.mockResolvedValue({
       ...supportedV3,
       supportedOperations: {
@@ -4917,15 +5185,22 @@ describe("<LibraryRoute />", () => {
     const main2 = await screen.findByRole("main", {
       name: /histoires sur l'appareil/i,
     });
-    await user.click(
-      await within(main2).findByRole("button", {
-        name: "Descendre — Histoire non reconnue, identifiant 0000ABCD",
-      }),
+    const card2 = await within(main2).findByRole("button", {
+      name: /identifiant 0000abcd/i,
+    });
+    await waitFor(() =>
+      expect(main2.querySelectorAll("[data-reorderable]")).toHaveLength(2),
     );
+    card2.focus();
+    fireEvent.keyDown(card2, { key: "ArrowRight", altKey: true });
     const alert = await within(main2).findByRole("alert");
     expect(alert).toHaveTextContent(/a changé entre-temps/);
     expect(alert).toHaveTextContent(/relance la lecture de l'appareil/i);
-    await user.click(within(alert).getByRole("button", { name: /fermer/i }));
+    // Nothing was written: the order shown is the device's again.
+    await waitFor(() =>
+      expect(shownDeviceOrder(main2)).toEqual(["0000ABCD", "0000BEEF"]),
+    );
+    fireEvent.click(within(alert).getByRole("button", { name: /fermer/i }));
     await waitFor(() =>
       expect(within(main2).queryByRole("alert")).not.toBeInTheDocument(),
     );

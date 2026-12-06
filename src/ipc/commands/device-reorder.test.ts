@@ -23,8 +23,13 @@ describe("reorderDeviceStories", () => {
   });
 
   it("resolves the validated outcome", async () => {
-    vi.mocked(invoke).mockResolvedValueOnce({ count: 2, changed: true });
-    await expect(reorderDeviceStories(INPUT)).resolves.toEqual({ count: 2, changed: true });
+    const outcome = {
+      count: 2,
+      changed: true,
+      deviceIdentifier: "fedcba9876543210fedcba9876543210",
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(outcome);
+    await expect(reorderDeviceStories(INPUT)).resolves.toEqual(outcome);
     expect(invoke).toHaveBeenCalledWith("reorder_device_stories", { input: INPUT });
   });
 

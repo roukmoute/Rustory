@@ -1,5 +1,5 @@
 import type React from "react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { LibraryErrorBanner } from "../../library/components/LibraryErrorBanner";
 import {
@@ -12,6 +12,10 @@ import {
 } from "../../../shared/ui";
 import type { AppError } from "../../../shared/errors/app-error";
 import type { DeviceStoryDto } from "../../../shared/ipc-contracts/device-library";
+import {
+  movePackUuid,
+  placePackUuid,
+} from "../../../shared/ipc-contracts/device-reorder";
 import type { DeviceLibraryState } from "../hooks/use-device-library";
 import { usePackCover } from "../hooks/use-pack-cover";
 import {
@@ -27,6 +31,28 @@ import "./DeviceStoryCollection.css";
 export type DeviceStorySelectionMode = "replace" | "toggle";
 
 const EMPTY_UUIDS: ReadonlySet<string> = new Set();
+
+/** How far the pointer travels before a press on a story becomes a drag:
+ *  under it, the press stays the click that selects the story. */
+const DRAG_THRESHOLD_PX = 6;
+/** Within this distance of the top or bottom of the scrolled area, a drag
+ *  scrolls it, so a story can be carried further than the screen shows. */
+const AUTO_SCROLL_EDGE_PX = 56;
+const AUTO_SCROLL_STEP_PX = 14;
+
+/** The nearest ancestor of `node` that scrolls vertically, else the page. */
+function scrollParentOf(node: HTMLElement): HTMLElement | null {
+  for (let el = node.parentElement; el !== null; el = el.parentElement) {
+    const overflowY = getComputedStyle(el).overflowY;
+    if (
+      (overflowY === "auto" || overflowY === "scroll") &&
+      el.scrollHeight > el.clientHeight
+    ) {
+      return el;
+    }
+  }
+  return document.scrollingElement as HTMLElement | null;
+}
 
 export interface DeviceStoryCollectionProps {
   state: DeviceLibraryState;
@@ -52,12 +78,17 @@ export interface DeviceStoryCollectionProps {
   onSelectStory?: (uuid: string, mode: DeviceStorySelectionMode) => void;
   /** Re-run the device-library read (recovery action on the error state). */
   onRetry: () => void;
-  /** Move a VISIBLE story one step up (`-1`) or down (`+1`) on the device
-   *  wheel. Wired by the route only when the `reorderStories` capability is
-   *  open; absent → no move controls. */
-  onMoveStory?: (uuid: string, direction: -1 | 1) => void;
-  /** The uuid of the story whose move is in flight (controls disabled). */
-  movingUuid?: string | null;
+  /** Write a new wheel order: the COMPLETE list of the device's visible
+   *  stories, in the order asked for. Called once per move — a story dragged
+   *  to its new place, or stepped with the keyboard. Wired by the route only
+   *  when the `reorderStories` capability is open; absent → the stories
+   *  cannot be moved. */
+  onReorder?: (orderedVisibleUuids: string[]) => void;
+  /** Another device operation is running: stories cannot be moved for now. */
+  reorderLocked?: boolean;
+  /** An order is being written to the device (said to assistive tech; the
+   *  list already shows the order asked for). */
+  reorderSaving?: boolean;
   /** A refused move (the device changed, or refused the write): worded
    *  inline with the Rust message + next gesture, dismissable. */
   moveError?: AppError | null;
@@ -96,8 +127,9 @@ export function DeviceStoryCollection({
   selectedUuids = EMPTY_UUIDS,
   onSelectStory,
   onRetry,
-  onMoveStory,
-  movingUuid = null,
+  onReorder,
+  reorderLocked = false,
+  reorderSaving = false,
   moveError = null,
   onDismissMoveError,
 }: DeviceStoryCollectionProps): React.JSX.Element | null {
@@ -111,6 +143,66 @@ export function DeviceStoryCollection({
   const sectionRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const focusedCardRef = useRef<HTMLElement | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+
+  // ===== Moving a story: drag it to its place, or step it with the keyboard =====
+  //
+  // Pointer events, not the browser's drag-and-drop: the application's
+  // window takes file drops, which turns the browser's own drag-and-drop off
+  // on some platforms. A press that travels becomes a drag; one that does
+  // not stays the click that selects the story.
+  /** The press in progress: its story, where it started, and whether it
+   *  has travelled far enough to be a drag. */
+  const pressRef = useRef<{
+    uuid: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    dragging: boolean;
+    lastX: number;
+    lastY: number;
+  } | null>(null);
+  /** The drag as the list renders it: the story carried, and the gap of the
+   *  visible order it would be dropped in (`0` before the first story). */
+  const [drag, setDrag] = useState<{ uuid: string; gap: number } | null>(null);
+  /** The click that ends a drag is not a selection. */
+  const swallowClickRef = useRef(false);
+  /** The story to give the focus back to once a keyboard move re-rendered. */
+  const refocusUuidRef = useRef<string | null>(null);
+  const [moveAnnouncement, setMoveAnnouncement] = useState("");
+  const scrollRef = useRef<{
+    container: HTMLElement | null;
+    direction: -1 | 0 | 1;
+    frame: number | null;
+  }>({ container: null, direction: 0, frame: null });
+
+  const stopAutoScroll = (): void => {
+    const scroll = scrollRef.current;
+    scroll.direction = 0;
+    if (scroll.frame !== null) {
+      cancelAnimationFrame(scroll.frame);
+      scroll.frame = null;
+    }
+  };
+  // A drag never outlives the list it started in.
+  useEffect(() => stopAutoScroll, []);
+
+  // After a keyboard move the story's node may have been moved in the page,
+  // which drops the focus: hand it back, so the next key moves it again.
+  useLayoutEffect(() => {
+    const uuid = refocusUuidRef.current;
+    if (uuid === null) return;
+    refocusUuidRef.current = null;
+    const items = listRef.current?.querySelectorAll<HTMLElement>(
+      "[data-device-story]",
+    );
+    for (const item of items ?? []) {
+      if (item.dataset.deviceStory === uuid) {
+        item.querySelector<HTMLElement>('[role="button"]')?.focus();
+        break;
+      }
+    }
+  });
 
   // Rescue keyboard focus when the focused card is removed from the DOM — e.g.
   // its entry was purged after a re-read that no longer lists it. Without this,
@@ -166,6 +258,185 @@ export function DeviceStoryCollection({
     state.kind === "ready"
       ? state.stories.filter((s) => !s.hidden).map((s) => s.uuid)
       : [];
+  // A story can be moved when the route wired the reorder, nothing else is
+  // writing the device, and the list shows the whole wheel: filtered
+  // neighbors are not adjacent on the physical device.
+  const canReorder = onReorder !== undefined && !reorderLocked && !hasSearch;
+  const titleOf = (uuid: string): string => {
+    const story =
+      state.kind === "ready"
+        ? state.stories.find((s) => s.uuid === uuid)
+        : undefined;
+    return story?.title ?? `Histoire non reconnue, identifiant ${story?.shortId ?? ""}`;
+  };
+  /** Hand the route a new order, and say where the story now sits. */
+  const commitOrder = (uuid: string, next: string[]): void => {
+    if (onReorder === undefined) return;
+    if (next.every((entry, index) => entry === visibleUuids[index])) return;
+    setMoveAnnouncement(
+      `« ${titleOf(uuid)} » : place ${next.indexOf(uuid) + 1} sur ${next.length}`,
+    );
+    onReorder(next);
+  };
+
+  /** The gap of the visible order the point (x, y) falls in: before or
+   *  after the nearest story, along the axis the stories are laid out on. */
+  const gapAt = (x: number, y: number): number => {
+    const items = Array.from(
+      listRef.current?.querySelectorAll<HTMLElement>("[data-reorderable]") ??
+        [],
+    );
+    let nearest = Number.POSITIVE_INFINITY;
+    let gap = 0;
+    items.forEach((item, index) => {
+      const box = item.getBoundingClientRect();
+      const dx = x < box.left ? box.left - x : x > box.right ? x - box.right : 0;
+      const dy = y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0;
+      const distance = Math.hypot(dx, dy);
+      if (distance < nearest) {
+        nearest = distance;
+        const after =
+          view === "list"
+            ? y > box.top + box.height / 2
+            : x > box.left + box.width / 2;
+        gap = after ? index + 1 : index;
+      }
+    });
+    return gap;
+  };
+
+  /** Scroll while the pointer stays near an edge of the scrolled area. */
+  const autoScroll = (y: number): void => {
+    const scroll = scrollRef.current;
+    const container = scroll.container;
+    if (container === null) return;
+    const page = container === document.scrollingElement;
+    const top = page ? 0 : container.getBoundingClientRect().top;
+    const bottom = page
+      ? window.innerHeight
+      : container.getBoundingClientRect().bottom;
+    scroll.direction =
+      y < top + AUTO_SCROLL_EDGE_PX
+        ? -1
+        : y > bottom - AUTO_SCROLL_EDGE_PX
+          ? 1
+          : 0;
+    if (scroll.direction === 0 || scroll.frame !== null) return;
+    const step = (): void => {
+      const press = pressRef.current;
+      if (scroll.direction === 0 || press === null || !press.dragging) {
+        scroll.frame = null;
+        return;
+      }
+      container.scrollBy(0, scroll.direction * AUTO_SCROLL_STEP_PX);
+      // The stories moved under a still pointer: the gap follows.
+      setDrag({ uuid: press.uuid, gap: gapAt(press.lastX, press.lastY) });
+      scroll.frame = requestAnimationFrame(step);
+    };
+    scroll.frame = requestAnimationFrame(step);
+  };
+
+  const handlePointerDown = (
+    event: React.PointerEvent<HTMLUListElement>,
+  ): void => {
+    if (!canReorder || event.button !== 0 || !event.isPrimary) return;
+    const item = (event.target as HTMLElement).closest<HTMLElement>(
+      "[data-reorderable]",
+    );
+    const uuid = item?.dataset.deviceStory;
+    if (!item || uuid === undefined) return;
+    pressRef.current = {
+      uuid,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      dragging: false,
+      lastX: event.clientX,
+      lastY: event.clientY,
+    };
+  };
+
+  const handlePointerMove = (
+    event: React.PointerEvent<HTMLUListElement>,
+  ): void => {
+    const press = pressRef.current;
+    if (press === null || event.pointerId !== press.pointerId) return;
+    press.lastX = event.clientX;
+    press.lastY = event.clientY;
+    if (!press.dragging) {
+      const travelled = Math.hypot(
+        event.clientX - press.startX,
+        event.clientY - press.startY,
+      );
+      if (travelled < DRAG_THRESHOLD_PX) return;
+      press.dragging = true;
+      // Keep receiving the pointer wherever it goes, and know what scrolls.
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      scrollRef.current.container = scrollParentOf(event.currentTarget);
+    }
+    event.preventDefault();
+    setDrag({ uuid: press.uuid, gap: gapAt(event.clientX, event.clientY) });
+    autoScroll(event.clientY);
+  };
+
+  /** End the press: drop the story in the gap under the pointer, or — a
+   *  cancelled gesture — leave everything where it was. */
+  const endPress = (
+    event: React.PointerEvent<HTMLUListElement>,
+    drop: boolean,
+  ): void => {
+    const press = pressRef.current;
+    if (press === null || event.pointerId !== press.pointerId) return;
+    pressRef.current = null;
+    stopAutoScroll();
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (!press.dragging) return; // a plain click: it selects the story
+    setDrag(null);
+    // The click the browser dispatches after this release is the end of a
+    // drag, never a selection.
+    swallowClickRef.current = true;
+    window.setTimeout(() => {
+      swallowClickRef.current = false;
+    }, 0);
+    if (!drop) return;
+    commitOrder(
+      press.uuid,
+      placePackUuid(
+        visibleUuids,
+        press.uuid,
+        gapAt(event.clientX, event.clientY),
+      ),
+    );
+  };
+
+  /** Alt + an arrow steps the focused story one place along the wheel:
+   *  the way to move a story without a pointer. */
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLUListElement>): void => {
+    if (event.key === "Escape" && pressRef.current?.dragging) {
+      // Give up the drag in progress: nothing moves.
+      pressRef.current = null;
+      stopAutoScroll();
+      setDrag(null);
+      return;
+    }
+    if (!canReorder || !event.altKey) return;
+    const direction =
+      event.key === "ArrowLeft" || event.key === "ArrowUp"
+        ? -1
+        : event.key === "ArrowRight" || event.key === "ArrowDown"
+          ? 1
+          : null;
+    if (direction === null) return;
+    const uuid = (event.target as HTMLElement).closest<HTMLElement>(
+      "[data-reorderable]",
+    )?.dataset.deviceStory;
+    if (uuid === undefined) return;
+    event.preventDefault();
+    refocusUuidRef.current = uuid;
+    commitOrder(uuid, movePackUuid(visibleUuids, uuid, direction));
+  };
 
   return (
     <section
@@ -289,18 +560,46 @@ export function DeviceStoryCollection({
                   selectedUuids.size,
                 )}
           </p>
-          {onSelectStory !== undefined ? (
+          {onSelectStory !== undefined || onReorder !== undefined ? (
             <details className="device-story-collection__selection-help">
-              <summary>Sélectionner plusieurs histoires</summary>
-              <p className="device-story-collection__selection-hint">
-                Clique une histoire pour l'inspecter.{" "}
-                <kbd className="device-story-collection__kbd">Ctrl</kbd>
-                <span aria-hidden="true">+</span>clic (ou{" "}
-                <kbd className="device-story-collection__kbd">Cmd</kbd>
-                <span aria-hidden="true">+</span>clic sur macOS) pour en
-                sélectionner plusieurs et les importer en une fois.
-              </p>
+              <summary>
+                {onReorder !== undefined
+                  ? "Sélectionner et déplacer des histoires"
+                  : "Sélectionner plusieurs histoires"}
+              </summary>
+              {onSelectStory !== undefined ? (
+                <p className="device-story-collection__selection-hint">
+                  Clique une histoire pour l'inspecter.{" "}
+                  <kbd className="device-story-collection__kbd">Ctrl</kbd>
+                  <span aria-hidden="true">+</span>clic (ou{" "}
+                  <kbd className="device-story-collection__kbd">Cmd</kbd>
+                  <span aria-hidden="true">+</span>clic sur macOS) pour en
+                  sélectionner plusieurs et les importer en une fois.
+                </p>
+              ) : null}
+              {onReorder !== undefined ? (
+                <p className="device-story-collection__selection-hint">
+                  Fais glisser une histoire pour changer sa place sur
+                  l'appareil. Au clavier :{" "}
+                  <kbd className="device-story-collection__kbd">Alt</kbd>
+                  <span aria-hidden="true">+</span>flèche sur l'histoire. Une
+                  recherche en cours doit être effacée pour déplacer une
+                  histoire.
+                </p>
+              ) : null}
             </details>
+          ) : null}
+          {onReorder !== undefined ? (
+            // Said, never shown: the list already shows the order asked for.
+            <p
+              className="device-story-collection__visually-hidden"
+              role="status"
+              aria-live="polite"
+            >
+              {reorderSaving
+                ? `${moveAnnouncement}${moveAnnouncement ? " — " : ""}enregistrement de l'ordre sur l'appareil…`
+                : moveAnnouncement}
+            </p>
           ) : null}
           {shownEntries.length === 0 ? (
             <section className="device-story-collection__empty" role="status">
@@ -316,29 +615,71 @@ export function DeviceStoryCollection({
             </section>
           ) : (
             <ul
-              className={`device-story-collection__list${view === "list" ? " device-story-collection__list--rows" : ""}`}
+              ref={listRef}
+              className={[
+                "device-story-collection__list",
+                view === "list" ? "device-story-collection__list--rows" : "",
+                drag !== null ? "device-story-collection__list--reordering" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
               onFocus={handleListFocus}
               onBlur={handleListBlur}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={(event) => endPress(event, true)}
+              onPointerCancel={(event) => endPress(event, false)}
+              onKeyDown={handleKeyDown}
+              onClickCapture={(event) => {
+                if (!swallowClickRef.current) return;
+                swallowClickRef.current = false;
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              // Never the browser's own drag of a cover image.
+              onDragStart={(event) => event.preventDefault()}
             >
               {shownEntries.map(({ story, index }) => {
                 const visibleIndex = visibleUuids.indexOf(story.uuid);
-                // Filtered neighbors are not adjacent on the physical device.
-                const canMove =
-                  !hasSearch &&
-                  onMoveStory !== undefined &&
-                  visibleIndex !== -1;
-                // Frozen from the click until the device has been re-read: a
-                // second move computed on a stale order would be misleading.
-                const moving = movingUuid !== null || isRefreshing;
-                // Arrow names must stay unique per entry for assistive tech:
-                // an unrecognized pack is named by its short identifier.
-                const displayTitle =
-                  story.title ??
-                  `Histoire non reconnue, identifiant ${story.shortId}`;
+                const reorderable = canReorder && visibleIndex !== -1;
+                // Where the carried story would land: a mark before the
+                // story that follows the gap, or after the last one. No mark
+                // on either side of the carried story itself — dropped
+                // there, it does not move.
+                const carried =
+                  drag !== null ? visibleUuids.indexOf(drag.uuid) : -1;
+                const marksGap = (gap: number): boolean =>
+                  drag !== null &&
+                  drag.gap === gap &&
+                  gap !== carried &&
+                  gap !== carried + 1;
+                const dropBefore = reorderable && marksGap(visibleIndex);
+                const dropAfter =
+                  reorderable &&
+                  visibleIndex === visibleUuids.length - 1 &&
+                  marksGap(visibleUuids.length);
                 return (
                   <li
-                    key={`${story.uuid}::${index}`}
-                    className="device-story-collection__item"
+                    // A pack the device lists twice keeps a key of its own.
+                    key={
+                      state.stories.filter((s) => s.uuid === story.uuid)
+                        .length > 1
+                        ? `${story.uuid}::${index}`
+                        : story.uuid
+                    }
+                    className={[
+                      "device-story-collection__item",
+                      reorderable ? "device-story-collection__item--movable" : "",
+                      drag?.uuid === story.uuid
+                        ? "device-story-collection__item--carried"
+                        : "",
+                      dropBefore ? "device-story-collection__item--drop-before" : "",
+                      dropAfter ? "device-story-collection__item--drop-after" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    data-device-story={story.uuid}
+                    data-reorderable={reorderable ? "" : undefined}
                   >
                     <DeviceStoryCard
                       story={story}
@@ -349,31 +690,6 @@ export function DeviceStoryCollection({
                       selectionSize={selectedUuids.size}
                       onSelect={onSelectStory}
                     />
-                    {canMove && (
-                      <div
-                        className="device-story-collection__move"
-                        aria-label={`Ordre sur l'appareil — ${displayTitle}`}
-                      >
-                        <Button
-                          variant="quiet"
-                          onClick={() => onMoveStory(story.uuid, -1)}
-                          disabled={moving || visibleIndex === 0}
-                          aria-label={`Monter — ${displayTitle}`}
-                        >
-                          ▲
-                        </Button>
-                        <Button
-                          variant="quiet"
-                          onClick={() => onMoveStory(story.uuid, 1)}
-                          disabled={
-                            moving || visibleIndex === visibleUuids.length - 1
-                          }
-                          aria-label={`Descendre — ${displayTitle}`}
-                        >
-                          ▼
-                        </Button>
-                      </div>
-                    )}
                   </li>
                 );
               })}

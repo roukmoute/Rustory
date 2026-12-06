@@ -13,6 +13,12 @@ export interface ReorderDeviceStoriesOutcome {
   count: number;
   /** `false` when the device already listed that order (nothing written). */
   changed: boolean;
+  /** The identifier the device answers to NOW that the order is written: it
+   *  follows the device's pack index, which a reorder rewrites. It is what
+   *  the next move must present. `null` when the device could no longer be
+   *  read after the write — the order is there, but nothing more can be
+   *  written without a fresh detection. */
+  deviceIdentifier: string | null;
 }
 
 const DEVICE_ID = /^[0-9a-f]{32}$/;
@@ -45,7 +51,35 @@ export function isReorderDeviceStoriesOutcome(
 ): value is ReorderDeviceStoriesOutcome {
   if (typeof value !== "object" || value === null) return false;
   const c = value as Record<string, unknown>;
+  if (
+    c.deviceIdentifier !== null &&
+    (typeof c.deviceIdentifier !== "string" ||
+      !DEVICE_ID.test(c.deviceIdentifier))
+  ) {
+    return false;
+  }
   return typeof c.count === "number" && typeof c.changed === "boolean";
+}
+
+/**
+ * Take the pack `uuid` out of `order` and put it back at the gap
+ * `insertionIndex` of the ORIGINAL order — `0` is before the first entry,
+ * `order.length` after the last — returning the new order. What a drag does:
+ * the gap is named before the dragged entry is lifted. The same order comes
+ * back when the uuid is absent or dropped on either side of itself.
+ */
+export function placePackUuid(
+  order: readonly string[],
+  uuid: string,
+  insertionIndex: number,
+): string[] {
+  const from = order.indexOf(uuid);
+  if (from === -1) return [...order];
+  const gap = Math.max(0, Math.min(order.length, Math.trunc(insertionIndex)));
+  const next = order.filter((entry) => entry !== uuid);
+  // Lifting the entry shifts every gap after it one step down.
+  next.splice(gap > from ? gap - 1 : gap, 0, uuid);
+  return next;
 }
 
 /**

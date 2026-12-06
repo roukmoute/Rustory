@@ -19,6 +19,7 @@ import {
   type DevicePackSendStatus,
   useConnectedLunii,
   useDeviceBulkImport,
+  seedDeviceLibraryCache,
   useDeviceLibrary,
   useDevicePackBulkSend,
   useDevicePackSend,
@@ -1447,9 +1448,8 @@ export function LibraryRoute(): React.JSX.Element {
   const canDeleteDeviceStory =
     canInspect && supportedDeviceOperations?.deleteStory === true;
 
-  // The wheel order: move controls are wired only when the authoritative
-  // matrix POSITIVELY allows `reorderStories` (the `.pi` rewrite). The
-  // device stays the single truth — a settled move re-reads the inventory.
+  // The wheel order: stories can be moved only when the authoritative
+  // matrix POSITIVELY allows `reorderStories` (the `.pi` rewrite).
   const reorderableDeviceId =
     effectiveDevice &&
     effectiveDevice.kind === "supported" &&
@@ -1457,20 +1457,79 @@ export function LibraryRoute(): React.JSX.Element {
       ? effectiveDevice.deviceIdentifier
       : null;
   const deviceReorder = useDeviceStoryReorder({
-    onReordered: () => deviceLibrary.refresh(),
+    onReordered: ({ deviceIdentifier, order }) => {
+      // The index was rewritten: the device answers to another identifier,
+      // under which it lists the SAME stories in the order just written.
+      // Hand that inventory to the read cache, so the list does not blank
+      // for the time of a read when the detection delivers the identifier
+      // — the read that follows stays the authority.
+      if (deviceIdentifier !== null && deviceLibrary.state.kind === "ready") {
+        const reordered = inWheelOrder(deviceLibrary.state.stories, order);
+        const listed = reordered
+          .filter((story) => !story.hidden)
+          .map((story) => story.uuid);
+        // Only an inventory that IS the order written: one read from another
+        // device in the meantime is not what this identifier lists.
+        if (
+          listed.length === order.length &&
+          listed.every((uuid, index) => uuid === order[index])
+        ) {
+          seedDeviceLibraryCache(deviceIdentifier, reordered);
+        }
+      }
+      device.refresh();
+    },
+    onFailed: () => {
+      // An earlier order of the same burst may have been written: the
+      // device says what it lists now.
+      device.refresh();
+      deviceLibrary.refresh();
+    },
   });
-  const visibleDeviceOrder: string[] =
-    deviceLibrary.state.kind === "ready"
-      ? deviceLibrary.state.stories.filter((s) => !s.hidden).map((s) => s.uuid)
-      : [];
-  const handleMoveDeviceStory = (uuid: string, direction: -1 | 1): void => {
-    if (reorderableDeviceId === null || deviceMutationInFlight) return;
-    void deviceReorder.move(
-      reorderableDeviceId,
-      visibleDeviceOrder,
-      uuid,
-      direction,
-    );
+  // What the device screen shows: the inventory as read, in the order last
+  // asked for while that order is written and the device read again — a
+  // moved story never jumps back in between.
+  const shownDeviceLibraryState =
+    deviceReorder.pendingOrder !== null && deviceLibrary.state.kind === "ready"
+      ? {
+          ...deviceLibrary.state,
+          stories: inWheelOrder(
+            deviceLibrary.state.stories,
+            deviceReorder.pendingOrder,
+          ),
+        }
+      : deviceLibrary.state;
+  // Stop overriding what is read as soon as it can be trusted again: the
+  // device lists the order asked for, or it is no longer the device that
+  // order was asked of (gone, swapped, its stories changed).
+  const acknowledgeDeviceOrder = deviceReorder.acknowledge;
+  const pendingDeviceOrder = deviceReorder.pendingOrder;
+  const deviceOrderSaving = deviceReorder.status.kind === "saving";
+  const deviceLibraryState = deviceLibrary.state;
+  useEffect(() => {
+    if (pendingDeviceOrder === null || deviceOrderSaving) return;
+    if (deviceLibraryState.kind !== "ready") {
+      acknowledgeDeviceOrder();
+      return;
+    }
+    const listed = deviceLibraryState.stories
+      .filter((story) => !story.hidden)
+      .map((story) => story.uuid);
+    const sameStories =
+      listed.length === pendingDeviceOrder.length &&
+      pendingDeviceOrder.every((uuid) => listed.includes(uuid));
+    const sameOrder =
+      sameStories && listed.every((uuid, i) => uuid === pendingDeviceOrder[i]);
+    if (sameOrder || !sameStories) acknowledgeDeviceOrder();
+  }, [
+    pendingDeviceOrder,
+    deviceOrderSaving,
+    deviceLibraryState,
+    acknowledgeDeviceOrder,
+  ]);
+  const handleReorderDeviceStories = (orderedVisibleUuids: string[]): void => {
+    if (reorderableDeviceId === null || otherDeviceMutationInFlight) return;
+    deviceReorder.reorder(reorderableDeviceId, orderedVisibleUuids);
   };
 
   const handleRequestDeleteDeviceStory = (story: DeviceStoryDto): void => {
@@ -1568,13 +1627,17 @@ export function LibraryRoute(): React.JSX.Element {
     storyTransfer.state.kind === "transferring" ||
     devicePackSend.status.kind === "sending" ||
     devicePackBulkSend.status.kind === "sending";
-  const deviceMutationInFlight =
+  // Every device operation but the reorder itself: a story may be moved
+  // again while an order is being written (the orders queue), never while
+  // something else writes the device.
+  const otherDeviceMutationInFlight =
     transferInFlight ||
     deviceImport.status.kind === "importing" ||
     deviceBulkImport.status.kind === "running" ||
     deviceDelete.status.kind === "deleting" ||
-    deviceBulkDelete.status.kind === "deleting" ||
-    deviceReorder.status.kind === "moving";
+    deviceBulkDelete.status.kind === "deleting";
+  const deviceMutationInFlight =
+    otherDeviceMutationInFlight || deviceReorder.status.kind === "saving";
   const closeDetails = (): void => setDetailsOpen(false);
 
   // Operation views follow the hook's original target, independent of selection
@@ -2046,7 +2109,7 @@ export function LibraryRoute(): React.JSX.Element {
               onRetryDetection={device.refresh}
               onConsultSupportProfile={openSupportProfile}
               collectionProps={{
-                state: deviceLibrary.state,
+                state: shownDeviceLibraryState,
                 query: deviceQuery,
                 onQueryChange: setDeviceQuery,
                 view: deviceView,
@@ -2058,14 +2121,12 @@ export function LibraryRoute(): React.JSX.Element {
                   : EMPTY_DEVICE_SELECTION,
                 onSelectStory: canInspect ? handleSelectDeviceStory : undefined,
                 onRetry: deviceLibrary.refresh,
-                onMoveStory:
+                onReorder:
                   reorderableDeviceId !== null
-                    ? handleMoveDeviceStory
+                    ? handleReorderDeviceStories
                     : undefined,
-                movingUuid:
-                  deviceReorder.status.kind === "moving"
-                    ? deviceReorder.status.packUuid
-                    : null,
+                reorderLocked: otherDeviceMutationInFlight,
+                reorderSaving: deviceReorder.status.kind === "saving",
                 moveError:
                   deviceReorder.status.kind === "failed"
                     ? deviceReorder.status.error
@@ -2639,6 +2700,29 @@ export function LibraryRoute(): React.JSX.Element {
         </Dialog>
       ) : null}
     </>
+  );
+}
+
+/** The device's stories with the VISIBLE ones in `order` (the wheel order
+ *  asked for); a hidden story keeps the slot it had. The inventory comes
+ *  back untouched when `order` is not exactly its visible stories — an order
+ *  asked of another device, or of a device whose stories changed since. */
+function inWheelOrder(
+  stories: readonly DeviceStoryDto[],
+  order: readonly string[],
+): DeviceStoryDto[] {
+  const visible = stories.filter((story) => !story.hidden);
+  const byUuid = new Map(visible.map((story) => [story.uuid, story]));
+  if (
+    visible.length !== order.length ||
+    byUuid.size !== order.length ||
+    !order.every((uuid) => byUuid.has(uuid))
+  ) {
+    return [...stories];
+  }
+  let next = 0;
+  return stories.map((story) =>
+    story.hidden ? story : (byUuid.get(order[next++] as string) as DeviceStoryDto),
   );
 }
 

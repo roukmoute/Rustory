@@ -190,17 +190,81 @@
   min-width: 0;
 }
 
-.device-story-collection__move {
-  display: flex;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 4px;
+/* Moving a story on the wheel: it is dragged to its place. The carried
+   story fades where it sits; a bar marks the gap it would be dropped in. */
+.device-story-collection__item {
+  position: relative;
 }
 
-.device-story-collection__move > button {
-  min-height: 32px;
-  font-size: 12px;
-  padding: 5px 10px;
+.device-story-collection__item--movable {
+  /* A press that travels is a drag: never a text selection, and never the
+     page scrolled by a touch that started on a story. */
+  user-select: none;
+  touch-action: none;
+}
+
+.device-story-collection__list--reordering,
+.device-story-collection__list--reordering * {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.device-story-collection__item--carried {
+  opacity: 0.4;
+}
+
+.device-story-collection__item--drop-before::before,
+.device-story-collection__item--drop-after::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  border-radius: 2px;
+  background: var(--color-action-primary);
+  pointer-events: none;
+}
+
+.device-story-collection__item--drop-before::before {
+  left: -11px;
+}
+
+.device-story-collection__item--drop-after::after {
+  right: -11px;
+}
+
+.device-story-collection__list--rows
+  .device-story-collection__item--drop-before::before,
+.device-story-collection__list--rows
+  .device-story-collection__item--drop-after::after {
+  top: auto;
+  bottom: auto;
+  left: 0;
+  right: 0;
+  width: auto;
+  height: 4px;
+}
+
+.device-story-collection__list--rows
+  .device-story-collection__item--drop-before::before {
+  top: -8px;
+}
+
+.device-story-collection__list--rows
+  .device-story-collection__item--drop-after::after {
+  bottom: -8px;
+}
+
+.device-story-collection__visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .device-story-card {
