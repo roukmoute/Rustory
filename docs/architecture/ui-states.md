@@ -113,7 +113,8 @@ Preferred patterns:
 - `Restauration en cours: patiente quelques instants.`
 - `Édition en attente: choisis d'abord comment reprendre cette histoire.`
 - `Envoi indisponible: aucune histoire sélectionnée`
-- `Envoi indisponible: sélection multiple`
+- `Envoi indisponible: sélection multiple` — several stories selected in front of a device that takes ONE story at a time (the round-trip of a writable V1/V2). A device that receives packs (the Lunii V3 pack engine) sends a selection as a batch instead — see "Sending several selected stories" in the `Story Transfer Contract`
+- `Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée` — several stories selected in front of the pack engine, none of which can become a pack
 - `Envoi indisponible: aucun appareil connecté`
 - `Envoi indisponible: profil non supporté` — covers a V3 (device write is still being reverse-engineered, like import), any recognized profile with zero write capability (FLAM Gen1 — the capability-closed path, never the "MVP Phase 1" promise), and any unsupported profile
 - `Envoi indisponible: profil ambigu`
@@ -260,9 +261,14 @@ progress/results visible independently of selection and screen.
   it stays centered in the collection, wraps at narrow widths and never covers
   navigation. The × only clears selection, never cancels or dismisses a job.
 - The primary local action is `Ajouter à la Lunii` (family-correct for other
-  devices), using the existing send gate. Bulk local send is not implemented;
-  its unavailable reason stays visible. Device copy uses the inspector's exact
-  eligibility rules; bulk copy names the eligible count and excluded stories.
+  devices), using the existing send gate. With SEVERAL stories selected in
+  front of a device that receives packs it becomes `Ajouter {n} histoires à
+  la Lunii` — the batch names how many stories it sends, and the line under
+  the bar says what it will not do as asked (the stories left out, the ones
+  already on the device that a send replaces); a device that takes one story
+  at a time keeps its unavailable reason visible. Device copy uses the
+  inspector's exact eligibility rules; bulk copy names the eligible count and
+  excluded stories.
 - Deletion uses explicit confirmation. Multiple local stories can be deleted;
   device deletion remains single-story. Failed deletion remains visible.
 - The sidebar device summary opens details explicitly. Its wording reflects the
@@ -667,7 +673,7 @@ cannot tell a selection gap from a missing device apart):
 | Comparison state | When | Panel rendering |
 | --- | --- | --- |
 | no comparison — no selection | No local story selected | `Sélectionne une histoire locale pour comparer avant l'envoi.` |
-| no comparison — multi selection | More than one local story selected (multi-transfer is out of scope) | `Sélectionne une seule histoire locale pour comparer (le transfert multiple n'est pas encore disponible).` |
+| no comparison — multi selection | More than one local story selected (a comparison is one story's; the batch send says what it will do on the selection bar) | `Sélectionne une seule histoire locale pour la comparer avec l'appareil.` |
 | no comparison — no readable device | Exactly one story selected, but no read-authorized device is connected | `Branche une Lunii lisible pour comparer l'histoire sélectionnée avant l'envoi.` |
 | loading | The preview read is in flight | `ProgressIndicator` (calm) + `Comparaison en cours…` |
 | ready — new | The selected story's pack is NOT on the device (no device pack is tied to the story, or none of the packs tied to it is in the inventory) | `Nouvelle sur l'appareil` chip + `Cette histoire serait ajoutée à l'appareil.` + the unchanged-count line |
@@ -1028,6 +1034,37 @@ pre-send comparison already says `Déjà présente sur l'appareil — un envoi l
 remplacerait.` BEFORE the send (its presence-only contract and copy stay
 VERBATIM); (b) an unprovable device state is REFUSED with zero byte modified;
 (c) the terminal summary NAMES what really happened (update vs first send).
+
+**Sending several selected stories (the batch, pack engine only).** With more
+than one local story selected in front of a device that receives packs
+(`sendArchive` — the Lunii V3 pack engine), the bar's primary action sends
+the selection in ONE gesture: `Ajouter {n} histoires à la Lunii`, where `{n}`
+counts the selected stories that can become a pack (the card's `sendable`).
+No new backend path: each story goes through the UNCHANGED
+`send_pack_to_device`, ONE AFTER THE OTHER (one USB volume, atomic sends), in
+the order the collection SHOWS them (its sort — never the order they were
+clicked): it is the order the new stories take on the device.
+
+| Moment | What the user meets |
+| --- | --- |
+| Before the click | The label names the count. Under the bar, only when it applies: `{k} déjà sur la Lunii, elles seront remplacées` (the update-without-a-modal rule above, said for a batch) and `{m} ne peuvent pas être envoyées` (selected stories that cannot become a pack are left out — their own reason stays on their card). No story sendable: the action is disabled with `Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée`. A device that takes one story at a time (writable V1/V2): disabled with `Envoi indisponible: sélection multiple`. No device: the device's own reason. The `Détails de la sélection` dialog shows the SAME gate: its send CTA starts the batch, or carries the batch's reason — never a `sélection multiple` beside a bar that offers to send them all. |
+| While it runs | The operation notice reads `Envoi en cours… {done} / {total}`; `Voir le transfert` opens `Détails du transfert`, which shows the batch's bar, the story in progress with its percent, and `Arrêter après cette histoire` — the send in flight is NEVER interrupted, the next stories are simply not started. Every other device action is gated like during a single send. |
+| When it settled | `Résultat du transfert disponible`; the details show ONE line — `{n} envoyées sur la Lunii`, followed by `, {m} en échec` and `, {k} non envoyées` when they apply — then each story with `envoyée`, `échec` (and the refusal Rust worded, verbatim) or `non envoyée`. `Fermer le compte rendu de transfert` dismisses it. The device and its inventory are re-read ONCE, when the batch settled; the `Sur la Lunii` stamps follow. |
+
+One story's own refusal (no audio, a media that cannot be converted, not
+enough room for THAT story) never aborts the batch: the next story is sent.
+The batch STOPS when the device is no longer the one it started on — a
+`device_changed` refusal, or a pack written to a device that could not be
+read back — and says so: `L'appareil n'est plus celui sur lequel l'envoi a
+commencé. Rebranche la Lunii puis relance l'envoi des histoires restantes.`
+The stories not reached are listed `non envoyée`.
+
+Why the batch never re-detects on its own: a device's identifier follows its
+pack index, which a pack ADDED to the device changes. Each
+`send_pack_to_device` therefore returns `deviceIdentifier`, the identifier
+the device answers to once the pack is written (read back from the very
+volume written to; `null` when it could not be), and the next send presents
+THAT one. A device swapped in mid-batch is refused by Rust as another device.
 
 **Unprovable device pack (dedicated refusal, honest copy).** When the write-job
 state proof meets a state it cannot vouch for (a symlinked or non-directory

@@ -341,7 +341,7 @@ The UI should favor these labels when they are user-visible:
 | A send would replace the on-device copy | `Déjà présente sur l'appareil — un envoi la remplacerait.` |
 | A send would add the story to the device | `Cette histoire serait ajoutée à l'appareil.` |
 | No comparison — no local story selected | `Sélectionne une histoire locale pour comparer avant l'envoi.` |
-| No comparison — more than one story selected | `Sélectionne une seule histoire locale pour comparer (le transfert multiple n'est pas encore disponible).` |
+| No comparison — more than one story selected | `Sélectionne une seule histoire locale pour la comparer avec l'appareil.` |
 | No comparison — no readable device connected (Lunii panel or no family known; a non-Lunii panel reads `Branche un appareil lisible pour comparer l'histoire sélectionnée avant l'envoi.`) | `Branche une Lunii lisible pour comparer l'histoire sélectionnée avant l'envoi.` |
 | No validation yet — select + plug (Lunii panel VERBATIM; a non-Lunii panel reads `Sélectionne une histoire locale et branche un appareil lisible pour vérifier la compatibilité avant l'envoi.`) | `Sélectionne une histoire locale et branche une Lunii lisible pour vérifier la compatibilité avant l'envoi.` |
 | Device-compatibility blocker group heading (Lunii panel keeps `Compatibilité Lunii` VERBATIM) | `Compatibilité appareil` (non-Lunii panel) |
@@ -735,6 +735,24 @@ flow's defensive rendering, but only the RSS flow ever emits it.
 - `Ajouter à la Lunii` is the compact send action in that bar (`Ajouter à
   l'appareil` for another family). It calls the same transfer as the detailed
   `Envoyer vers la Lunii` action, with identical capability and story gates.
+- With several stories selected in front of a device that receives packs, the
+  action reads `Ajouter {n} histoires à la Lunii` (`Ajouter 1 histoire à la
+  Lunii` when one of the selection can be sent; `… à l'appareil` for another
+  family) — like `Copier {n} histoires` on the device side, the count is of
+  the stories the gesture really sends. Under the bar, when it applies:
+  `{k} déjà sur la Lunii, elles seront remplacées` (singular: `1 déjà sur la
+  Lunii, elle sera remplacée`) and `{m} ne peuvent pas être envoyées`
+  (singular: `1 ne peut pas être envoyée`), joined by ` · `. None sendable:
+  `Envoi indisponible: aucune des histoires sélectionnées ne peut être
+  envoyée`.
+- The batch's own copies: `Envoi en cours… {done} / {total}` (the notice and
+  the bar), `Arrêter après cette histoire` then `Arrêt après cette histoire…`
+  (never `Annuler`: nothing is undone, and the send in flight finishes), the
+  outcome `{n} envoyées sur la Lunii` followed by `, {m} en échec` and
+  `, {k} non envoyées` when they apply, the row chips `envoyée` / `échec` /
+  `non envoyée`, and the stop reason `L'appareil n'est plus celui sur lequel
+  l'envoi a commencé. Rebranche la Lunii puis relance l'envoi des histoires
+  restantes.` A refused story keeps the words Rust gave its refusal.
 - `Détails` opens `Détails de la sélection` explicitly; `Détails de l'appareil`
   opens the same dialog from the live device summary. Closing it preserves
   selection and running operations. Catalogue maintenance belongs to settings,
