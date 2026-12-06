@@ -19,7 +19,7 @@
 //! [`assemble_v3_pack`]: super::pack_assembly::assemble_v3_pack
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -71,6 +71,35 @@ pub trait DeviceV3PackWriter: Send + Sync + 'static {
     /// cannot look never lets a send be skipped.
     fn holds_pack(&self, mount_path: &Path, pack_uuid: &str, manifest: &str) -> bool {
         let _ = (mount_path, pack_uuid, manifest);
+        false
+    }
+
+    /// The files the device holds for the pack `pack_uuid`, when it lists
+    /// the pack on its wheel: each file's path relative to the pack folder,
+    /// spelled as the volume spells it (`/` separators), and its size. The
+    /// files an operating system dropped there are left out.
+    ///
+    /// `None` when the pack is not on the wheel, has no folder, or its
+    /// folder is not a plain tree of regular files. The default answers
+    /// `None` — "nothing provably there".
+    fn pack_files(&self, mount_path: &Path, pack_uuid: &str) -> Option<Vec<(String, u64)>> {
+        let _ = (mount_path, pack_uuid);
+        None
+    }
+
+    /// Whether the file `rel_path` of the pack's folder — a path
+    /// [`pack_files`](Self::pack_files) listed — holds `expected`, BYTE FOR
+    /// BYTE: the same size, then every byte read back from the volume. A
+    /// file that cannot be read does not hold them. The default answers
+    /// `false`.
+    fn pack_file_holds(
+        &self,
+        mount_path: &Path,
+        pack_uuid: &str,
+        rel_path: &str,
+        expected: &[u8],
+    ) -> bool {
+        let _ = (mount_path, pack_uuid, rel_path, expected);
         false
     }
 }
@@ -163,6 +192,34 @@ fn list_pack_files(root: &Path) -> Option<Vec<(String, u64)>> {
     Some(files)
 }
 
+/// Bytes read from the volume at once when a file is compared.
+const COMPARE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Whether the regular file at `path` holds `expected`, byte for byte: the
+/// same size, then every byte read back, in order, up to the first that
+/// differs. A link or a special file never does.
+fn file_holds(path: &Path, expected: &[u8]) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = fs::File::open(path)?;
+    let mut buffer = vec![0u8; expected.len().min(COMPARE_CHUNK_BYTES)];
+    for chunk in expected.chunks(COMPARE_CHUNK_BYTES) {
+        let read = &mut buffer[..chunk.len()];
+        match file.read_exact(read) {
+            Ok(()) => {}
+            // Shorter than its size said: not the file.
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        if read != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Free bytes of the volume holding `path`: the enumerated mount point that
 /// is the LONGEST prefix of the path — the volume the staging copy and the
 /// promotion actually land on, even when a parent mount also matches.
@@ -188,32 +245,43 @@ impl DeviceV3PackWriter for SystemDeviceV3PackWriter {
     }
 
     fn holds_pack(&self, mount_path: &Path, pack_uuid: &str, manifest: &str) -> bool {
-        let (Some(uuid_bytes), Some(short_id)) = (
-            pack_uuid_bytes(pack_uuid),
-            short_id_from_pack_uuid(pack_uuid),
-        ) else {
-            return false;
-        };
+        // Listed on the wheel, and its folder holds the very files that
+        // were written.
+        self.pack_files(mount_path, pack_uuid).is_some_and(|files| {
+            pack_manifest(files.iter().map(|(path, len)| (path.as_str(), *len))) == manifest
+        })
+    }
+
+    fn pack_files(&self, mount_path: &Path, pack_uuid: &str) -> Option<Vec<(String, u64)>> {
+        let uuid_bytes = pack_uuid_bytes(pack_uuid)?;
+        let short_id = short_id_from_pack_uuid(pack_uuid)?;
         // Listed on the wheel: a pack the index no longer names is gone for
         // the device, whatever its folder still holds.
-        let Ok(index) = read_pi(&mount_path.join(LUNII_DEVICE_ID_MARKER)) else {
-            return false;
-        };
+        let index = read_pi(&mount_path.join(LUNII_DEVICE_ID_MARKER)).ok()?;
         if !parse_pack_index(&index)
             .uuids
             .iter()
             .any(|listed| listed == &uuid_bytes)
         {
+            return None;
+        }
+        list_pack_files(&mount_path.join(LUNII_CONTENT_DIR).join(short_id))
+    }
+
+    fn pack_file_holds(
+        &self,
+        mount_path: &Path,
+        pack_uuid: &str,
+        rel_path: &str,
+        expected: &[u8],
+    ) -> bool {
+        let Some(short_id) = short_id_from_pack_uuid(pack_uuid) else {
             return false;
-        }
-        // Its folder holds the very files that were written.
+        };
         let root = mount_path.join(LUNII_CONTENT_DIR).join(short_id);
-        match list_pack_files(&root) {
-            Some(files) => {
-                pack_manifest(files.iter().map(|(path, len)| (path.as_str(), *len))) == manifest
-            }
-            None => false,
-        }
+        safe_rel_join(&root, rel_path)
+            .ok()
+            .is_some_and(|path| file_holds(&path, expected).unwrap_or(false))
     }
 
     fn write_pack(
@@ -483,6 +551,119 @@ mod tests {
         fs::remove_file(content.join("rf/000/AAAA1234")).unwrap();
         std::os::unix::fs::symlink(&outside, content.join("rf/000/AAAA1234")).unwrap();
         assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest_of(&files())));
+    }
+
+    #[test]
+    fn lists_the_files_of_a_pack_the_wheel_names_and_no_other() {
+        let dir = written_volume();
+        let mut listed = SystemDeviceV3PackWriter
+            .pack_files(dir.path(), UUID)
+            .expect("the pack is on the wheel");
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![("ni".to_string(), 3), ("rf/000/AAAA1234".to_string(), 10)]
+        );
+        // A pack the wheel does not name, one that is no pack identifier,
+        // and a pack that lost its folder: nothing provably there.
+        let other = "93ff05bf-2c00-4bca-bef0-2b7798386900";
+        assert_eq!(SystemDeviceV3PackWriter.pack_files(dir.path(), other), None);
+        assert_eq!(
+            SystemDeviceV3PackWriter.pack_files(dir.path(), "not-a-uuid"),
+            None
+        );
+        fs::remove_dir_all(dir.path().join(LUNII_CONTENT_DIR).join(SHORT)).unwrap();
+        assert_eq!(SystemDeviceV3PackWriter.pack_files(dir.path(), UUID), None);
+    }
+
+    /// Bytes that depend on their position, so a misplaced read shows.
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A volume whose pack folder holds one file, `name`, with `bytes`.
+    fn volume_with_file(name: &str, bytes: &[u8]) -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(LUNII_CONTENT_DIR).join(SHORT).join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        dir
+    }
+
+    fn holds(dir: &tempfile::TempDir, name: &str, expected: &[u8]) -> bool {
+        SystemDeviceV3PackWriter.pack_file_holds(dir.path(), UUID, name, expected)
+    }
+
+    #[test]
+    fn a_file_holds_the_bytes_only_when_every_one_is_there() {
+        // Longer than two reads of the comparison, to cross their boundary.
+        let bytes = patterned(2 * COMPARE_CHUNK_BYTES + 1_000);
+        let dir = volume_with_file("sf/000/BBBB5678", &bytes);
+        assert!(holds(&dir, "sf/000/BBBB5678", &bytes));
+        // One byte, anywhere: the first, the last, the middle of a media,
+        // either side of a read boundary.
+        for at in [
+            0,
+            bytes.len() / 2,
+            COMPARE_CHUNK_BYTES - 1,
+            COMPARE_CHUNK_BYTES,
+            2 * COMPARE_CHUNK_BYTES,
+            bytes.len() - 1,
+        ] {
+            let mut other = bytes.clone();
+            other[at] ^= 0x01;
+            assert!(!holds(&dir, "sf/000/BBBB5678", &other), "byte {at}");
+        }
+        // Another size, either way.
+        assert!(!holds(&dir, "sf/000/BBBB5678", &bytes[..bytes.len() - 1]));
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(!holds(&dir, "sf/000/BBBB5678", &longer));
+        // A file of exactly one read, and of one byte.
+        let exact = patterned(COMPARE_CHUNK_BYTES);
+        let dir = volume_with_file("rf/000/AAAA1234", &exact);
+        assert!(holds(&dir, "rf/000/AAAA1234", &exact));
+        let mut other = exact.clone();
+        other[COMPARE_CHUNK_BYTES - 1] ^= 0x01;
+        assert!(!holds(&dir, "rf/000/AAAA1234", &other));
+        let dir = volume_with_file("bt", &[7]);
+        assert!(holds(&dir, "bt", &[7]));
+        assert!(!holds(&dir, "bt", &[8]));
+        // An empty file holds no byte, and nothing else.
+        let empty = volume_with_file("nm", &[]);
+        assert!(holds(&empty, "nm", &[]));
+        assert!(!holds(&empty, "nm", &[0]));
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_or_not_under_the_pack_folder_holds_nothing() {
+        let dir = volume_with_file("ni", &[1, 2, 3]);
+        assert!(holds(&dir, "ni", &[1, 2, 3]));
+        assert!(!holds(&dir, "li", &[1, 2, 3]));
+        // A folder is no file.
+        fs::create_dir_all(dir.path().join(LUNII_CONTENT_DIR).join(SHORT).join("rf")).unwrap();
+        assert!(!holds(&dir, "rf", &[]));
+        // A path is never followed out of the pack folder.
+        fs::write(dir.path().join("outside"), [1, 2, 3]).unwrap();
+        for escape in ["../../outside", "/outside", "./ni", "rf//ni", ""] {
+            assert!(!holds(&dir, escape, &[1, 2, 3]), "{escape:?}");
+        }
+        // Nor is a pack that is no pack identifier looked for.
+        assert!(!SystemDeviceV3PackWriter.pack_file_holds(
+            dir.path(),
+            "not-a-uuid",
+            "ni",
+            &[1, 2, 3]
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_never_holds_the_bytes_of_the_file_it_points_at() {
+        let dir = volume_with_file("ni", &[1, 2, 3]);
+        let folder = dir.path().join(LUNII_CONTENT_DIR).join(SHORT);
+        std::os::unix::fs::symlink(folder.join("ni"), folder.join("li")).unwrap();
+        assert!(!holds(&dir, "li", &[1, 2, 3]));
     }
 
     #[test]
