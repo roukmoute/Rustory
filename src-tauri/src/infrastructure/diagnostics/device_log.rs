@@ -149,6 +149,19 @@ pub enum Event {
         source: &'static str,
         elapsed_ms: u64,
     },
+    /// Several device stories were deleted in one gesture. COUNTS only — no
+    /// pack identifier, like every device event: how many packs were asked
+    /// for, how many were deleted, how many were already absent, and whether
+    /// a refused write stopped the batch before its last pack.
+    DeviceStoriesDeleted {
+        family: &'static str,
+        firmware_cohort: &'static str,
+        requested: u32,
+        deleted: u32,
+        not_present: u32,
+        stopped: bool,
+        elapsed_ms: u64,
+    },
     /// The device's stories were reordered (its `.pi` index rewritten in
     /// the requested order). `changed` is `false` for an already-listed
     /// order (nothing written).

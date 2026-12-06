@@ -613,6 +613,7 @@ pub fn run() {
             commands::device::import_device_story,
             commands::presentation::install_embedded_voice,
             commands::device::delete_device_story,
+            commands::device::delete_device_stories,
             commands::story::move_story_node,
             commands::device::read_connected_lunii,
             commands::import_export::read_content_source_policy,

@@ -22,7 +22,10 @@ pub use device::{
     UnsupportedReasonDto,
 };
 pub use device_catalog::{CatalogStatusDto, ImportOfficialCatalogOutcomeDto, PackCoverDto};
-pub use device_delete::{DeleteDeviceStoryInputDto, DeleteDeviceStoryOutcomeDto};
+pub use device_delete::{
+    DeleteDeviceStoriesInputDto, DeleteDeviceStoriesOutcomeDto, DeleteDeviceStoryInputDto,
+    DeleteDeviceStoryOutcomeDto,
+};
 pub use device_import::{ImportDeviceStoryInputDto, ImportDeviceStoryOutcomeDto};
 pub use device_library::{DeviceLibraryDto, DeviceStoryDto, PackTitleSourceDto};
 pub use device_reorder::{ReorderDeviceStoriesInputDto, ReorderDeviceStoriesOutcomeDto};

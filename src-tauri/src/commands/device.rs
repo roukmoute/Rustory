@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 
-use crate::application::device::delete::DeleteDeviceStoryRequest;
+use crate::application::device::delete::{
+    DeleteDeviceStoriesRequest, DeleteDeviceStoryRequest, DeviceStoryDeletion,
+};
 use crate::application::device::import::ImportDeviceStoryRequest;
 use crate::application::device::library::DeviceLibraryOutcome;
 use crate::application::device::reorder::ReorderDeviceStoriesRequest;
@@ -19,11 +21,12 @@ use crate::domain::shared::AppError;
 use crate::infrastructure::device::{MountAttempt, MountOutcome};
 use crate::infrastructure::diagnostics::device_log;
 use crate::ipc::dto::{
-    ConnectedDeviceDto, DeleteDeviceStoryInputDto, DeleteDeviceStoryOutcomeDto, DeviceLibraryDto,
-    DeviceStoryTitleDto, ImportDeviceStoryInputDto, ImportDeviceStoryOutcomeDto,
-    ReadStoryValidationInputDto, ReadTransferPreviewInputDto, ReorderDeviceStoriesInputDto,
-    ReorderDeviceStoriesOutcomeDto, SendPackToDeviceInputDto, SendPackToDeviceOutcomeDto,
-    SetDeviceStoryTitleInputDto, StoryValidationDto, TransferPreviewDto,
+    ConnectedDeviceDto, DeleteDeviceStoriesInputDto, DeleteDeviceStoriesOutcomeDto,
+    DeleteDeviceStoryInputDto, DeleteDeviceStoryOutcomeDto, DeviceLibraryDto, DeviceStoryTitleDto,
+    ImportDeviceStoryInputDto, ImportDeviceStoryOutcomeDto, ReadStoryValidationInputDto,
+    ReadTransferPreviewInputDto, ReorderDeviceStoriesInputDto, ReorderDeviceStoriesOutcomeDto,
+    SendPackToDeviceInputDto, SendPackToDeviceOutcomeDto, SetDeviceStoryTitleInputDto,
+    StoryValidationDto, TransferPreviewDto,
 };
 use crate::AppState;
 
@@ -51,6 +54,9 @@ pub const IMPORT_DEVICE_STORY_BUDGET: Duration = Duration::from_secs(300);
 /// than the import budget is ample; it still covers a slow USB unlink of a
 /// large pack folder.
 pub const DELETE_DEVICE_STORY_BUDGET: Duration = Duration::from_secs(60);
+
+/// Upper bound on the packs of one batch delete (a `.pi` holds a few dozen).
+const MAX_DELETE_PACKS: usize = 4096;
 
 /// Budget of a device reorder: a re-scan plus one small index rewrite.
 pub const REORDER_DEVICE_STORIES_BUDGET: Duration = Duration::from_secs(60);
@@ -600,6 +606,73 @@ pub async fn delete_device_story(
     outcome.map(DeleteDeviceStoryOutcomeDto::from_outcome)
 }
 
+/// Delete SEVERAL stories — `packUuids`, in the order listed — from the
+/// connected supported device identified by `deviceIdentifier`, in one
+/// gesture.
+///
+/// ONE engagement, with the single delete's discipline: async +
+/// `spawn_blocking`, authoritative re-scan + the `delete_story` capability
+/// gate BEFORE any byte is touched, then each pack delisted from `.pi` and
+/// its content removed, one after the other. A refusal before the first
+/// write rejects the command and nothing is deleted; a write the device
+/// refuses mid-batch STOPS it, and the outcome says what became of each pack
+/// (the ones already deleted stay deleted).
+#[tauri::command]
+pub async fn delete_device_stories(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: DeleteDeviceStoriesInputDto,
+    // Streams how many packs are settled, so a long batch never looks
+    // frozen. A SIGNAL only — the settled outcome is the return value; a
+    // dropped channel never changes what was deleted.
+    on_progress: Channel<u32>,
+) -> Result<DeleteDeviceStoriesOutcomeDto, AppError> {
+    validate_delete_stories_input(&input)?;
+
+    let scanner = state.device_scanner.clone();
+    let deleter = state.pack_deleter.clone();
+    let requested = input.pack_uuids.len() as u32;
+    let request = DeleteDeviceStoriesRequest {
+        device_identifier: input.device_identifier,
+        pack_uuids: input.pack_uuids,
+    };
+    let started = Instant::now();
+
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        device::delete::delete_device_stories(
+            scanner.as_ref(),
+            deleter.as_ref(),
+            &request,
+            DELETE_DEVICE_STORY_BUDGET,
+            &mut |settled| {
+                let _ = on_progress.send(settled as u32);
+            },
+        )
+    })
+    .await
+    .map_err(|_| delete_join_error())?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let event = match &outcome {
+        Ok(deleted) => device_log::Event::DeviceStoriesDeleted {
+            family: deleted.family.diagnostic_tag(),
+            firmware_cohort: deleted.firmware_cohort.diagnostic_tag(),
+            requested,
+            deleted: deleted.count(DeviceStoryDeletion::Deleted) as u32,
+            not_present: deleted.count(DeviceStoryDeletion::NotPresent) as u32,
+            stopped: deleted.failure.is_some(),
+            elapsed_ms,
+        },
+        Err(err) => device_log::Event::DeviceStoryDeleteFailed {
+            source: delete_failure_source(err),
+            elapsed_ms,
+        },
+    };
+    let _ = device_log::record_event(&app, event);
+
+    outcome.map(DeleteDeviceStoriesOutcomeDto::from_outcome)
+}
+
 /// Reorder the stories of the connected supported device identified by
 /// `deviceIdentifier` — the wheel order — to `orderedPackUuids`, the
 /// COMPLETE list of its visible packs in the new order.
@@ -863,6 +936,27 @@ fn validate_delete_input(input: &DeleteDeviceStoryInputDto) -> Result<(), AppErr
     }
     if !is_canonical_pack_uuid(&input.pack_uuid) {
         return Err(invalid_delete_input("invalid_pack_uuid"));
+    }
+    Ok(())
+}
+
+/// Strict boundary validation of the batch delete input: the identifier
+/// shape, a bounded, non-empty list of canonical pack uuids with no repeat.
+fn validate_delete_stories_input(input: &DeleteDeviceStoriesInputDto) -> Result<(), AppError> {
+    if !is_32_lowercase_hex(&input.device_identifier) {
+        return Err(invalid_delete_input("invalid_device_identifier"));
+    }
+    if input.pack_uuids.is_empty() || input.pack_uuids.len() > MAX_DELETE_PACKS {
+        return Err(invalid_delete_input("invalid_count"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for uuid in &input.pack_uuids {
+        if !is_canonical_pack_uuid(uuid) {
+            return Err(invalid_delete_input("invalid_pack_uuid"));
+        }
+        if !seen.insert(uuid.as_str()) {
+            return Err(invalid_delete_input("repeated_pack_uuid"));
+        }
     }
     Ok(())
 }
