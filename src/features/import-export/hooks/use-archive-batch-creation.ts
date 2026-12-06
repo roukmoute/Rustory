@@ -12,6 +12,7 @@ import type { StoryCardDto } from "../../../shared/ipc-contracts/library";
 import type {
   AnalyzedArchiveVerdict,
   ArchiveCreationOrigin,
+  ExternalArchiveVerdict,
 } from "./use-archive-creation";
 
 /** Where one archive of a batch stands. */
@@ -83,6 +84,14 @@ export interface UseArchiveBatchCreation {
    *  one, steps aside for the newest gesture. */
   start(
     entries: readonly ArchiveBatchEntry[],
+    origin: ArchiveCreationOrigin,
+  ): boolean;
+  /** Take ONE archive whose verdict an external channel already settled
+   *  (a single archive dropped on the window): the batch of that archive
+   *  lands DIRECTLY in `review` — it is not analyzed a second time.
+   *  DECLINED like [`start`] while this machine is analyzing or creating. */
+  startWithVerdict(
+    verdict: ExternalArchiveVerdict,
     origin: ArchiveCreationOrigin,
   ): boolean;
   /** Create every creatable archive of the reviewed batch, one after the
@@ -237,6 +246,36 @@ export function useArchiveBatchCreation(
     [analyzeAll, setStatus],
   );
 
+  const startWithVerdict = useCallback(
+    (
+      verdict: ExternalArchiveVerdict,
+      batchOrigin: ArchiveCreationOrigin,
+    ): boolean => {
+      if (!mountedRef.current) return false;
+      if (phaseRef.current === "analyzing" || phaseRef.current === "creating") {
+        return false;
+      }
+      // Whatever an earlier gesture left settling is ignored from here on.
+      epochRef.current += 1;
+      setOrigin(batchOrigin);
+      setStatus({
+        kind: "review",
+        items: [
+          {
+            index: 0,
+            archiveName: verdict.archiveName,
+            archivePath: verdict.archivePath,
+            // The tag LAST: a verdict handed over with its wire tag
+            // (`archive`) is still the analyzed one here.
+            step: { kind: "analyzed", verdict: { ...verdict, kind: "analyzed" } },
+          },
+        ],
+      });
+      return true;
+    },
+    [setStatus],
+  );
+
   const acceptCreation = useCallback(async (): Promise<void> => {
     if (phaseRef.current !== "review") return;
     const creatable = itemsRef.current.filter(
@@ -354,6 +393,7 @@ export function useArchiveBatchCreation(
     status,
     origin,
     start,
+    startWithVerdict,
     acceptCreation,
     requestStop,
     abandon,

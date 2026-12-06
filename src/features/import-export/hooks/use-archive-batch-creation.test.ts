@@ -156,6 +156,77 @@ describe("useArchiveBatchCreation", () => {
     expect(invalidateLibraryOverviewCache).not.toHaveBeenCalled();
   });
 
+  it("holds an already settled verdict as the analyzed one, whatever tag it was handed over with", () => {
+    const { result } = renderHook(() => useArchiveBatchCreation());
+    // The drop channel hands the verdict over with its own wire tag.
+    const wire = { ...creatable("renard.zip", "Le renard"), kind: "archive" };
+    act(() => {
+      result.current.startWithVerdict(wire as never, "drop");
+    });
+    const status = result.current.status;
+    expect(status.kind).toBe("review");
+    if (status.kind !== "review") return;
+    const step = status.items[0]!.step;
+    expect(step.kind).toBe("analyzed");
+    if (step.kind !== "analyzed") return;
+    expect(step.verdict.kind).toBe("analyzed");
+  });
+
+  it("takes ONE archive whose verdict is already settled straight to the review, without analyzing it again", () => {
+    const { result } = renderHook(() => useArchiveBatchCreation());
+    const { kind: _kind, ...verdict } = creatable("renard.zip", "Le renard");
+    let taken = false;
+    act(() => {
+      taken = result.current.startWithVerdict(verdict, "drop");
+    });
+    expect(taken).toBe(true);
+    expect(analyzeStructuredArchiveAt).not.toHaveBeenCalled();
+    expect(result.current.origin).toBe("drop");
+    expect(result.current.status).toEqual({
+      kind: "review",
+      items: [
+        {
+          index: 0,
+          archiveName: "renard.zip",
+          archivePath: "/packs/renard.zip",
+          step: { kind: "analyzed", verdict: creatable("renard.zip", "Le renard") },
+        },
+      ],
+    });
+  });
+
+  it("declines an already-analyzed archive while a batch is analyzed, and replaces a displayed one", async () => {
+    const pending = new Promise<never>(() => {});
+    vi.mocked(analyzeStructuredArchiveAt).mockReturnValueOnce(pending);
+    const { result } = renderHook(() => useArchiveBatchCreation());
+    const { kind: _kind, ...verdict } = creatable("renard.zip", "Le renard");
+    act(() => {
+      result.current.start([entry("a.zip")], "drop");
+    });
+    expect(result.current.status.kind).toBe("analyzing");
+    let taken = true;
+    act(() => {
+      taken = result.current.startWithVerdict(verdict, "drop");
+    });
+    expect(taken).toBe(false);
+    expect(result.current.status.kind).toBe("analyzing");
+
+    // Abandoned, then a first verdict shown: a newer one replaces it.
+    act(() => result.current.abandon());
+    act(() => {
+      result.current.startWithVerdict(verdict, "drop");
+    });
+    const { kind: _other, ...newer } = creatable("lune.zip", "La lune");
+    act(() => {
+      taken = result.current.startWithVerdict(newer, "drop");
+    });
+    expect(taken).toBe(true);
+    expect(result.current.status).toMatchObject({
+      kind: "review",
+      items: [{ archiveName: "lune.zip" }],
+    });
+  });
+
   it("lists an archive that cannot be read with its reason and goes on", async () => {
     vi.mocked(analyzeStructuredArchiveAt)
       .mockRejectedValueOnce({
