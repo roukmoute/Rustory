@@ -313,6 +313,75 @@ describe("<CreateStoryDialog />", () => {
     expect(createStory).not.toHaveBeenCalled();
   });
 
+  it("leaves by the cross or by a click outside → calls onClose without any IPC", async () => {
+    const user = userEvent.setup();
+    const { onClose } = renderDialog({ initialStep: "choice" });
+    const dialog = screen.getByRole("dialog");
+    // The cross comes on top of `Annuler`, the wizard's own way back.
+    await user.click(
+      within(dialog).getByRole("button", { name: "Fermer la fenêtre" }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 500,
+      bottom: 400,
+      x: 100,
+      y: 100,
+      width: 400,
+      height: 300,
+      toJSON: () => ({}),
+    } as DOMRect);
+    fireEvent.mouseDown(dialog, { clientX: 20, clientY: 20 });
+    fireEvent.click(dialog, { clientX: 20, clientY: 20 });
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(createStory).not.toHaveBeenCalled();
+  });
+
+  it("locks the cross and the click outside while the title is being submitted", async () => {
+    const user = userEvent.setup();
+    let settle!: (story: { id: string; title: string }) => void;
+    vi.mocked(createStory).mockReturnValueOnce(
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    );
+    const { onClose, onCreated } = renderDialog();
+    const dialog = screen.getByRole("dialog");
+    const cross = within(dialog).getByRole("button", {
+      name: "Fermer la fenêtre",
+    });
+    expect(cross).not.toHaveAttribute("aria-disabled");
+
+    await user.type(screen.getByLabelText(/^titre$/i), "Le jardin");
+    await user.click(screen.getByRole("button", { name: /^créer$/i }));
+    await waitFor(() => expect(cross).toHaveAttribute("aria-disabled", "true"));
+
+    // Neither way out leaves a creation in flight.
+    await user.click(cross);
+    vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 500,
+      bottom: 400,
+      x: 100,
+      y: 100,
+      width: 400,
+      height: 300,
+      toJSON: () => ({}),
+    } as DOMRect);
+    fireEvent.mouseDown(dialog, { clientX: 20, clientY: 20 });
+    fireEvent.click(dialog, { clientX: 20, clientY: 20 });
+    expect(onClose).not.toHaveBeenCalled();
+
+    settle({ id: "id-9", title: "Le jardin" });
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith({ id: "id-9", title: "Le jardin" }),
+    );
+  });
+
   it("Enter in the title field submits when valid", async () => {
     const user = userEvent.setup();
     vi.mocked(createStory).mockResolvedValueOnce({ id: "id-2", title: "A" });

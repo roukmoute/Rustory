@@ -312,6 +312,10 @@ export function LibraryRoute(): React.JSX.Element {
   );
   const confirmDeleteId = useId();
   const confirmDeleteDeviceId = useId();
+  // A confirmation opens on its confirming action, not on the dialog's cross
+  // (the first focusable element, where a dialog opens by default).
+  const confirmDeleteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const confirmDeleteDeviceButtonRef = useRef<HTMLButtonElement | null>(null);
   const handleStoryContextMenu = (id: string, x: number, y: number): void => {
     setStoryMenu({ id, x, y });
   };
@@ -2431,6 +2435,7 @@ export function LibraryRoute(): React.JSX.Element {
               ? `Supprimer ${confirmDeleteIds.length} histoires ?`
               : "Supprimer l'histoire ?"
           }
+          initialFocusRef={confirmDeleteButtonRef}
           ariaDescribedBy={confirmDeleteId}
         >
           <p id={confirmDeleteId}>
@@ -2444,6 +2449,7 @@ export function LibraryRoute(): React.JSX.Element {
           <div className="library-route__confirm-actions">
             <Button
               variant="primary"
+              buttonRef={confirmDeleteButtonRef}
               onClick={() => {
                 const ids = confirmDeleteIds;
                 setConfirmDeleteIds(null);
@@ -2463,6 +2469,7 @@ export function LibraryRoute(): React.JSX.Element {
           open
           onClose={() => setConfirmDeleteDeviceStory(null)}
           title="Supprimer de l'appareil ?"
+          initialFocusRef={confirmDeleteDeviceButtonRef}
           ariaDescribedBy={confirmDeleteDeviceId}
         >
           <p id={confirmDeleteDeviceId}>
@@ -2473,6 +2480,7 @@ export function LibraryRoute(): React.JSX.Element {
           <div className="library-route__confirm-actions">
             <Button
               variant="destructive"
+              buttonRef={confirmDeleteDeviceButtonRef}
               disabled={
                 deviceMutationInFlight ||
                 !canDeleteDeviceStory ||

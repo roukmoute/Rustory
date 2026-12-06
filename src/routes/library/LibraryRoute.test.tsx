@@ -410,6 +410,23 @@ function closeDetails() {
     );
 }
 
+/** happy-dom lays nothing out: a test that clicks "outside" a dialog first
+ *  hands it the box it would occupy on screen. */
+function giveDialogBox(dialog: HTMLElement): void {
+  vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue({
+    left: 100,
+    top: 100,
+    right: 500,
+    bottom: 400,
+    x: 100,
+    y: 100,
+    width: 400,
+    height: 300,
+    toJSON: () => ({}),
+  } as DOMRect);
+}
+const OUTSIDE_DIALOG = { clientX: 20, clientY: 20 };
+
 /** Follow the creation dialog from either the toolbar choice or an empty-card
  * entry. These are navigation gestures only; the IPC-backed actions stay real. */
 async function selectCreationStep(
@@ -1017,6 +1034,50 @@ describe("<LibraryRoute />", () => {
         screen.queryByRole("button", { name: /à supprimer/i }),
       ).not.toBeInTheDocument(),
     );
+  });
+
+  it("opens the delete confirmation on its confirming action; the cross and a click outside cancel it", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "À supprimer" }],
+    });
+    renderLibrary();
+    const card = await screen.findByRole("button", { name: /à supprimer/i });
+    const openConfirmation = async (): Promise<HTMLElement> => {
+      fireEvent.contextMenu(card);
+      const menu = await screen.findByRole("menu", {
+        name: /actions pour à supprimer/i,
+      });
+      await user.click(
+        within(menu).getByRole("menuitem", { name: /^supprimer$/i }),
+      );
+      return screen.findByRole("dialog", { name: "Supprimer l'histoire ?" });
+    };
+
+    // The cross comes first in the dialog, yet a confirmation still opens
+    // on its confirming action, as it always did.
+    let dialog = await openConfirmation();
+    const cross = within(dialog).getByRole("button", {
+      name: "Fermer la fenêtre",
+    });
+    expect(within(dialog).getAllByRole("button")[0]).toBe(cross);
+    expect(
+      within(dialog).getByRole("button", { name: "Confirmer la suppression" }),
+    ).toHaveFocus();
+    await user.click(cross);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    dialog = await openConfirmation();
+    giveDialogBox(dialog);
+    fireEvent.mouseDown(dialog, OUTSIDE_DIALOG);
+    fireEvent.click(dialog, OUTSIDE_DIALOG);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Leaving a confirmation is never a confirmation.
+    expect(mockDeleteStories).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: /à supprimer/i }),
+    ).toBeInTheDocument();
   });
 
   it("exports a story as an archive from its menu and says where it went, without re-reading the library", async () => {
@@ -2001,6 +2062,7 @@ describe("<LibraryRoute />", () => {
             (button) => button.getAttribute("aria-label") ?? button.textContent,
           ),
       ).toEqual([
+        "Fermer la fenêtre",
         "Écrire une histoire",
         "Importer",
         "Depuis une page web",
@@ -2048,6 +2110,7 @@ describe("<LibraryRoute />", () => {
             (button) => button.getAttribute("aria-label") ?? button.textContent,
           ),
       ).toEqual([
+        "Fermer la fenêtre",
         "Choisir un fichier .rustory…",
         "Choisir un dossier…",
         "Choisir une archive de pack (.zip, .7z, .pk)…",
@@ -4284,6 +4347,10 @@ describe("<LibraryRoute />", () => {
       name: "Supprimer de l'appareil ?",
     });
     expect(dialog).toHaveTextContent(/retirée de l'appareil/i);
+    // The confirmation opens on its confirming action, not on its cross.
+    expect(
+      within(dialog).getByRole("button", { name: /supprimer de l'appareil/i }),
+    ).toHaveFocus();
     await user.click(
       within(dialog).getByRole("button", { name: /supprimer de l'appareil/i }),
     );

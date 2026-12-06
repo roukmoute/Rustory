@@ -92,6 +92,7 @@ describe("CreateStoryDialog two-step flow", () => {
           (button) => button.getAttribute("aria-label") ?? button.textContent,
         ),
     ).toEqual([
+      "Fermer la fenêtre",
       "Écrire une histoire",
       "Importer",
       "Depuis une page web",
@@ -273,6 +274,7 @@ describe("CreateStoryDialog two-step flow", () => {
           (button) => button.getAttribute("aria-label") ?? button.textContent,
         ),
     ).toEqual([
+      "Fermer la fenêtre",
       "Choisir un fichier .rustory…",
       "Choisir un dossier…",
       "Choisir une archive de pack (.zip, .7z, .pk)…",

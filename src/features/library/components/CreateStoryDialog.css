@@ -1,6 +1,8 @@
 .ds-dialog:has(.create-story-dialog) {
+  --ds-dialog-padding: 32px;
+  --ds-dialog-title-gap: 20px;
+
   width: min(440px, calc(100vw - 32px));
-  padding: 32px;
   border-radius: 24px;
   background: var(--color-surface-base);
 }
@@ -14,7 +16,7 @@
 }
 
 .ds-dialog:has(.create-story-dialog) .ds-dialog__title {
-  margin: 0 0 20px;
+  margin: 0;
   font-size: 25px;
   font-weight: 600;
   line-height: 1.2;
@@ -177,7 +179,7 @@
 
 @media (max-width: 420px) {
   .ds-dialog:has(.create-story-dialog) {
-    padding: 24px;
+    --ds-dialog-padding: 24px;
   }
 
   .create-story-dialog__field-notes {

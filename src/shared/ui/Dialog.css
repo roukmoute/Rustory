@@ -1,8 +1,13 @@
 .ds-dialog {
+  /* The space around the content and the gap under the title: a dialog that
+     needs other values overrides these two, never the paddings below. */
+  --ds-dialog-padding: var(--space-5);
+  --ds-dialog-title-gap: var(--space-3);
+
   width: min(32rem, calc(100vw - 3rem));
   max-height: calc(100vh - 3rem);
-  overflow-y: auto;
-  padding: var(--space-5);
+  padding: 0;
+  overflow: hidden;
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-lg);
   background: var(--color-surface-base);
@@ -10,8 +15,49 @@
   box-shadow: var(--shadow-lg);
 }
 
+/* Only an OPEN dialog is laid out: a closed one keeps the browser's
+   `display: none`. The header stays in place while the body scrolls, so the
+   cross is always within reach. */
+.ds-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
 .ds-dialog::backdrop {
   background: rgb(35 49 74 / 35%);
+}
+
+/* The gap under the title is shared between the header and the body, so
+   content scrolled under the header never touches the title. */
+.ds-dialog__header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--ds-dialog-padding) var(--ds-dialog-padding)
+    calc(var(--ds-dialog-title-gap) / 2);
+}
+
+.ds-dialog__heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Two classes: these values win over the button's own whatever the order the
+   two stylesheets are bundled in. */
+.ds-button.ds-dialog__close {
+  flex: 0 0 42px;
+  width: 42px;
+  padding: 0;
+  /* The glyph, not its 42px target, sits on the right edge of the content,
+     on the title's line; the target never makes the header taller. */
+  margin: -5px -12px -12px 0;
+  color: var(--color-text-secondary);
+}
+
+/* Above a title that has an eyebrow, the cross sits on the eyebrow's line. */
+.ds-dialog__header:has(.ds-dialog__eyebrow) .ds-dialog__close {
+  margin-top: -12px;
 }
 
 .ds-dialog__eyebrow {
@@ -23,13 +69,19 @@
 }
 
 .ds-dialog__title {
-  margin: 0 0 var(--space-3) 0;
+  margin: 0;
   font-family: var(--font-family-display);
   font-size: var(--font-size-h2);
   font-weight: var(--font-weight-display);
+  overflow-wrap: anywhere;
 }
 
 .ds-dialog__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: calc(var(--ds-dialog-title-gap) / 2) var(--ds-dialog-padding)
+    var(--ds-dialog-padding);
   font-size: var(--font-size-body);
   line-height: var(--line-height-normal);
 }
