@@ -2,12 +2,38 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { sendPackToDevice } from "../../../ipc/commands/device-send";
 import { toAppError, type AppError } from "../../../shared/errors/app-error";
-import type { SendPackPhase } from "../../../shared/ipc-contracts/device-send";
+import type {
+  SendPackPhase,
+  SendPackToDeviceOutcome,
+} from "../../../shared/ipc-contracts/device-send";
+
+/** What the item in progress of a batch is doing: a phase of its send, or
+ *  `adding` — it is first added to the library, before it is sent. */
+export type BulkSendPhase = SendPackPhase | "adding";
+
+/** One tick of the item in progress: its integer percent (`null` while it
+ *  has none to give) and what it is doing. */
+export interface BulkSendProgress {
+  percent: number | null;
+  phase: BulkSendPhase;
+}
+
+/** How ONE item of a batch reaches the device: it is handed the identifier
+ *  the device answers to at its turn and a way to say where it stands, and
+ *  resolves to the outcome of its send — or rejects with why it has none. */
+export type BulkSendRun = (
+  deviceIdentifier: string,
+  onProgress: (progress: BulkSendProgress) => void,
+) => Promise<SendPackToDeviceOutcome>;
 
 /** One story of a batch send, as the caller names it. */
 export interface BulkSendStory {
+  /** The key of its row. For a library story sent as such, its id. */
   id: string;
   title: string;
+  /** How it is sent. Absent: `id` names a story of the library, sent as
+   *  every selected story is (`sendPackToDevice`). */
+  run?: BulkSendRun;
 }
 
 /** What became of one story of the batch. */
@@ -35,9 +61,10 @@ export type DevicePackBulkSendStatus =
       current: BulkSendStory;
       /** Its integer percent (0..99), `null` before its first tick. */
       progress: number | null;
-      /** What its send is doing: `preparing`, `comparing` with the device
+      /** What it is doing: `adding` (to the library, for an item that
+       *  enters it first), `preparing`, `comparing` with the device
        *  (nothing written), then `writing` once Rust says it writes. */
-      phase: SendPackPhase;
+      phase: BulkSendPhase;
       sent: number;
       /** Stories the device already held as they are: not sent again. */
       upToDate: number;
@@ -174,19 +201,23 @@ export function useDevicePackBulkSend(
             });
           }
           try {
-            const outcome = await sendPackToDevice(
-              { deviceIdentifier: currentDevice, storyId: story.id },
-              ({ percent, phase }) => {
-                if (!mountedRef.current) return;
-                // Only the bar of the story in progress — a late tick must
-                // never move the next story's bar nor resurrect "sending".
-                setStatus((prev) =>
-                  prev.kind === "sending" && prev.current.id === story.id
-                    ? { ...prev, progress: percent, phase }
-                    : prev,
-                );
-              },
-            );
+            const run: BulkSendRun =
+              story.run ??
+              ((device, onProgress) =>
+                sendPackToDevice(
+                  { deviceIdentifier: device, storyId: story.id },
+                  onProgress,
+                ));
+            const outcome = await run(currentDevice, ({ percent, phase }) => {
+              if (!mountedRef.current) return;
+              // Only the bar of the story in progress — a late tick must
+              // never move the next story's bar nor resurrect "sending".
+              setStatus((prev) =>
+                prev.kind === "sending" && prev.current.id === story.id
+                  ? { ...prev, progress: percent, phase }
+                  : prev,
+              );
+            });
             if (outcome.alreadyUpToDate) {
               // Rust found the device already holding this exact story:
               // nothing was written, and the batch moves on at once.

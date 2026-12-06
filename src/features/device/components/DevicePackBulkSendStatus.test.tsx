@@ -114,6 +114,24 @@ describe("<DevicePackBulkSendStatus />", () => {
     expect(screen.getByText("La première : envoi 70 %")).toBeInTheDocument();
   });
 
+  it("says a dropped story is first added to the library when it is to be kept there", () => {
+    renderStatus({
+      kind: "sending",
+      total: 2,
+      done: 0,
+      current: FIRST,
+      progress: 40,
+      phase: "adding",
+      sent: 0,
+      upToDate: 0,
+      failed: 0,
+      stopRequested: false,
+    });
+    expect(
+      screen.getByText("La première : ajout à la bibliothèque 40 %"),
+    ).toBeInTheDocument();
+  });
+
   it("names the story and its preparation before its first tick, and acknowledges a requested stop", () => {
     renderStatus({
       kind: "sending",

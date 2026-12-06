@@ -3,8 +3,8 @@ import type React from "react";
 import { Button, ProgressIndicator, StateChip } from "../../../shared/ui";
 import type { StateChipTone } from "../../../shared/ui/StateChip";
 import type { SupportedFamilyDto } from "../../../shared/ipc-contracts/device";
-import type { SendPackPhase } from "../../../shared/ipc-contracts/device-send";
 import type {
+  BulkSendPhase,
   BulkSendResult,
   DevicePackBulkSendStatus as BulkSendStatus,
 } from "../hooks/use-device-pack-bulk-send";
@@ -23,8 +23,9 @@ export interface DevicePackBulkSendStatusProps {
   onDismiss?: () => void;
 }
 
-/** What the story in progress of a batch is at, in one word. */
-const BULK_PHASE_LABEL: Record<SendPackPhase, string> = {
+/** What the story in progress of a batch is at, in a few words. */
+const BULK_PHASE_LABEL: Record<BulkSendPhase, string> = {
+  adding: "ajout à la bibliothèque",
   preparing: "préparation",
   comparing: "comparaison",
   writing: "envoi",

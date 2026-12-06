@@ -9,6 +9,8 @@ import { sendPackToDevice } from "../../../ipc/commands/device-send";
 import type { SendPackProgress } from "../../../shared/ipc-contracts/device-send";
 import {
   useDevicePackBulkSend,
+  type BulkSendProgress,
+  type BulkSendRun,
   type BulkSendStory,
 } from "./use-device-pack-bulk-send";
 
@@ -151,6 +153,91 @@ describe("useDevicePackBulkSend", () => {
     // A late tick of the first story never resurrects "sending".
     act(() => tick?.({ percent: 90, phase: "writing" }));
     expect(result.current.status.kind).toBe("done");
+  });
+
+  it("lets an item say how it is sent, hands it the device at its turn and follows what it says it does", async () => {
+    // Two dropped archives around a story of the library: each item of its
+    // own kind reaches the device its own way, in the one batch.
+    const first = deferred<ReturnType<typeof sentOutcome>>();
+    let tick: ((progress: BulkSendProgress) => void) | undefined;
+    const runFirst = vi.fn<BulkSendRun>((_device, onProgress) => {
+      tick = onProgress;
+      return first.promise;
+    });
+    const runThird = vi.fn<BulkSendRun>(async () => sentOutcome("c", DEVICE_2));
+    vi.mocked(sendPackToDevice).mockResolvedValueOnce(sentOutcome("b", DEVICE_1));
+    const { result } = renderHook(() => useDevicePackBulkSend());
+
+    let done!: Promise<void>;
+    act(() => {
+      done = result.current.start(DEVICE_0, [
+        { id: "dropped-archive-0", title: "Le renard", run: runFirst },
+        STORIES[1]!,
+        { id: "dropped-archive-2", title: "La lune", run: runThird },
+      ]);
+    });
+    expect(runFirst).toHaveBeenCalledWith(DEVICE_0, expect.any(Function));
+    // What the item says it is doing — adding to the library included.
+    act(() => tick?.({ percent: null, phase: "adding" }));
+    expect(result.current.status).toMatchObject({
+      kind: "sending",
+      current: { id: "dropped-archive-0", title: "Le renard" },
+      progress: null,
+      phase: "adding",
+    });
+    act(() => tick?.({ percent: 30, phase: "adding" }));
+    expect(result.current.status).toMatchObject({ progress: 30, phase: "adding" });
+    act(() => tick?.({ percent: 60, phase: "writing" }));
+    expect(result.current.status).toMatchObject({ progress: 60, phase: "writing" });
+
+    await act(async () => {
+      first.resolve(sentOutcome("a", DEVICE_1));
+      await done;
+    });
+    // The library story is sent as every selected story is, to the device
+    // as the first item left it; the third item gets the device after it.
+    expect(sendPackToDevice).toHaveBeenCalledWith(
+      { deviceIdentifier: DEVICE_1, storyId: STORIES[1]!.id },
+      expect.any(Function),
+    );
+    expect(runThird).toHaveBeenCalledWith(DEVICE_1, expect.any(Function));
+    const status = result.current.status;
+    if (status.kind !== "done") throw new Error("done expected");
+    expect(status).toMatchObject({ total: 3, sent: 3, failed: 0, notSent: 0 });
+    expect(status.results.map((r) => [r.kind, r.story.title])).toEqual([
+      ["sent", "Le renard"],
+      ["sent", "La deuxième"],
+      ["sent", "La lune"],
+    ]);
+  });
+
+  it("counts an item whose own way fails as a failure, with its reason, and goes on", async () => {
+    const refusal = {
+      code: "IMPORT_FAILED" as const,
+      message: "Création impossible: un fichier de l'archive n'a pas pu être lu.",
+      userAction: "Vérifie le contenu de l'archive puis réessaie.",
+      details: { source: "file_read", stage: "entry_read" },
+    };
+    const failing = vi.fn<BulkSendRun>(async () => {
+      throw refusal;
+    });
+    const working = vi.fn<BulkSendRun>(async () => sentOutcome("b", DEVICE_1));
+    const { result } = renderHook(() => useDevicePackBulkSend());
+    await act(async () => {
+      await result.current.start(DEVICE_0, [
+        { id: "dropped-archive-0", title: "Le renard", run: failing },
+        { id: "dropped-archive-1", title: "La lune", run: working },
+      ]);
+    });
+    // The device did not move for the next item.
+    expect(working).toHaveBeenCalledWith(DEVICE_0, expect.any(Function));
+    const status = result.current.status;
+    if (status.kind !== "done") throw new Error("done expected");
+    expect(status).toMatchObject({ sent: 1, failed: 1, notSent: 0 });
+    expect(status.results[0]).toMatchObject({
+      kind: "failed",
+      error: { message: refusal.message },
+    });
   });
 
   it("counts apart a story the device already held, and goes on with the same device", async () => {
