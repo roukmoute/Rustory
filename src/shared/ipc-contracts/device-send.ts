@@ -9,7 +9,8 @@
  * refuses unknown fields. This is the V3 branch of the SINGLE "Envoyer vers la
  * Lunii" gesture — there is no file picker.
  *
- * Outcome: the pack facts the UI echoes. Family-neutral (no family/cohort on
+ * Outcome: the pack facts the UI echoes, and the identifier the device
+ * answers to once the pack is written. Family-neutral (no family/cohort on
  * the wire). There is no `cancelled` variant — the gesture is a single CTA
  * click, like the delete flow.
  */
@@ -28,6 +29,12 @@ export interface SendPackToDeviceOutcome {
   imageCount: number;
   /** Distinct audio assets written with the pack. */
   audioCount: number;
+  /** The identifier the device answers to NOW that the pack is written: it
+   *  follows the device's pack index, which a pack ADDED to the device
+   *  changes. It is what the next send of a batch must present. `null`
+   *  when the device could no longer be read after the write — the pack is
+   *  there, but nothing more can be sent without a fresh detection. */
+  deviceIdentifier: string | null;
 }
 
 const ALLOWED_INPUT_KEYS: ReadonlySet<string> = new Set([
@@ -39,6 +46,7 @@ const ALLOWED_OUTCOME_KEYS: ReadonlySet<string> = new Set([
   "packUuid",
   "imageCount",
   "audioCount",
+  "deviceIdentifier",
 ]);
 
 const DEVICE_IDENTIFIER_PATTERN = /^[0-9a-f]{32}$/;
@@ -73,7 +81,8 @@ export function isSendPackToDeviceInput(
 }
 
 /** Runtime guard for a [`SendPackToDeviceOutcome`] — closed keys, canonical
- *  UUID and non-negative integer counts. */
+ *  UUID, non-negative integer counts, and the device identifier after the
+ *  write: 32 lowercase hex chars, or an explicit `null`. */
 export function isSendPackToDeviceOutcome(
   value: unknown,
 ): value is SendPackToDeviceOutcome {
@@ -81,6 +90,13 @@ export function isSendPackToDeviceOutcome(
   const c = value as Record<string, unknown>;
   if (!hasOnlyAllowedKeys(c, ALLOWED_OUTCOME_KEYS)) return false;
   if (typeof c.packUuid !== "string" || !CANONICAL_UUID_PATTERN.test(c.packUuid)) {
+    return false;
+  }
+  if (
+    c.deviceIdentifier !== null &&
+    (typeof c.deviceIdentifier !== "string" ||
+      !DEVICE_IDENTIFIER_PATTERN.test(c.deviceIdentifier))
+  ) {
     return false;
   }
   return (

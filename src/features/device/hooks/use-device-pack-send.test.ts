@@ -15,6 +15,7 @@ const SENT_OUTCOME = {
   packUuid: "abababab-abab-abab-abab-ababfac5562d",
   imageCount: 117,
   audioCount: 223,
+  deviceIdentifier: "fedcba9876543210fedcba9876543210",
 };
 
 const RUST_ERROR = {

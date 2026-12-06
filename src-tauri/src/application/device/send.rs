@@ -95,6 +95,34 @@ pub struct SentToDevice {
     pub audio_count: usize,
     pub family: DeviceFamily,
     pub firmware_cohort: FirmwareCohort,
+    /// The identifier the device answers to ONCE the pack is written. A
+    /// device's identifier follows its pack index, so a pack ADDED to it
+    /// changes it (a pack replaced leaves it as it was). Read back from the
+    /// very volume the pack was written to; `None` when the device can no
+    /// longer be read as that volume (unplugged right after the write,
+    /// another device in its place). It is what lets the next send of a
+    /// batch name the SAME device without guessing.
+    pub device_identifier_after: Option<String>,
+}
+
+/// Budget of the re-scan that reads a device's identifier back after a
+/// write: the scan of a mounted volume, never the send's own long budget
+/// (which the write may have consumed).
+const AFTER_WRITE_RESCAN_BUDGET: Duration = Duration::from_secs(15);
+
+/// The identifier of the device mounted at `mount_path`, now that a pack was
+/// written to it. `None` unless the scan finds ONE supported device, at that
+/// same mount: a send that succeeded is never reclassified by this read.
+fn identifier_after_write(scanner: &dyn DeviceScanner, mount_path: &Path) -> Option<String> {
+    let resolved = resolve_connected_lunii(scanner, AFTER_WRITE_RESCAN_BUDGET).ok()?;
+    match resolved.outcome {
+        ConnectedLuniiOutcome::Supported(profile)
+            if resolved.supported_mount_path.as_deref() == Some(mount_path) =>
+        {
+            Some(profile.device_identifier)
+        }
+        _ => None,
+    }
 }
 
 pub fn send_archive_to_device(
@@ -117,14 +145,16 @@ pub fn send_archive_to_device(
     let pack: StudioStoryPack =
         serde_json::from_slice(&story_json).map_err(|_| archive_error("descriptor_invalid"))?;
 
-    send_pack(
+    let mut sent = send_pack(
         writer,
         &profile,
         &mount_path,
         &pack,
         &mut source,
         on_progress,
-    )
+    )?;
+    sent.device_identifier_after = identifier_after_write(scanner, &mount_path);
+    Ok(sent)
 }
 
 pub fn send_story_pack_to_device(
@@ -138,14 +168,16 @@ pub fn send_story_pack_to_device(
     let (profile, mount_path) =
         resolve_send_target(scanner, &request.device_identifier, budget, started)?;
     let mut source = MediaStoreSource::new(request.media_dir.clone());
-    send_pack(
+    let mut sent = send_pack(
         writer,
         &profile,
         &mount_path,
         &request.pack,
         &mut source,
         on_progress,
-    )
+    )?;
+    sent.device_identifier_after = identifier_after_write(scanner, &mount_path);
+    Ok(sent)
 }
 
 /// Steps shared by both sends BEFORE any pack is read: the authoritative
@@ -335,6 +367,8 @@ fn send_pack(
         audio_count: transcoded.audios.len(),
         family: profile.family,
         firmware_cohort: profile.firmware_cohort,
+        // Read back by the entry points, which hold the scanner.
+        device_identifier_after: None,
     })
 }
 
@@ -1402,6 +1436,77 @@ mod tests {
         )
         .expect("a device with room sends");
         assert_eq!(writer.calls.lock().unwrap().len(), 1);
+    }
+
+    /// One more mock scan of the V3 scratch mount at `root`, as the device
+    /// reads once its pack index is `pi_payload`.
+    fn enqueue_v3_scan(scanner: &MockDeviceScanner, root: &Path, pi_payload: &[u8]) {
+        use crate::infrastructure::device::{CandidateFacts, DeviceCandidate, DeviceScanReport};
+        scanner.enqueue(Ok(DeviceScanReport {
+            candidates: vec![DeviceCandidate {
+                mount_path: root.to_path_buf(),
+                volume_serial: Some("MOCK_SERIAL".into()),
+                facts: CandidateFacts::Lunii {
+                    metadata_payload: std::fs::read(root.join(LUNII_PRIMARY_MARKER)).expect(".md"),
+                    pi_payload: pi_payload.to_vec(),
+                    has_bt: true,
+                },
+            }],
+            elapsed: Duration::from_millis(2),
+            truncated_due_to_timeout: false,
+        }));
+    }
+
+    /// Send the scratch story pack to `scanner`'s device.
+    fn send_scratch_pack(
+        scanner: &MockDeviceScanner,
+        device_identifier: String,
+    ) -> Result<SentToDevice, AppError> {
+        let (media, audio_name, image_name) = scratch_media_store();
+        send_story_pack_to_device(
+            scanner,
+            &RecordingWriter::default(),
+            &SendStoryPackRequest {
+                device_identifier,
+                pack: scratch_story_pack(&audio_name, &image_name),
+                media_dir: media.path().to_path_buf(),
+            },
+            Duration::from_millis(500),
+            &|_| {},
+        )
+    }
+
+    #[test]
+    fn a_send_returns_the_identifier_the_device_answers_to_once_written() {
+        let (mount, scanner, device_identifier) = scratch_v3_mount();
+        // The device re-read after the write: its pack index gained the pack,
+        // so its identifier is no longer the one the send was given.
+        enqueue_v3_scan(&scanner, mount.path(), b"MOCK_PI_WITH_ONE_MORE_PACK");
+        let sent = send_scratch_pack(&scanner, device_identifier.clone()).expect("send");
+        let after = sent.device_identifier_after.expect("read back");
+        assert_eq!(
+            after,
+            compute_device_identifier(b"MOCK_PI_WITH_ONE_MORE_PACK", Some("MOCK_SERIAL"))
+        );
+        assert_ne!(after, device_identifier);
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_read_back_leaves_the_send_a_success_without_an_identifier() {
+        // Unplugged right after the write: the re-scan finds nothing.
+        let (_mount, scanner, device_identifier) = scratch_v3_mount();
+        scanner.enqueue_no_device();
+        let sent = send_scratch_pack(&scanner, device_identifier).expect("the send succeeded");
+        assert_eq!(sent.device_identifier_after, None);
+
+        // Another device found in its place, at another mount: not the
+        // volume that was written to — no identifier is vouched for.
+        let (_mount, scanner, device_identifier) = scratch_v3_mount();
+        let elsewhere = tempfile::tempdir().expect("another mount");
+        scratch_v3_mount_at(elsewhere.path());
+        enqueue_v3_scan(&scanner, elsewhere.path(), b"MOCK_PI");
+        let sent = send_scratch_pack(&scanner, device_identifier).expect("the send succeeded");
+        assert_eq!(sent.device_identifier_after, None);
     }
 
     #[test]

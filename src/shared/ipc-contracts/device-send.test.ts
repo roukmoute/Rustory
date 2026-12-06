@@ -48,6 +48,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: 117,
         audioCount: 223,
+        deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(true);
   });
@@ -58,6 +59,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: 0,
         audioCount: 0,
+        deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(true);
   });
@@ -68,6 +70,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID.toUpperCase(),
         imageCount: 1,
         audioCount: 1,
+        deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
   });
@@ -78,6 +81,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: -1,
         audioCount: 0,
+        deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
     expect(
@@ -85,6 +89,7 @@ describe("isSendPackToDeviceOutcome", () => {
         packUuid: PACK_UUID,
         imageCount: 1.5,
         audioCount: 0,
+        deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
   });
@@ -96,13 +101,40 @@ describe("isSendPackToDeviceOutcome", () => {
         imageCount: 1,
         audioCount: 1,
         family: "lunii",
+        deviceIdentifier: DEVICE_ID,
       }),
     ).toBe(false);
   });
 
   it("rejects a missing count", () => {
-    expect(isSendPackToDeviceOutcome({ packUuid: PACK_UUID, imageCount: 1 })).toBe(
-      false,
-    );
+    expect(
+      isSendPackToDeviceOutcome({
+        packUuid: PACK_UUID,
+        imageCount: 1,
+        deviceIdentifier: DEVICE_ID,
+      }),
+    ).toBe(false);
+  });
+
+  it("accepts an explicit null for a device that could not be read back", () => {
+    expect(
+      isSendPackToDeviceOutcome({
+        packUuid: PACK_UUID,
+        imageCount: 1,
+        audioCount: 1,
+        deviceIdentifier: null,
+      }),
+    ).toBe(true);
+  });
+
+  it("rejects an outcome whose device identifier is missing or malformed", () => {
+    const outcome = { packUuid: PACK_UUID, imageCount: 1, audioCount: 1 };
+    // Missing: the batch could not tell "unreadable" from "forgotten".
+    expect(isSendPackToDeviceOutcome(outcome)).toBe(false);
+    for (const deviceIdentifier of ["", "abc", DEVICE_ID.toUpperCase(), 42]) {
+      expect(isSendPackToDeviceOutcome({ ...outcome, deviceIdentifier })).toBe(
+        false,
+      );
+    }
   });
 });

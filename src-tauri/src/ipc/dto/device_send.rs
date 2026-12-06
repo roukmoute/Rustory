@@ -26,6 +26,12 @@ pub struct SendPackToDeviceOutcomeDto {
     pub pack_uuid: String,
     pub image_count: u32,
     pub audio_count: u32,
+    /// The opaque identifier the device answers to NOW that the pack is
+    /// written (it follows the device's pack index, which a new pack
+    /// changes) — what the next send of a batch must present. `null` when
+    /// the device could no longer be read after the write: the pack is
+    /// there, but nothing more can be sent without a fresh detection.
+    pub device_identifier: Option<String>,
 }
 
 impl SendPackToDeviceOutcomeDto {
@@ -35,6 +41,7 @@ impl SendPackToDeviceOutcomeDto {
             // Bounded by the archive entry cap, far under u32.
             image_count: outcome.image_count as u32,
             audio_count: outcome.audio_count as u32,
+            device_identifier: outcome.device_identifier_after,
         }
     }
 }
@@ -76,6 +83,7 @@ mod tests {
             firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                 crate::domain::device::LuniiFirmwareCohort::V3,
             ),
+            device_identifier_after: Some("0123456789abcdef0123456789abcdef".into()),
         });
         let v = serde_json::to_value(&dto).expect("ser");
         assert_eq!(
@@ -84,6 +92,7 @@ mod tests {
                 "packUuid": "abababab-abab-abab-abab-ababfac5562d",
                 "imageCount": 117,
                 "audioCount": 223,
+                "deviceIdentifier": "0123456789abcdef0123456789abcdef",
             })
         );
         // The family/cohort/short id never cross the wire.
