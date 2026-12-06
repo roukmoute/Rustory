@@ -433,7 +433,13 @@ impl Capture {
                 v1_v2_decipher_in_place(&mut si, &LUNII_V1_V2_GENERIC_KEY);
                 match read_device_pack_index(ni, &li, &ri, &si) {
                     Ok(index) => (Some((li, ri, si)), index, true),
-                    Err(_) => return PickedArchive::CipheredPack,
+                    // Still no table in the clear: a key Rustory does not
+                    // hold.
+                    Err(DevicePackIndexIssue::Ciphered) => return PickedArchive::CipheredPack,
+                    // The shared key opened the tables and they do not hold
+                    // together: a pack that cannot be read, told as such —
+                    // never blamed on a cipher that was not the trouble.
+                    Err(_) => return PickedArchive::Unreadable,
                 }
             }
             Err(_) => return PickedArchive::Unreadable,
@@ -1171,6 +1177,90 @@ mod tests {
         write_7z(&sevenz_path, &ciphered, true);
         assert!(matches!(
             open_picked_archive(&sevenz_path),
+            PickedArchive::CipheredPack
+        ));
+    }
+
+    /// `pack` with the sound count of its node index header set to
+    /// `audios` — what the header declares, not what the pack holds.
+    fn declaring_sounds(pack: &PlainPack, audios: u32) -> PlainPack {
+        let mut ni = pack.ni.clone();
+        ni[20..24].copy_from_slice(&audios.to_le_bytes());
+        PlainPack {
+            ni,
+            li: pack.li.clone(),
+            ri: pack.ri.clone(),
+            si: pack.si.clone(),
+            media: pack.media.clone(),
+        }
+    }
+
+    #[test]
+    fn a_pack_that_declares_fewer_sounds_than_it_plays_is_read_clear_or_under_the_shared_key() {
+        let dir = tempfile::tempdir().expect("dir");
+        let pack = menu_pack();
+        // The node index declares five sounds; the table lists six and the
+        // last story plays the sixth — a count no device reads.
+        let shy = declaring_sounds(&pack, 5);
+        let clear = device_entries(&shy, &format!("{PACK_UUID}/"));
+        let ciphered = v1v2_ciphered_entries(clear.clone());
+        for (name, entries) in [("clear", &clear), ("v1v2", &ciphered)] {
+            let path = dir.path().join(format!("shy-{name}.7z"));
+            write_7z(&path, entries, true);
+            let archive = converted(open_picked_archive(&path));
+            // Every sound is there, the sixth included…
+            let written = documented(&archive, &path, dir.path());
+            assert_eq!(media_bytes(&written), sorted_media(&pack), "{name}");
+            // …and the graph is the pack's: laid out again, it gives the
+            // node index with the count it should have declared (the
+            // media take other names on the way, as in every conversion).
+            let read: StudioStoryPack =
+                serde_json::from_slice(&written["story.json"]).expect("pack");
+            let again = transcode_pack(&read).expect("transcode");
+            assert_eq!(again.ni, pack.ni, "{name}");
+            assert_ne!(again.ni, shy.ni, "{name}");
+            assert_eq!(again.li, pack.li, "{name}");
+            assert_eq!(again.audios.len(), 6, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_pack_the_shared_key_opens_but_whose_index_does_not_hold_is_unreadable_not_ciphered() {
+        let dir = tempfile::tempdir().expect("dir");
+        let pack = menu_pack();
+        // An option list that names a stage the pack does not have.
+        let mut li = pack.li.clone();
+        li[..4].copy_from_slice(&99i32.to_le_bytes());
+        let broken = PlainPack {
+            ni: pack.ni.clone(),
+            li,
+            ri: pack.ri.clone(),
+            si: pack.si.clone(),
+            media: pack.media.clone(),
+        };
+        let clear = device_entries(&broken, &format!("{PACK_UUID}/"));
+        let clear_path = dir.path().join("broken.zip");
+        write_zip(&clear_path, &clear);
+        assert!(matches!(
+            open_picked_archive(&clear_path),
+            PickedArchive::Unreadable
+        ));
+        // The same pack as a V1/V2 device stores it: the shared key opens
+        // its tables, so the trouble is not a cipher — and is not called one.
+        let ciphered_path = dir.path().join("broken.v1v2.zip");
+        write_zip(&ciphered_path, &v1v2_ciphered_entries(clear));
+        assert!(matches!(
+            open_picked_archive(&ciphered_path),
+            PickedArchive::Unreadable
+        ));
+        // A pack no key of Rustory opens is still told ciphered.
+        let unknown_path = dir.path().join("unknown.zip");
+        write_zip(
+            &unknown_path,
+            &scrambled(device_entries(&pack, &format!("{PACK_UUID}/"))),
+        );
+        assert!(matches!(
+            open_picked_archive(&unknown_path),
             PickedArchive::CipheredPack
         ));
     }

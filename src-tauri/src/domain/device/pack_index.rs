@@ -53,8 +53,8 @@ pub enum DevicePackIndexIssue {
     /// deciphered tables.
     Ciphered,
     /// The tables are in the clear but do not agree with the node index: a
-    /// table shorter than its count, a malformed entry, an index out of
-    /// range.
+    /// table shorter than its count, a malformed entry, a stage that uses
+    /// an entry its table does not hold.
     Inconsistent,
 }
 
@@ -150,7 +150,9 @@ pub fn read_device_pack_index(
     }
 
     // The asset tables first: a ciphered pack is told from them, before any
-    // other of its files is weighed.
+    // other of its files is weighed. A table is read for what it HOLDS: the
+    // counts the node index declares are a floor, never the truth (see
+    // `read_asset_table`).
     let images = read_asset_table(ri, image_count)?;
     let audios = read_asset_table(si, audio_count)?;
 
@@ -212,8 +214,10 @@ pub fn read_device_pack_index(
             }))
         };
         stages.push(IndexStage {
-            image: asset(field(0), image_count)?,
-            audio: asset(field(1), audio_count)?,
+            // An asset is found by its rank in its table, as a device finds
+            // it — against what the table holds, not the declared count.
+            image: asset(field(0), images.len())?,
+            audio: asset(field(1), audios.len())?,
             ok: transition(field(2), field(3), field(4))?,
             home: transition(field(5), field(6), field(7))?,
             controls: StudioControlSettings {
@@ -235,30 +239,44 @@ pub fn read_device_pack_index(
     })
 }
 
-/// Read the first `count` entries of an asset table (`ri` or `si`): 12
-/// bytes each, `NNN\XXXXXXXX`. Bytes past them are padding (a short table
-/// is padded to a whole cipher block on a device, and a tool that deciphers
-/// it keeps the padding).
+/// Read the entries an asset table (`ri` or `si`) HOLDS: 12 bytes each,
+/// `NNN\XXXXXXXX`.
+///
+/// The `declared` count of the node index is a floor: the table must hold
+/// that many entries, every one of them well formed. It is not the truth —
+/// a pack may declare fewer assets than its table lists and its stages
+/// play (seen on a pack of the official catalog: 49 sounds declared, 50
+/// listed, the last stage playing the fiftieth). A device finds an asset by
+/// its rank in the table and never looks at that count; so every further
+/// WHOLE entry in the clear is read too, up to the first bytes that are not
+/// one — the padding (a short table is padded to a whole cipher block on a
+/// device, and a tool that deciphers it keeps the padding).
 fn read_asset_table(
     table: &[u8],
-    count: usize,
+    declared: usize,
 ) -> Result<Vec<DeviceAssetLocation>, DevicePackIndexIssue> {
-    let needed = count
+    let needed = declared
         .checked_mul(ASSET_ENTRY_LEN)
         .ok_or(DevicePackIndexIssue::Inconsistent)?;
     if table.len() < needed {
         return Err(DevicePackIndexIssue::Inconsistent);
     }
-    let mut assets = Vec::with_capacity(count);
-    for (index, entry) in table[..needed].chunks_exact(ASSET_ENTRY_LEN).enumerate() {
-        let plain = entry[..3].iter().all(u8::is_ascii_digit)
+    let is_entry = |entry: &[u8]| {
+        entry[..3].iter().all(u8::is_ascii_digit)
             && entry[3] == b'\\'
-            && entry[4..].iter().all(u8::is_ascii_alphanumeric);
-        if !plain {
+            && entry[4..].iter().all(u8::is_ascii_alphanumeric)
+    };
+    let mut assets = Vec::with_capacity(declared);
+    for (index, entry) in table.chunks_exact(ASSET_ENTRY_LEN).enumerate() {
+        if !is_entry(entry) {
+            if index >= declared {
+                // Past what the node index declares: the padding.
+                break;
+            }
             // A device ciphers the HEAD of a table: a table that does not
-            // open on an entry in the clear is a ciphered one. An entry
-            // further down that is not one is a table in the clear that
-            // does not hold.
+            // open on an entry in the clear is a ciphered one. A declared
+            // entry further down that is not one is a table in the clear
+            // that does not hold.
             return Err(if index == 0 {
                 DevicePackIndexIssue::Ciphered
             } else {
@@ -517,6 +535,114 @@ mod tests {
         assert_eq!(
             read_device_pack_index(&written.ni, &written.li[..8], &written.ri, &written.si)
                 .unwrap_err(),
+            DevicePackIndexIssue::Inconsistent
+        );
+    }
+
+    /// `ni` with the picture and sound counts of its header set to these.
+    fn declaring(ni: &[u8], images: u32, audios: u32) -> Vec<u8> {
+        let mut ni = ni.to_vec();
+        ni[16..20].copy_from_slice(&images.to_le_bytes());
+        ni[20..24].copy_from_slice(&audios.to_le_bytes());
+        ni
+    }
+
+    #[test]
+    fn a_stage_may_use_an_entry_its_table_holds_past_the_declared_count() {
+        let written = transcode_pack(&menu_pack()).expect("transcode");
+        // The node index declares one sound and one picture fewer than the
+        // tables list and the stages use — a count a device never reads.
+        let shy = declaring(&written.ni, 2, 5);
+        let index =
+            read_device_pack_index(&shy, &written.li, &written.ri, &written.si).expect("read");
+        assert_eq!(index.images.len(), 3);
+        assert_eq!(index.audios.len(), 6);
+        // The very same graph: laid out again, it gives the files of the
+        // pack with its true counts. The last story still plays the sixth
+        // sound, the second wheel entry still shows the third picture.
+        let pack = index.to_studio_pack(PACK, false);
+        let again = transcode_pack(&pack).expect("transcode again");
+        assert_eq!(again.ni, written.ni);
+        assert_eq!(again.li, written.li);
+        assert_eq!(again.ri, written.ri);
+        assert_eq!(again.si, written.si);
+        assert_eq!(
+            pack.stage_nodes[5].audio.as_deref(),
+            Some("sf/000/BBBB0006")
+        );
+        assert_eq!(
+            pack.stage_nodes[3].image.as_deref(),
+            Some("rf/000/AAAA0003")
+        );
+    }
+
+    #[test]
+    fn the_entries_past_the_declared_count_end_at_the_padding() {
+        let written = transcode_pack(&menu_pack()).expect("transcode");
+        let shy = declaring(&written.ni, 3, 5);
+        // The sixth sound is listed, then the table is padded.
+        let mut si = written.si.clone();
+        si.resize(si.len() + 16, 0);
+        let index = read_device_pack_index(&shy, &written.li, &written.ri, &si).expect("read");
+        assert_eq!(index.audios.len(), 6);
+        // Bytes that are no entry are never read as one, even when entries
+        // follow them: the table ends there.
+        let mut gap = written.si[..5 * 12].to_vec();
+        gap.extend_from_slice(&[0u8; 12]);
+        gap.extend_from_slice(&written.si[5 * 12..]);
+        assert_eq!(
+            read_device_pack_index(&shy, &written.li, &written.ri, &gap).unwrap_err(),
+            DevicePackIndexIssue::Inconsistent,
+            "the stage that plays the sixth sound finds no sixth entry"
+        );
+    }
+
+    #[test]
+    fn a_stage_that_uses_an_entry_its_table_does_not_hold_is_inconsistent() {
+        let written = transcode_pack(&menu_pack()).expect("transcode");
+        let shy = declaring(&written.ni, 3, 5);
+        // Five sounds declared, five listed, a stage that plays a sixth.
+        assert_eq!(
+            read_device_pack_index(&shy, &written.li, &written.ri, &written.si[..5 * 12])
+                .unwrap_err(),
+            DevicePackIndexIssue::Inconsistent
+        );
+        // The same with the table padded where the sixth entry would be.
+        let mut padded = written.si[..5 * 12].to_vec();
+        padded.resize(6 * 12 + 8, 0);
+        assert_eq!(
+            read_device_pack_index(&shy, &written.li, &written.ri, &padded).unwrap_err(),
+            DevicePackIndexIssue::Inconsistent
+        );
+        // A picture, likewise.
+        let two = declaring(&written.ni, 2, 6);
+        assert_eq!(
+            read_device_pack_index(&two, &written.li, &written.ri[..2 * 12], &written.si)
+                .unwrap_err(),
+            DevicePackIndexIssue::Inconsistent
+        );
+        // A count the table cannot hold is still refused: the declared
+        // entries are a floor.
+        let greedy = declaring(&written.ni, 3, 7);
+        assert_eq!(
+            read_device_pack_index(&greedy, &written.li, &written.ri, &written.si).unwrap_err(),
+            DevicePackIndexIssue::Inconsistent
+        );
+    }
+
+    #[test]
+    fn a_table_whose_declared_count_is_zero_is_still_told_ciphered_or_read() {
+        let written = transcode_pack(&menu_pack()).expect("transcode");
+        // Nothing declared at all: the tables are read for what they hold.
+        let silent = declaring(&written.ni, 0, 0);
+        let index =
+            read_device_pack_index(&silent, &written.li, &written.ri, &written.si).expect("read");
+        assert_eq!((index.images.len(), index.audios.len()), (3, 6));
+        // …and tables that hold nothing readable leave the stages without
+        // the assets they use: inconsistent, never a made-up pack.
+        let scrambled: Vec<u8> = written.si.iter().map(|byte| byte ^ 0x5A).collect();
+        assert_eq!(
+            read_device_pack_index(&silent, &written.li, &written.ri, &scrambled).unwrap_err(),
             DevicePackIndexIssue::Inconsistent
         );
     }
