@@ -339,6 +339,9 @@ The UI should favor these labels when they are user-visible:
 | Selected local story is absent from the device | `Nouvelle sur l'appareil` |
 | Selected local story already on the device | `Déjà présente sur l'appareil` |
 | A send would replace the on-device copy | `Déjà présente sur l'appareil — un envoi la remplacerait.` |
+| Selected local story is on the device as it is now | `À jour sur l'appareil` |
+| A send would change nothing | `Déjà à jour sur l'appareil — un envoi n'y changerait rien.` |
+| The way to send it all the same | `Pour la renvoyer quand même, supprime-la d'abord de l'appareil.` |
 | A send would add the story to the device | `Cette histoire serait ajoutée à l'appareil.` |
 | No comparison — no local story selected | `Sélectionne une histoire locale pour comparer avant l'envoi.` |
 | No comparison — more than one story selected | `Sélectionne une seule histoire locale pour la comparer avec l'appareil.` |
@@ -740,11 +743,21 @@ flow's defensive rendering, but only the RSS flow ever emits it.
   Lunii` when one of the selection can be sent; `… à l'appareil` for another
   family) — like `Copier {n} histoires` on the device side, the count is of
   the stories the gesture really sends. Under the bar, when it applies:
-  `{k} déjà sur la Lunii, elles seront remplacées` (singular: `1 déjà sur la
-  Lunii, elle sera remplacée`) and `{m} ne peuvent pas être envoyées`
-  (singular: `1 ne peut pas être envoyée`), joined by ` · `. None sendable:
-  `Envoi indisponible: aucune des histoires sélectionnées ne peut être
-  envoyée`.
+  `{j} déjà à jour sur la Lunii, elles ne seront pas renvoyées` (singular: `1
+  déjà à jour sur la Lunii, elle ne sera pas renvoyée`), `{k} déjà sur la
+  Lunii, elles seront remplacées` (singular: `1 déjà sur la Lunii, elle sera
+  remplacée`) and `{m} ne peuvent pas être envoyées` (singular: `1 ne peut
+  pas être envoyée`), joined by ` · `. None sendable: `Envoi indisponible:
+  aucune des histoires sélectionnées ne peut être envoyée`.
+- A story the device already holds as it is, is not sent again. The reason
+  reads `Envoi inutile: déjà à jour sur la Lunii` (a batch: `Envoi inutile:
+  les histoires sélectionnées sont déjà à jour sur la Lunii`) — `inutile`,
+  never `indisponible`: the device could take it, there is nothing to send. A
+  send Rust settled without a write reads `déjà à jour sur la Lunii` and
+  `Rien à renvoyer : l'appareil a déjà cette histoire telle qu'elle est.`;
+  in a batch its row reads `déjà à jour` and the outcome adds `, {j} déjà à
+  jour`. `à jour` is said of a story unchanged since ITS send to this
+  device, never of a story that merely is on the device (`Déjà présente`).
 - The batch's own copies: `Envoi en cours… {done} / {total}` (the notice and
   the bar), `Arrêter après cette histoire` then `Arrêt après cette histoire…`
   (never `Annuler`: nothing is undone, and the send in flight finishes), the

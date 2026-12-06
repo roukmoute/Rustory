@@ -794,6 +794,52 @@ The local library is never touched: deleting a story from the device is
 independent of any local copy (see
 [ui-states.md#Deleting from the device](./ui-states.md)).
 
+## A story the device already holds is not sent again
+
+The pack engine (`SendArchive`) never writes twice the same story to the same
+device. What tells "the same" is computed and remembered locally:
+
+| Fact | What it is | Where it comes from |
+| --- | --- | --- |
+| Source fingerprint | ONE SHA-256 of what a send is built FROM: a pipeline version, the pack's identity, its transcoded graph (the four index files, the night mode), and for each media the name it takes on the device and the IDENTITY of its source bytes | `application::device::send::source_fingerprint`, BEFORE any media is read or converted — so it costs the same for a 3 GB pack as for a small one. A media of the library is named by its content, so its file name is its identity; a media of a retained archive is identified by the CRC-32 and size the archive's own directory records (no entry is decompressed) |
+| Device key | SHA-256 of the device's metadata marker (`.md`) | `compute_device_key`. The detection identifier hashes `.pi` and changes with every pack added or removed; the metadata marker carries what makes a device itself (its serial and, on a V3, its content key) and no pack rewrites it. Local only: it never crosses the wire and appears in no log |
+| Content manifest | ONE SHA-256 of the paths and sizes of the files a send WROTE under the pack folder | `pack_manifest`, compared without ASCII case (a FAT volume may hand a name back in another case) |
+
+A send that wrote a pack records the three, per story AND device
+(`story_device_sends`, one row per pair, the last send to that device wins;
+it cascades with the story). `story_device_packs` keeps one row per story and
+could not say whether a SECOND device holds the story as it is now.
+
+`send_pack_to_device` then skips the write — `alreadyUpToDate: true`, zero
+device byte — when ALL of this holds, checked at the moment of the send:
+
+1. a send of this story to this device key is remembered, as this pack;
+2. its source fingerprint equals the one computed now;
+3. the device still lists the pack on the wheel and its folder holds exactly
+   the files of the remembered manifest — same paths, same sizes
+   (`DeviceV3PackWriter::holds_pack`: names and sizes only, no file content is
+   read; a link or a special file in the folder is never followed and answers
+   "not held").
+
+Anything else and the send goes ahead: the story changed, the device lost or
+gained a file, the pack was delisted, it is another device, the story was
+sent before sends were remembered, or the local record cannot be read (a
+record that cannot be read is a record that is not there — the send never
+fails, and never skips, on a broken local store).
+
+The device inventory stamps a pack `upToDate` from the first two facts (the
+remembered fingerprint equals the story's fingerprint now) and the presence
+of its payload folder; the library uses the stamp to withhold the send
+before the click (see [ui-states.md](./ui-states.md)). The stamp is a hint
+for the screen; the send's own check is the authority.
+
+`SEND_PIPELINE_VERSION` is part of every fingerprint. It MUST be bumped
+whenever the same source would be written differently (graph transcoding,
+image or audio normalization, pack assembly): every remembered fingerprint
+then differs, and each story is sent once more instead of being wrongly
+skipped. A skipped send logs `DevicePackAlreadyUpToDate` (family and cohort
+tags, elapsed time — no pack identifier).
+
 ## Reordering the wheel order
 
 `ReorderStories` is the seventh operation of the capability matrix: it
