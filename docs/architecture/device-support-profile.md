@@ -101,7 +101,10 @@ ignores filesystem slack (cluster rounding, directory entries), so a pack that
 fits by a hair can still be refused by the device itself, which keeps its own
 `write_rejected` reason. A volume whose free space cannot be read answers
 `None`, meaning UNKNOWN and never "full": both checks stand down rather than
-refuse a send they cannot justify. The V1/V2 round-trip write keeps its
+refuse a send they cannot justify. Neither check runs while the device may
+ALREADY hold the very pack (every file compared so far is the one about to be
+written — see "A story the device already holds is not sent again"): a pack
+that is not written needs no room. The V1/V2 round-trip write keeps its
 reactive terminal (`write_rejected`, whose next gesture already names the
 device's free space): it rewrites a pack the device held before, so the case
 barely arises there.
@@ -797,21 +800,29 @@ independent of any local copy (see
 ## A story the device already holds is not sent again
 
 The pack engine (`SendArchive`) never writes twice the same story to the same
-device. What tells "the same" is computed and remembered locally:
+device. It finds out in one of two ways, the second being the authority of
+last resort: BEFORE a single byte is written, what the device holds is
+compared with what the send is about to write.
+
+### What the library remembers
+
+What tells "the same" is computed and remembered locally:
 
 | Fact | What it is | Where it comes from |
 | --- | --- | --- |
 | Source fingerprint | ONE SHA-256 of what a send is built FROM: a pipeline version, the pack's identity, its transcoded graph (the four index files, the night mode), and for each media the name it takes on the device and the IDENTITY of its source bytes | `application::device::send::source_fingerprint`, BEFORE any media is read or converted — so it costs the same for a 3 GB pack as for a small one. A media of the library is named by its content, so its file name is its identity; a media of a retained archive is identified by the CRC-32 and size the archive's own directory records (no entry is decompressed) |
 | Device key | SHA-256 of the device's metadata marker (`.md`) | `compute_device_key`. The detection identifier hashes `.pi` and changes with every pack added or removed; the metadata marker carries what makes a device itself (its serial and, on a V3, its content key) and no pack rewrites it. Local only: it never crosses the wire and appears in no log |
-| Content manifest | ONE SHA-256 of the paths and sizes of the files a send WROTE under the pack folder | `pack_manifest`, compared without ASCII case (a FAT volume may hand a name back in another case) |
+| Content manifest | ONE SHA-256 of the paths and sizes of the files the pack folder held when the device was last KNOWN to hold the story | `pack_manifest`, compared without ASCII case (a FAT volume may hand a name back in another case) |
 
-A send that wrote a pack records the three, per story AND device
-(`story_device_sends`, one row per pair, the last send to that device wins;
-it cascades with the story). `story_device_packs` keeps one row per story and
-could not say whether a SECOND device holds the story as it is now.
+A send records the three, per story AND device (`story_device_sends`, one row
+per pair, the last send to that device wins; it cascades with the story),
+whenever it leaves the device KNOWN to hold the story: it wrote the pack, or
+it found it there (see below). `story_device_packs` keeps one row per story
+and could not say whether a SECOND device holds the story as it is now.
 
-`send_pack_to_device` then skips the write — `alreadyUpToDate: true`, zero
-device byte — when ALL of this holds, checked at the moment of the send:
+`send_pack_to_device` settles at once — `alreadyUpToDate: true`, nothing
+read, converted or written — when ALL of this holds, checked at the moment of
+the send:
 
 1. a send of this story to this device key is remembered, as this pack;
 2. its source fingerprint equals the one computed now;
@@ -823,30 +834,88 @@ device byte — when ALL of this holds, checked at the moment of the send:
    macOS `._<name>` and `.DS_Store`, Windows `Thumbs.db` and `desktop.ini` —
    are not counted: the device ignores them).
 
-Anything else and the send goes ahead: the story changed, the device lost or
-gained a file, the pack was delisted, it is another device, the story was
-sent before sends were remembered, or the local record cannot be read (a
-record that cannot be read is a record that is not there — the send never
-fails, and never skips, on a broken local store).
+### What the device holds
 
-The device inventory stamps a pack `upToDate` on the SAME three facts
+When the library remembers nothing that settles it — the story went to the
+device before sends were remembered or from another computer, it changed, the
+folder is no longer the remembered one, or the local record cannot be read (a
+record that cannot be read is a record that is not there: the send never
+fails, and never skips, on a broken local store) — the pack is prepared as
+for any send, and the device is compared with it, cheapest proof first
+(`application::device::device_copy::DeviceCopy`):
+
+| Step | What is compared | What it costs |
+| --- | --- | --- |
+| 1. Before any media is read | The pack is listed on the wheel. The files that need no media — `ni`, `bt`, `li`, `ri`, `si` — are BYTE FOR BYTE the ones about to be written. The night-mode marker `nm` is there exactly when the pack has one. A file is there for every media | One listing of the pack folder and five small reads. Those files say everything of a pack but the bytes of its media: its graph, the device it is ciphered for (`bt`, and the ciphering of `li` / `ri` / `si`), the name of each media |
+| 2. As each media reaches its device format | The device's file of that name has the same SIZE | Nothing: the listing of step 1 told the sizes |
+| 3. Once every media is ready and none differed | Each media, read back from the device, BYTE FOR BYTE (`DeviceV3PackWriter::pack_file_holds`) | One read of the pack from the device — the only step that costs one, run only for a pack that passed the two others |
+
+The first difference settles it: the pack is written exactly as it always
+was, and nothing more is read from the device. Without one, NOTHING is
+written, the outcome is `alreadyUpToDate: true`, and the send is recorded —
+with the manifest of the folder as it stands — so the next send of that
+story to that device settles at once.
+
+Rules of that comparison:
+
+- The media are read back WHOLE. Names and sizes alone would not do: a media
+  edited in its middle keeps its name (a hand-named archive, a device pack
+  imported as it was) and may keep its size, and the device would then be
+  called up to date for good while it plays the old one. Reading a pack back
+  costs less than writing it — the same bus, without the flash write — and
+  it is paid once per story and device.
+- A file the pack does not name is IGNORED, as the device ignores it: it
+  never makes a pack "another pack", and rewriting everything to drop it
+  would be the very waste this avoids. The one exception is `nm`, which the
+  device does read: a pack without a night mode must find nothing under
+  that name, file or folder.
+- A pack the device may already hold needs no room there: the free-space
+  checks of the send ("Room on the device, checked before any byte" above)
+  only apply from the first file known to differ — and then to everything
+  normalized so far, since all of it will be written. A device full to the
+  last byte is therefore still told to hold a story it holds.
+- Nothing is skipped on the strength of this comparison without the
+  preparation: converting a media is what tells its device bytes. A story
+  whose sounds are transcoded is therefore transcoded once to be recognized,
+  and settles at once from then on.
+- A source file that a picture AND a sound both name is one asset: it is
+  normalized once, as the picture it is met as first, and both files of the
+  pack carry those bytes — what the whole-pack assembly always gave.
+- The device volume is untrusted input: a folder that is no plain tree of
+  regular files, that holds more files (65 536), more folders (1 024) or
+  more levels (8) than any pack, is "nothing provably there".
+
+### The stamp of the inventory
+
+The device inventory stamps a pack `upToDate` on the three remembered facts
 (`application::device::send_record::packs_held_as_sent`): the library uses
 the stamp to withhold the send before the click (see
 [ui-states.md](./ui-states.md)), so the stamp must never say more than the
 send would. A pack the device lost a file of, whose file changed size, that
 gained a file or that another tool rewrote is NOT stamped: the story is
-offered for sending, and the send puts it back. The stamp costs one
-directory walk per pack sent from this library and unchanged since (names
-and sizes only), run after the library read and off the async runtime; a
-walk that cannot run stamps nothing. The send's own check stays the
-authority at the moment of the write.
+offered for sending, and the send — which looks at the device — puts it back
+or finds it whole. A story nothing is remembered of is not stamped either:
+no cheap look at the device proves the bytes of its media, so the proof is
+left to its send. The stamp costs one directory walk per pack sent from this
+library and unchanged since (names and sizes only), run after the library
+read and off the async runtime; a walk that cannot run stamps nothing.
+
+### Pipeline version and diagnostics
 
 `SEND_PIPELINE_VERSION` is part of every fingerprint. It MUST be bumped
 whenever the same source would be written differently (graph transcoding,
 image or audio normalization, pack assembly): every remembered fingerprint
-then differs, and each story is sent once more instead of being wrongly
-skipped. A skipped send logs `DevicePackAlreadyUpToDate` (family and cohort
-tags, elapsed time — no pack identifier).
+then differs, each story is prepared once more, and the comparison with the
+device decides, byte for byte — a pack the new pipeline writes differently
+is rewritten, one it writes the same is recognized.
+
+A send settled without a write logs `DevicePackAlreadyUpToDate` with its
+`proof` — `remembered_send` or `device_files`. A send that wrote logs
+`DevicePackSent` with `device_copy`, what the device held of the pack before
+the write: `absent`, `other_index` (another graph, another device's
+ciphering, other media names) or `other_media` (the same index files, a
+media missing or different). Tags, counts and elapsed time only — no pack
+identifier.
 
 ## Reordering the wheel order
 

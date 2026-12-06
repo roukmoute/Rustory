@@ -339,7 +339,7 @@ The UI should favor these labels when they are user-visible:
 | Pre-send comparison is in flight | `Comparaison en cours…` |
 | Selected local story is absent from the device | `Nouvelle sur l'appareil` |
 | Selected local story already on the device | `Déjà présente sur l'appareil` |
-| A send would replace the on-device copy | `Déjà présente sur l'appareil — un envoi la remplacerait.` |
+| A send would replace the on-device copy only if it differs | `Déjà présente sur l'appareil — un envoi ne la remplacerait que si elle est différente.` |
 | Selected local story is on the device as it is now | `À jour sur l'appareil` |
 | A send would change nothing | `Déjà à jour sur l'appareil — un envoi n'y changerait rien.` |
 | The way to send it all the same | `Pour la renvoyer quand même, supprime-la d'abord de l'appareil.` |
@@ -746,9 +746,14 @@ flow's defensive rendering, but only the RSS flow ever emits it.
   the stories the gesture really sends. Under the bar, when it applies:
   `{j} déjà à jour sur la Lunii, elles ne seront pas renvoyées` (singular: `1
   déjà à jour sur la Lunii, elle ne sera pas renvoyée`), `{k} déjà sur la
-  Lunii, elles seront remplacées` (singular: `1 déjà sur la Lunii, elle sera
-  remplacée`) and `{m} ne peuvent pas être envoyées` (singular: `1 ne peut
-  pas être envoyée`), joined by ` · `. None sendable: `Envoi indisponible:
+  Lunii, elles ne seront remplacées que si elles sont différentes` (singular:
+  `1 déjà sur la Lunii, elle ne sera remplacée que si elle est différente`)
+  and `{m} ne peuvent pas être envoyées` (singular: `1 ne peut
+  pas être envoyée`), joined by ` · `. ONE selected story already on the
+  device, and not known to be up to date, reads under the bar `Déjà sur la
+  Lunii : elle ne sera remplacée que si elle est différente` (`Déjà sur
+  l'appareil : …` for another family) — `remplacée` is never promised
+  without its condition. None sendable: `Envoi indisponible:
   aucune des histoires sélectionnées ne peut être envoyée`.
 - A story the device already holds as it is, is not sent again. The reason
   reads `Envoi inutile: déjà à jour sur la Lunii` (a batch: `Envoi inutile:
@@ -757,13 +762,26 @@ flow's defensive rendering, but only the RSS flow ever emits it.
   send Rust settled without a write reads `déjà à jour sur la Lunii` and
   `Rien à renvoyer : l'appareil a déjà cette histoire telle qu'elle est.`;
   in a batch its row reads `déjà à jour` and the outcome adds `, {j} déjà à
-  jour`. `à jour` is said of a story unchanged since ITS send to this
-  device, never of a story that merely is on the device (`Déjà présente`).
+  jour`. `à jour` is said of a story the device holds AS IT IS NOW — a
+  send to this device the library remembers, or the device's own files
+  found to be the ones a send would write — never of a story that merely is
+  on the device (`Déjà présente`).
+- A running send names what it does: `Préparation de l'envoi…` while the
+  pack is read and converted, `Comparaison avec la Lunii…` (`… avec
+  l'appareil…` for another family) while the device is read back and
+  compared — nothing is written in either — and `Envoi en cours…` only once
+  the device is written to. In a batch the story in progress reads `<Titre> :
+  préparation N %`, `<Titre> : comparaison N %`, then `<Titre> : envoi N %`.
+  `Envoi en cours` is never said of a story that ends `déjà à jour`.
+  `Comparaison` is the reading back of the device; `Vérification de
+  l'appareil…` stays the preflight of the other transfer.
 - The batch's own copies: `Envoi en cours… {done} / {total}` (the notice and
   the bar), `Arrêter après cette histoire` then `Arrêt après cette histoire…`
   (never `Annuler`: nothing is undone, and the send in flight finishes), the
-  outcome `{n} envoyées sur la Lunii` followed by `, {m} en échec` and
-  `, {k} non envoyées` when they apply, the row chips `envoyée` / `échec` /
+  outcome `{n} envoyées sur la Lunii` followed by `, {j} déjà à jour`,
+  `, {m} en échec` and `, {k} non envoyées` when they apply — or, when
+  nothing had to be sent, `{j} déjà à jour sur la Lunii` first (never a
+  `0 envoyée` that reads like a failure) — the row chips `envoyée` / `échec` /
   `non envoyée`, and the stop reason `L'appareil n'est plus celui sur lequel
   l'envoi a commencé. Rebranche la Lunii puis relance l'envoi des histoires
   restantes.` A refused story keeps the words Rust gave its refusal.
