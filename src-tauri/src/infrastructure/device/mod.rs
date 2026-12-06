@@ -52,14 +52,18 @@ pub use deleter::{DeleteFailure, DeleteOutcome, DevicePackDeleter, SystemDeviceP
 pub use library_reader::{DeviceLibraryReader, SystemDeviceLibraryReader};
 pub use pack_assembly::{assemble_v3_pack, AssembleError, AssembledFile};
 pub use pack_reader::{AcquiredPack, DevicePackReader, SystemDevicePackReader};
-pub use parser::{compute_device_identifier, parse_metadata_version, MetadataParseError};
+pub use parser::{
+    compute_device_identifier, compute_device_key, parse_metadata_version, MetadataParseError,
+};
 pub use reorderer::{
     DevicePackReorderer, ReorderFailure, ReorderOutcome, SystemDevicePackReorderer,
 };
 pub use rss_source::{HttpRssFeedSource, RssFeedSource, MAX_RSS_RESPONSE_BYTES};
 pub use scanner::{CandidateFacts, DeviceCandidate, DeviceScanReport, DeviceScanner};
 pub use system::{SystemDeviceScanner, EXTRA_MOUNT_ROOTS_ENV, SYSTEM_SCANNER_DEFAULT};
-pub use v3_pack_writer::{volume_free_space, DeviceV3PackWriter, SystemDeviceV3PackWriter};
+pub use v3_pack_writer::{
+    pack_manifest, volume_free_space, DeviceV3PackWriter, SystemDeviceV3PackWriter,
+};
 pub use writer::{
     sweep_device_transfer_staging, DevicePackWriter, SystemDevicePackWriter, WriteFailure,
     WriteProgress,

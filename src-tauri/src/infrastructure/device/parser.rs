@@ -55,9 +55,47 @@ pub fn compute_device_identifier(pi_payload: &[u8], volume_serial: Option<&str>)
     hex[..32].to_string()
 }
 
+/// A STABLE key for a Lunii, derived from its metadata marker (`.md`): the
+/// full SHA-256, lowercase hex.
+///
+/// [`compute_device_identifier`] hashes `.pi` and therefore changes with
+/// every pack added to or removed from the device — right for "is this the
+/// device I just looked at", useless for "is this the device I sent that
+/// story to last week". The metadata marker carries what makes a device
+/// itself (its serial and, on a V3, its content key) and no pack ever
+/// rewrites it. Like the identifier it is opaque and stays local: it names a
+/// device in the library's own records, never on the wire or in a log.
+pub fn compute_device_key(metadata_payload: &[u8]) -> String {
+    Sha256::digest(metadata_payload)
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, b| {
+            acc.push_str(&format!("{b:02x}"));
+            acc
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_key_is_the_full_sha256_of_the_metadata_marker() {
+        // SHA-256("abc"), the FIPS 180-2 test vector.
+        assert_eq!(
+            compute_device_key(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn device_key_tells_two_devices_apart_and_ignores_the_pack_index() {
+        let first = compute_device_key(&[7, 1, 2, 3]);
+        let second = compute_device_key(&[7, 1, 2, 4]);
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+        // Same marker, whatever the device lists: the same key.
+        assert_eq!(first, compute_device_key(&[7, 1, 2, 3]));
+    }
 
     #[test]
     fn parse_metadata_version_returns_empty_when_payload_is_empty() {

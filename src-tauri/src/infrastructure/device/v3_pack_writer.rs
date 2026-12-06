@@ -22,9 +22,10 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
-use crate::domain::device::{LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER};
+use crate::domain::device::{parse_pack_index, LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER};
 use crate::domain::transfer::{
     append_pack_uuid, pack_uuid_bytes, short_id_from_pack_uuid, TransferFailureCause,
 };
@@ -59,6 +60,90 @@ pub trait DeviceV3PackWriter: Send + Sync + 'static {
         let _ = mount_path;
         None
     }
+
+    /// Whether the device still holds the pack `pack_uuid` as a past write
+    /// left it: listed on the wheel, and its content folder holding the very
+    /// files — same paths, same sizes — that `manifest` sums up (see
+    /// [`pack_manifest`]). Names and sizes only: no file content is read, so
+    /// the answer costs a directory walk, never a copy.
+    ///
+    /// The default answers `false` — "not provably there" — so a writer that
+    /// cannot look never lets a send be skipped.
+    fn holds_pack(&self, mount_path: &Path, pack_uuid: &str, manifest: &str) -> bool {
+        let _ = (mount_path, pack_uuid, manifest);
+        false
+    }
+}
+
+/// The files of a pack, summed up in ONE SHA-256 (lowercase hex): each
+/// file's path relative to the pack folder and its size, in path order.
+/// What a send writes and what a device holds are compared through it.
+///
+/// Paths are compared with `/` separators and without ASCII case: a FAT
+/// volume may hand a name back in another case than it was written in.
+pub fn pack_manifest<'a>(files: impl IntoIterator<Item = (&'a str, u64)>) -> String {
+    let mut entries: Vec<(String, u64)> = files
+        .into_iter()
+        .map(|(path, len)| (path.replace('\\', "/").to_ascii_lowercase(), len))
+        .collect();
+    entries.sort();
+    let mut hasher = Sha256::new();
+    for (path, len) in &entries {
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(len.to_le_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, b| {
+            acc.push_str(&format!("{b:02x}"));
+            acc
+        })
+}
+
+/// More files than any pack holds: past it a folder is not walked further.
+const MAX_PACK_FILES: usize = 65_536;
+/// Deeper than any pack goes (`rf/000/<name>` is three levels).
+const MAX_PACK_DEPTH: usize = 8;
+
+/// Every regular file under `root`, as (path relative to `root` with `/`
+/// separators, size). `None` when `root` is not a plain directory tree of
+/// regular files within the bounds — a symlink or a special file is never
+/// followed, and a folder that cannot be read is not "empty".
+fn list_pack_files(root: &Path) -> Option<Vec<(String, u64)>> {
+    let mut files = Vec::new();
+    let mut pending: Vec<(std::path::PathBuf, String, usize)> =
+        vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((dir, prefix, depth)) = pending.pop() {
+        if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+            return None;
+        }
+        for entry in fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            if meta.is_dir() {
+                if depth + 1 > MAX_PACK_DEPTH {
+                    return None;
+                }
+                pending.push((entry.path(), rel, depth + 1));
+            } else if meta.is_file() {
+                if files.len() >= MAX_PACK_FILES {
+                    return None;
+                }
+                files.push((rel, meta.len()));
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(files)
 }
 
 /// Free bytes of the volume holding `path`: the enumerated mount point that
@@ -83,6 +168,35 @@ pub struct SystemDeviceV3PackWriter;
 impl DeviceV3PackWriter for SystemDeviceV3PackWriter {
     fn free_space(&self, mount_path: &Path) -> Option<u64> {
         volume_free_space(mount_path)
+    }
+
+    fn holds_pack(&self, mount_path: &Path, pack_uuid: &str, manifest: &str) -> bool {
+        let (Some(uuid_bytes), Some(short_id)) = (
+            pack_uuid_bytes(pack_uuid),
+            short_id_from_pack_uuid(pack_uuid),
+        ) else {
+            return false;
+        };
+        // Listed on the wheel: a pack the index no longer names is gone for
+        // the device, whatever its folder still holds.
+        let Ok(index) = read_pi(&mount_path.join(LUNII_DEVICE_ID_MARKER)) else {
+            return false;
+        };
+        if !parse_pack_index(&index)
+            .uuids
+            .iter()
+            .any(|listed| listed == &uuid_bytes)
+        {
+            return false;
+        }
+        // Its folder holds the very files that were written.
+        let root = mount_path.join(LUNII_CONTENT_DIR).join(short_id);
+        match list_pack_files(&root) {
+            Some(files) => {
+                pack_manifest(files.iter().map(|(path, len)| (path.as_str(), *len))) == manifest
+            }
+            None => false,
+        }
     }
 
     fn write_pack(
@@ -198,6 +312,159 @@ mod tests {
     }
 
     fn noop_progress(_: WriteProgress) {}
+
+    /// The manifest of `files` as a send remembers it.
+    fn manifest_of(files: &[AssembledFile]) -> String {
+        pack_manifest(
+            files
+                .iter()
+                .map(|file| (file.rel_path.as_str(), file.bytes.len() as u64)),
+        )
+    }
+
+    /// A volume holding the pack `UUID` as `files()` wrote it.
+    fn written_volume() -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(LUNII_DEVICE_ID_MARKER), []).unwrap();
+        SystemDeviceV3PackWriter
+            .write_pack(dir.path(), UUID, &files(), &noop_progress)
+            .expect("write");
+        dir
+    }
+
+    #[test]
+    fn pack_manifest_is_one_sha256_of_paths_and_sizes_whatever_the_order() {
+        let manifest = pack_manifest([("ni", 3), ("rf/000/AAAA1234", 10)]);
+        assert_eq!(manifest.len(), 64);
+        assert!(manifest
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        // The order the files are listed in changes nothing.
+        assert_eq!(
+            manifest,
+            pack_manifest([("rf/000/AAAA1234", 10), ("ni", 3)])
+        );
+        // A FAT volume may hand a name back in another case, and Windows a
+        // path with its own separator.
+        assert_eq!(
+            manifest,
+            pack_manifest([("NI", 3), ("RF\\000\\aaaa1234", 10)])
+        );
+    }
+
+    #[test]
+    fn pack_manifest_changes_with_a_size_a_name_or_the_set_of_files() {
+        let manifest = pack_manifest([("ni", 3), ("rf/000/AAAA1234", 10)]);
+        assert_ne!(
+            manifest,
+            pack_manifest([("ni", 4), ("rf/000/AAAA1234", 10)])
+        );
+        assert_ne!(
+            manifest,
+            pack_manifest([("ni", 3), ("rf/000/AAAA1235", 10)])
+        );
+        assert_ne!(manifest, pack_manifest([("ni", 3)]));
+        assert_ne!(
+            manifest,
+            pack_manifest([("ni", 3), ("rf/000/AAAA1234", 10), ("nm", 0)])
+        );
+        // Two files are never read as one: (`a`, `b…`) is not (`ab`, `…`).
+        assert_ne!(
+            pack_manifest([("a", 1), ("b", 1)]),
+            pack_manifest([("ab", 1)])
+        );
+    }
+
+    #[test]
+    fn holds_a_pack_exactly_as_it_was_written() {
+        let dir = written_volume();
+        assert!(SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest_of(&files())));
+    }
+
+    #[test]
+    fn does_not_hold_a_pack_whose_files_are_not_the_ones_that_were_written() {
+        let manifest = manifest_of(&files());
+        let content = |dir: &Path| dir.join(LUNII_CONTENT_DIR).join(SHORT);
+
+        // A file is missing.
+        let dir = written_volume();
+        fs::remove_file(content(dir.path()).join("rf/000/AAAA1234")).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest));
+
+        // A file was cut short.
+        let dir = written_volume();
+        fs::write(content(dir.path()).join("rf/000/AAAA1234"), [9; 4]).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest));
+
+        // A file was added.
+        let dir = written_volume();
+        fs::write(content(dir.path()).join("nm"), []).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest));
+
+        // The whole folder is gone, the index still names the pack.
+        let dir = written_volume();
+        fs::remove_dir_all(content(dir.path())).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest));
+
+        // Another send's manifest.
+        let dir = written_volume();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(
+            dir.path(),
+            UUID,
+            &pack_manifest([("ni", 3)])
+        ));
+    }
+
+    #[test]
+    fn does_not_hold_a_pack_the_index_no_longer_lists() {
+        // The files are all there, but the wheel no longer names the pack:
+        // for the device, the story is gone.
+        let dir = written_volume();
+        fs::write(dir.path().join(LUNII_DEVICE_ID_MARKER), []).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest_of(&files())));
+
+        // No index at all, or a pack identifier that is not one.
+        let dir = written_volume();
+        fs::remove_file(dir.path().join(LUNII_DEVICE_ID_MARKER)).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest_of(&files())));
+        let dir = written_volume();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(
+            dir.path(),
+            "not-a-uuid",
+            &manifest_of(&files())
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_follows_a_link_inside_a_pack_folder() {
+        // A link where a file was written: the folder is not the plain tree
+        // a send leaves, whatever the link points at.
+        let dir = written_volume();
+        let content = dir.path().join(LUNII_CONTENT_DIR).join(SHORT);
+        let outside = dir.path().join("elsewhere");
+        fs::write(&outside, [9; 10]).unwrap();
+        fs::remove_file(content.join("rf/000/AAAA1234")).unwrap();
+        std::os::unix::fs::symlink(&outside, content.join("rf/000/AAAA1234")).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(dir.path(), UUID, &manifest_of(&files())));
+    }
+
+    #[test]
+    fn a_writer_that_cannot_look_never_claims_to_hold_a_pack() {
+        struct Blind;
+        impl DeviceV3PackWriter for Blind {
+            fn write_pack(
+                &self,
+                _mount: &Path,
+                _pack_uuid: &str,
+                _files: &[AssembledFile],
+                _progress: &dyn Fn(WriteProgress),
+            ) -> Result<(), TransferFailureCause> {
+                Ok(())
+            }
+        }
+        assert!(!Blind.holds_pack(Path::new("/nowhere"), UUID, "m"));
+    }
 
     #[test]
     fn writes_the_files_and_indexes_the_uuid() {
