@@ -1110,7 +1110,7 @@ describe("<LuniiDecisionPanel />", () => {
     expect(region).toHaveTextContent(
       "Pour la renvoyer quand même, supprime-la d'abord de l'appareil.",
     );
-    expect(region).not.toHaveTextContent(/un envoi la remplacerait/i);
+    expect(region).not.toHaveTextContent(/remplacerait/i);
     expect(region).toHaveTextContent(
       /1 autre histoire de l'appareil restera inchangée/i,
     );
@@ -1128,7 +1128,11 @@ describe("<LuniiDecisionPanel />", () => {
       name: /comparaison avant envoi/i,
     });
     expect(region).toHaveTextContent(/déjà présente sur l'appareil/i);
-    expect(region).toHaveTextContent(/un envoi la remplacerait/i);
+    // Never an unconditional replacement: a send compares the story with
+    // the device's, and writes only when they differ.
+    expect(region).toHaveTextContent(
+      "Déjà présente sur l'appareil — un envoi ne la remplacerait que si elle est différente.",
+    );
     expect(region).toHaveTextContent(
       /1 autre histoire de l'appareil restera inchangée/i,
     );

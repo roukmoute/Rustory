@@ -579,7 +579,7 @@ function renderComparison(
             {view.upToDate
               ? "Déjà à jour sur l'appareil — un envoi n'y changerait rien."
               : view.onDevice
-                ? "Déjà présente sur l'appareil — un envoi la remplacerait."
+                ? "Déjà présente sur l'appareil — un envoi ne la remplacerait que si elle est différente."
                 : "Cette histoire serait ajoutée à l'appareil."}
           </p>
           {view.upToDate ? (

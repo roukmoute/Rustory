@@ -5381,6 +5381,13 @@ describe("<LibraryRoute />", () => {
     await user.click(
       await screen.findByRole("button", { name: "Le soleil, Sur la Lunii" }),
     );
+    // Under the bar, before any click: the send of a story already on the
+    // device is no blind rewrite.
+    expect(
+      await screen.findByText(
+        "Déjà sur la Lunii : elle ne sera remplacée que si elle est différente",
+      ),
+    ).toBeInTheDocument();
     const panel = openDetails();
     const send = within(panel).getByRole("button", {
       name: /envoyer vers la lunii/i,
@@ -5390,6 +5397,10 @@ describe("<LibraryRoute />", () => {
     );
     await user.click(send);
     await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(1));
+    // The note is about a send to come: it leaves once the send runs.
+    expect(
+      screen.queryByText(/elle ne sera remplacée que si elle est différente/),
+    ).not.toBeInTheDocument();
 
     // Before the first tick, and while Rust prepares the pack and compares
     // it with what the device holds: a preparation, never a send.
@@ -5440,6 +5451,69 @@ describe("<LibraryRoute />", () => {
     expect(within(panel).queryByRole("progressbar")).not.toBeInTheDocument();
   });
 
+  it("says nothing of a replacement while another story is being sent", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "s1", title: "Le soleil", sendable: true },
+        { id: "s2", title: "La lune", sendable: true },
+      ],
+    });
+    const sendableV3 = {
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    };
+    mockDevice.mockResolvedValue(sendableV3);
+    // Both stories are on the device, and nothing vouches for either.
+    mockDeviceLibrary.mockResolvedValue({
+      ...readableTwo,
+      stories: [
+        { ...readableTwo.stories[0], alreadyImported: true, localStoryId: "s1" },
+        { ...readableTwo.stories[1], alreadyImported: true, localStoryId: "s2" },
+      ],
+    });
+    mockStoryValidation.mockResolvedValue(presumedTransferableValidation);
+    mockSendPack.mockImplementation(() => new Promise(() => {}));
+    renderLibrary();
+
+    const note =
+      "Déjà sur la Lunii : elle ne sera remplacée que si elle est différente";
+    await user.click(
+      await screen.findByRole("button", { name: "Le soleil, Sur la Lunii" }),
+    );
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    expect(await within(bar).findByText(note)).toBeInTheDocument();
+    const send = within(bar).getByRole("button", { name: "Ajouter à la Lunii" });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(1));
+
+    // The transfer details opened with the gesture; closed, the send keeps
+    // running. The OTHER story is selected meanwhile: its send is held back
+    // by the one in flight, and the bar says that — not what a send that
+    // cannot be started would do.
+    await user.click(
+      await screen.findByRole("button", { name: "Fermer les détails" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "La lune, Sur la Lunii" }),
+    );
+    await waitFor(() =>
+      expect(
+        within(bar).getByRole("button", { name: "Ajouter à la Lunii" }),
+      ).toHaveAccessibleDescription("Opération en cours…"),
+    );
+    expect(within(bar).queryByText(note)).not.toBeInTheDocument();
+  });
+
   it("says a send is in progress from the moment Rust writes to the device", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({
@@ -5467,6 +5541,9 @@ describe("<LibraryRoute />", () => {
     await waitFor(() =>
       expect(send).not.toHaveAttribute("aria-disabled", "true"),
     );
+    // A story the device does not hold is simply added: nothing to say of a
+    // replacement.
+    expect(screen.queryByText(/sera remplacée/)).not.toBeInTheDocument();
     await user.click(send);
     await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(1));
 
@@ -6266,6 +6343,8 @@ describe("<LibraryRoute />", () => {
       ),
     );
     expect(send).toHaveAttribute("aria-disabled", "true");
+    // Nothing is said of a replacement: no send is on offer.
+    expect(within(bar).queryByText(/remplacée/)).not.toBeInTheDocument();
     await user.click(send);
     expect(mockSendPack).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -6284,7 +6363,7 @@ describe("<LibraryRoute />", () => {
     expect(comparison).toHaveTextContent(
       "Pour la renvoyer quand même, supprime-la d'abord de l'appareil.",
     );
-    expect(comparison).not.toHaveTextContent(/un envoi la remplacerait/i);
+    expect(comparison).not.toHaveTextContent(/remplacerait/i);
     expect(
       within(panel).getByRole("button", { name: /envoyer vers la lunii/i }),
     ).toHaveAttribute("aria-disabled", "true");
@@ -6339,7 +6418,7 @@ describe("<LibraryRoute />", () => {
       ),
     ).toBeInTheDocument();
     expect(
-      within(bar).queryByText(/elle sera remplacée/),
+      within(bar).queryByText(/remplacée/),
     ).not.toBeInTheDocument();
 
     await user.click(batch);
@@ -6484,7 +6563,7 @@ describe("<LibraryRoute />", () => {
     });
     expect(
       await within(bar).findByText(
-        "1 déjà sur la Lunii, elle sera remplacée",
+        "1 déjà sur la Lunii, elle ne sera remplacée que si elle est différente",
       ),
     ).toBeInTheDocument();
     expect(mockSendPack).not.toHaveBeenCalled();
@@ -7181,7 +7260,9 @@ describe("<LibraryRoute />", () => {
     await waitFor(() =>
       expect(comparison).toHaveTextContent(/déjà présente sur l'appareil/i),
     );
-    expect(comparison).toHaveTextContent(/un envoi la remplacerait/i);
+    expect(comparison).toHaveTextContent(
+      /un envoi ne la remplacerait que si elle est différente/i,
+    );
     expect(comparison).toHaveTextContent(
       /1 autre histoire.*restera inchangée/i,
     );
@@ -7268,7 +7349,7 @@ describe("<LibraryRoute />", () => {
     // The send report and the comparison now agree.
     await waitFor(() =>
       expect(comparison).toHaveTextContent(
-        /déjà présente sur l'appareil — un envoi la remplacerait/i,
+        /déjà présente sur l'appareil — un envoi ne la remplacerait que si elle est différente/i,
       ),
     );
     expect(comparison).not.toHaveTextContent(/serait ajoutée/i);

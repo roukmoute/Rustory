@@ -2341,6 +2341,16 @@ export function LibraryRoute(): React.JSX.Element {
                       bulkSendGate.upToDate,
                       deviceFamily,
                     )
+                  ) : activeSection !== "device" &&
+                    bulkSendGate === null &&
+                    !deviceMutationInFlight &&
+                    transferView.kind === "ready" &&
+                    singleSelectedStoryId !== null &&
+                    onDeviceStoryIds.has(singleSelectedStoryId) ? (
+                    // ONE story, already on the device, that nothing vouches
+                    // for: its send is offered, and the bar says what it
+                    // will do — compare, and write only what differs.
+                    <p>{sendReplaceNote(deviceFamily)}</p>
                   ) : activeSection === "device" &&
                   multipleDeviceSelection &&
                   canImportDeviceStory && (
@@ -2968,6 +2978,15 @@ export function sendNeedlessReason(
   return `Envoi inutile: déjà à jour ${family === "flam" ? "sur l'appareil" : "sur la Lunii"}`;
 }
 
+/** What the send of ONE story the device already holds — and that nothing
+ *  vouches for — will do, said under the bar before the click: the story is
+ *  compared with the device's, and written only when they differ. */
+export function sendReplaceNote(
+  family: SupportedFamilyDto | null | undefined,
+): string {
+  return `Déjà ${family === "flam" ? "sur l'appareil" : "sur la Lunii"} : elle ne sera remplacée que si elle est différente`;
+}
+
 /** Stamp the comparison of the selected story with Rust's `upToDate`: the
  *  panel then says a send would change nothing, instead of announcing a
  *  replacement that would write the same pack. */
@@ -3161,10 +3180,11 @@ export function bulkSendLabel(
 }
 
 /** What the batch will NOT do as asked, said before the click: the selected
- *  stories the device already holds as they are, which are not sent again;
- *  the ones on the device that changed since, which a send replaces (no
- *  confirmation modal — the bar says it instead); and the ones it cannot
- *  send. `null` when there is nothing to say. */
+ *  stories the device is KNOWN to hold as they are, which are not sent
+ *  again; the ones on the device nothing vouches for, which a send compares
+ *  with the device and replaces only when they differ (no confirmation
+ *  modal — the bar says it instead); and the ones it cannot send. `null`
+ *  when there is nothing to say. */
 function bulkSendNote(
   leftOut: number,
   alreadyOnDevice: number,
@@ -3180,7 +3200,7 @@ function bulkSendNote(
   }
   if (alreadyOnDevice > 0) {
     parts.push(
-      `${alreadyOnDevice} déjà ${where}, ${alreadyOnDevice > 1 ? "elles seront remplacées" : "elle sera remplacée"}`,
+      `${alreadyOnDevice} déjà ${where}, ${alreadyOnDevice > 1 ? "elles ne seront remplacées que si elles sont différentes" : "elle ne sera remplacée que si elle est différente"}`,
     );
   }
   if (leftOut > 0) {
