@@ -948,7 +948,7 @@ function formatNoComparisonHint(
     case "no-selection":
       return "Sélectionne une histoire locale pour comparer avant l'envoi.";
     case "multi-selection":
-      return "Sélectionne une seule histoire locale pour comparer (le transfert multiple n'est pas encore disponible).";
+      return "Sélectionne une seule histoire locale pour la comparer avec l'appareil.";
     case "no-device":
       // Family-correct: a Lunii panel keeps the historical wording
       // VERBATIM, any other family reads the device-generic one.

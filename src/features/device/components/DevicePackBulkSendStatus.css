@@ -1,0 +1,53 @@
+/* The send of several selected stories, in the transfer details: one bar
+ * for the batch, then one row per story. */
+.device-bulk-send {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.device-bulk-send__current,
+.device-bulk-send__note {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.device-bulk-send__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  align-self: stretch;
+  max-height: 20rem;
+  overflow-y: auto;
+}
+
+.device-bulk-send__item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.device-bulk-send__item-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.device-bulk-send__item-title {
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.device-bulk-send__item-reason {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}

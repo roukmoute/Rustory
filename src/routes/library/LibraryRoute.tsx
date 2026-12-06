@@ -10,13 +10,16 @@ import {
 import { Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 
 import {
+  type BulkSendStory,
   DeviceBulkImportPanel,
+  DevicePackBulkSendStatusPanel,
   type DeviceStorySelectionMode,
   DeviceStoryInspector,
   type DevicePackSendStatus,
   useConnectedLunii,
   useDeviceBulkImport,
   useDeviceLibrary,
+  useDevicePackBulkSend,
   useDevicePackSend,
   useDeviceStoryDelete,
   useDeviceStoryImport,
@@ -64,6 +67,7 @@ import { useStoryImport } from "../../features/import-export/hooks/use-story-imp
 import { useStructuredCreation } from "../../features/import-export/hooks/use-structured-creation";
 import type { StoryPreparationBadge } from "../../features/library/components/StoryCard";
 import { StoryCollection } from "../../features/library/components/StoryCollection";
+import { applyLibraryFilters } from "../../features/library/hooks/use-library-collection";
 import { UpdateAvailabilitySignal } from "../../features/settings/components/UpdateAvailabilitySignal";
 import {
   invalidateLibraryOverviewCache,
@@ -674,6 +678,38 @@ export function LibraryRoute(): React.JSX.Element {
       transferPreview.refreshAfterDeviceWrite();
     },
   });
+  // SEVERAL selected stories → the SAME V3 engine, one story after the other
+  // (`Ajouter N histoires à la Lunii`). The device and its inventory are
+  // re-read ONCE, when the batch settled — each send already handed the
+  // next one the identifier the device answers to.
+  const devicePackBulkSend = useDevicePackBulkSend({
+    onCompleted: () => {
+      device.refresh();
+      deviceLibrary.refresh();
+      transferPreview.refreshAfterDeviceWrite();
+    },
+  });
+  // The selected cards IN THE ORDER THE COLLECTION SHOWS THEM (its sort,
+  // whatever its search — a selected story the search hides is still
+  // selected): the batch sends them in that order, which is the order they
+  // then take on the device.
+  const selectedCards =
+    presentSelectedIds.size > 1
+      ? applyLibraryFilters({
+          stories: overview?.stories ?? [],
+          query: "",
+          sort,
+        }).filter((s) => presentSelectedIds.has(s.id))
+      : [];
+  const bulkSendGate: BulkSendGate | null =
+    presentSelectedIds.size > 1
+      ? mapBulkSendGate(
+          selectedCards,
+          deviceState,
+          writableDeviceId !== null,
+          sendableDeviceId !== null,
+        )
+      : null;
   // Two durable facts of the selected card, read straight from the overview (no
   // preparation probe): `transferable` = owns a device-format pack (the V1/V2
   // byte-copy round-trip); `sendable` = can become a V3 pack (a retained source
@@ -729,11 +765,33 @@ export function LibraryRoute(): React.JSX.Element {
           writableDeviceId !== null,
           selectedStoryTransferable,
         );
+  // The details panel shows the SAME gate as the bar: with several stories
+  // selected it is the batch's — its send CTA then starts the batch, or
+  // carries the batch's reason — never the single send's `sélection
+  // multiple` beside a bar that offers to send them all.
+  const panelTransferView: TransferView =
+    bulkSendGate === null
+      ? transferView
+      : bulkSendGate.kind === "ready"
+        ? { kind: "ready" }
+        : { kind: "unavailable", reason: bulkSendGate.reason };
   const handleSendSelected = (): void => {
-    if (!singleSelectedStoryId || deviceMutationInFlight) return;
+    if (deviceMutationInFlight) return;
+    if (bulkSendGate !== null) {
+      // Several stories: the batch, on the V3 engine only.
+      if (bulkSendGate.kind === "ready" && sendableDeviceId) {
+        // A lingering single-send terminal would read as part of the batch.
+        devicePackSend.dismissStatus();
+        void devicePackBulkSend.start(sendableDeviceId, bulkSendGate.stories);
+      }
+      return;
+    }
+    if (!singleSelectedStoryId) return;
     if (writableDeviceId) {
       storyTransfer.send(singleSelectedStoryId, writableDeviceId);
     } else if (sendableDeviceId) {
+      // A settled batch steps aside for the new single send.
+      devicePackBulkSend.dismiss();
       void devicePackSend.triggerSend(sendableDeviceId, singleSelectedStoryId);
     }
   };
@@ -1423,7 +1481,8 @@ export function LibraryRoute(): React.JSX.Element {
 
   const transferInFlight =
     storyTransfer.state.kind === "transferring" ||
-    devicePackSend.status.kind === "sending";
+    devicePackSend.status.kind === "sending" ||
+    devicePackBulkSend.status.kind === "sending";
   const deviceMutationInFlight =
     transferInFlight ||
     deviceImport.status.kind === "importing" ||
@@ -1759,10 +1818,16 @@ export function LibraryRoute(): React.JSX.Element {
         }}
         onDismiss={archiveExport.dismissStatus}
       />
-      {(trackedTransferView || trackedArchiveView) && (
+      {(trackedTransferView ||
+        trackedArchiveView ||
+        devicePackBulkSend.status.kind !== "idle") && (
         <SurfacePanel elevation={0} className="library-route__operation-notice">
           <div role="status">
-            {transferInFlight ? (
+            {devicePackBulkSend.status.kind === "sending" ? (
+              // The batch: one line for all of it; the detail is one
+              // click away, with the way to stop it.
+              `Envoi en cours… ${devicePackBulkSend.status.done} / ${devicePackBulkSend.status.total}`
+            ) : transferInFlight ? (
               <TransferStatus
                 view={
                   storyTransfer.state.kind === "transferring"
@@ -2003,21 +2068,44 @@ export function LibraryRoute(): React.JSX.Element {
                           ? "Opération en cours…"
                           : deviceCopyReason,
                       }
-                    : {
-                        label:
-                          deviceFamily === "flam"
-                            ? "Ajouter à l'appareil"
-                            : "Ajouter à la Lunii",
-                        onClick: handleSendSelected,
-                        disabled:
-                          deviceMutationInFlight ||
-                          transferView.kind !== "ready",
-                        disabledReason: deviceMutationInFlight
-                          ? "Opération en cours…"
-                          : transferView.kind === "unavailable"
-                            ? transferView.reason
-                            : "Consulte le résultat du transfert dans Détails.",
-                      }
+                    : bulkSendGate !== null
+                      ? {
+                          // Several stories selected: the batch says how
+                          // many it will send, like the bulk copy does.
+                          label:
+                            bulkSendGate.kind === "ready"
+                              ? bulkSendLabel(
+                                  bulkSendGate.stories.length,
+                                  deviceFamily,
+                                )
+                              : deviceFamily === "flam"
+                                ? "Ajouter à l'appareil"
+                                : "Ajouter à la Lunii",
+                          onClick: handleSendSelected,
+                          disabled:
+                            deviceMutationInFlight ||
+                            bulkSendGate.kind !== "ready",
+                          disabledReason: deviceMutationInFlight
+                            ? "Opération en cours…"
+                            : bulkSendGate.kind === "unavailable"
+                              ? bulkSendGate.reason
+                              : undefined,
+                        }
+                      : {
+                          label:
+                            deviceFamily === "flam"
+                              ? "Ajouter à l'appareil"
+                              : "Ajouter à la Lunii",
+                          onClick: handleSendSelected,
+                          disabled:
+                            deviceMutationInFlight ||
+                            transferView.kind !== "ready",
+                          disabledReason: deviceMutationInFlight
+                            ? "Opération en cours…"
+                            : transferView.kind === "unavailable"
+                              ? transferView.reason
+                              : "Consulte le résultat du transfert dans Détails.",
+                        }
                 }
                 onDetails={() => setDetailsOpen(true)}
                 onDelete={
@@ -2048,7 +2136,16 @@ export function LibraryRoute(): React.JSX.Element {
                 }
                 onClearSelection={clearCurrentSelection}
                 progress={
-                  activeSection === "device" &&
+                  activeSection !== "device" &&
+                  bulkSendGate?.kind === "ready" ? (
+                    bulkSendNote(
+                      selectedCards.length - bulkSendGate.stories.length,
+                      bulkSendGate.stories.filter((s) =>
+                        onDeviceStoryIds.has(s.id),
+                      ).length,
+                      deviceFamily,
+                    )
+                  ) : activeSection === "device" &&
                   multipleDeviceSelection &&
                   canImportDeviceStory && (
                     <p>
@@ -2132,7 +2229,7 @@ export function LibraryRoute(): React.JSX.Element {
               onRetryComparison={transferPreview.refresh}
               validation={validationView}
               onRetryValidation={storyValidation.refresh}
-              transfer={transferView}
+              transfer={panelTransferView}
               onSend={handleSendSelected}
               onRetryTransfer={canRetrySend ? handleSendSelected : undefined}
               onDismissTransfer={handleDismissTransfer}
@@ -2195,9 +2292,17 @@ export function LibraryRoute(): React.JSX.Element {
                   onDismissTransfer={devicePackSend.dismissStatus}
                 />
               )}
-              {!trackedTransferView && !trackedArchiveView && (
-                <p>Aucun transfert en cours.</p>
-              )}
+              <DevicePackBulkSendStatusPanel
+                status={devicePackBulkSend.status}
+                deviceFamily={deviceFamily}
+                onStop={devicePackBulkSend.requestStop}
+                onDismiss={devicePackBulkSend.dismiss}
+              />
+              {!trackedTransferView &&
+                !trackedArchiveView &&
+                devicePackBulkSend.status.kind === "idle" && (
+                  <p>Aucun transfert en cours.</p>
+                )}
             </>
           ) : (
             <>
@@ -2674,6 +2779,80 @@ export function mapTransferView(
 /** Standardized "Envoi indisponible: …" reason for a non-writable device. A
  *  supported-but-not-writable device (`idle`, i.e. V3 in MVP) reports "profil non
  *  supporté" — the write capability, not the cohort name, is authoritative. */
+/** Whether SEVERAL selected stories can be sent in one gesture, and which
+ *  ones the batch will send. */
+export type BulkSendGate =
+  | { kind: "ready"; stories: BulkSendStory[] }
+  | { kind: "unavailable"; reason: string };
+
+/**
+ * The gate of the batch send — pure, like the single send's mappers. A
+ * batch goes through the pack engine only (`sendable`: a device that
+ * receives packs): the round-trip of a writable V1/V2 takes ONE story at a
+ * time and keeps its `sélection multiple` reason. The batch sends every
+ * selected story that can become a pack; it is unavailable when none can.
+ */
+export function mapBulkSendGate(
+  selected: readonly { id: string; title: string; sendable?: boolean }[],
+  deviceState: LuniiDeviceState,
+  writable: boolean,
+  sendable: boolean,
+): BulkSendGate {
+  if (!sendable) {
+    return {
+      kind: "unavailable",
+      reason: writable
+        ? "Envoi indisponible: sélection multiple"
+        : formatSendDeviceReason(deviceState),
+    };
+  }
+  const stories = selected
+    .filter((story) => story.sendable === true)
+    .map((story) => ({ id: story.id, title: story.title }));
+  if (stories.length === 0) {
+    return {
+      kind: "unavailable",
+      reason:
+        "Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée",
+    };
+  }
+  return { kind: "ready", stories };
+}
+
+/** `Ajouter 3 histoires à la Lunii` — the batch names how many stories it
+ *  sends, like the bulk copy names how many it copies. */
+export function bulkSendLabel(
+  count: number,
+  family: SupportedFamilyDto | null | undefined,
+): string {
+  const where = family === "flam" ? "à l'appareil" : "à la Lunii";
+  return `Ajouter ${count} ${count > 1 ? "histoires" : "histoire"} ${where}`;
+}
+
+/** What the batch will NOT do as asked, said before the click: the selected
+ *  stories it leaves out, and the ones already on the device, which a send
+ *  replaces (no confirmation modal — the bar says it instead). `null` when
+ *  there is nothing to say. */
+function bulkSendNote(
+  leftOut: number,
+  alreadyOnDevice: number,
+  family: SupportedFamilyDto | null | undefined,
+): React.JSX.Element | null {
+  const parts: string[] = [];
+  if (alreadyOnDevice > 0) {
+    const where = family === "flam" ? "sur l'appareil" : "sur la Lunii";
+    parts.push(
+      `${alreadyOnDevice} déjà ${where}, ${alreadyOnDevice > 1 ? "elles seront remplacées" : "elle sera remplacée"}`,
+    );
+  }
+  if (leftOut > 0) {
+    parts.push(
+      `${leftOut} ${leftOut > 1 ? "ne peuvent pas être envoyées" : "ne peut pas être envoyée"}`,
+    );
+  }
+  return parts.length > 0 ? <p>{parts.join(" · ")}</p> : null;
+}
+
 function formatSendDeviceReason(state: LuniiDeviceState): string {
   switch (state) {
     case "absent":

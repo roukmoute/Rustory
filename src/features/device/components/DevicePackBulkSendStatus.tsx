@@ -1,0 +1,136 @@
+import type React from "react";
+
+import { Button, ProgressIndicator, StateChip } from "../../../shared/ui";
+import type { StateChipTone } from "../../../shared/ui/StateChip";
+import type { SupportedFamilyDto } from "../../../shared/ipc-contracts/device";
+import type {
+  BulkSendResult,
+  DevicePackBulkSendStatus as BulkSendStatus,
+} from "../hooks/use-device-pack-bulk-send";
+
+import "./DevicePackBulkSendStatus.css";
+
+export interface DevicePackBulkSendStatusProps {
+  status: BulkSendStatus;
+  /** Family of the device the batch is sent to — it only words the copy. */
+  deviceFamily?: SupportedFamilyDto | null;
+  /** Stop once the story in progress is settled. */
+  onStop: () => void;
+  /** Dismiss the settled batch (`Fermer le compte rendu de transfert`). */
+  onDismiss: () => void;
+}
+
+/** `sur la Lunii` for a Lunii, `sur l'appareil` for another family. */
+function onTheDevice(family: SupportedFamilyDto | null | undefined): string {
+  return family === "flam" ? "sur l'appareil" : "sur la Lunii";
+}
+
+/** The outcome of a settled batch, in one line: what was sent, what
+ *  failed, what the batch never attempted. */
+export function bulkSendOutcomeLabel(
+  status: Extract<BulkSendStatus, { kind: "done" }>,
+  family?: SupportedFamilyDto | null,
+): string {
+  const parts = [
+    `${status.sent} ${status.sent > 1 ? "envoyées" : "envoyée"} ${onTheDevice(family)}`,
+  ];
+  if (status.failed > 0) parts.push(`${status.failed} en échec`);
+  if (status.notSent > 0) {
+    parts.push(
+      `${status.notSent} non ${status.notSent > 1 ? "envoyées" : "envoyée"}`,
+    );
+  }
+  return parts.join(", ");
+}
+
+/**
+ * The send of SEVERAL selected stories to the device, as the transfer
+ * details show it: one bar for the batch while it runs (and the way to stop
+ * it after the story in progress), then one line of outcome and what became
+ * of each story. A refusal keeps the words Rust gave it. Renders nothing
+ * while idle.
+ */
+export function DevicePackBulkSendStatus({
+  status,
+  deviceFamily,
+  onStop,
+  onDismiss,
+}: DevicePackBulkSendStatusProps): React.JSX.Element | null {
+  if (status.kind === "idle") return null;
+
+  if (status.kind === "sending") {
+    return (
+      <div className="device-bulk-send" role="status" aria-live="polite">
+        <ProgressIndicator
+          mode="determinate"
+          label={`Envoi en cours… ${status.done} / ${status.total}`}
+          value={Math.round(
+            ((status.done + (status.progress ?? 0) / 100) / status.total) * 100,
+          )}
+        />
+        <p className="device-bulk-send__current">
+          {status.current.title}
+          {status.progress != null ? ` : ${status.progress} %` : ""}
+        </p>
+        <Button
+          variant="quiet"
+          onClick={onStop}
+          disabled={status.stopRequested}
+        >
+          {status.stopRequested
+            ? "Arrêt après cette histoire…"
+            : "Arrêter après cette histoire"}
+        </Button>
+      </div>
+    );
+  }
+
+  const troubled = status.failed > 0 || status.notSent > 0;
+  return (
+    <div className="device-bulk-send" role="status" aria-live="polite">
+      <StateChip
+        tone={troubled ? "warning" : "success"}
+        label={bulkSendOutcomeLabel(status, deviceFamily)}
+      />
+      {status.stoppedBy === "deviceLost" ? (
+        <p className="device-bulk-send__note">
+          L'appareil n'est plus celui sur lequel l'envoi a commencé. Rebranche
+          la Lunii puis relance l'envoi des histoires restantes.
+        </p>
+      ) : null}
+      <ul className="device-bulk-send__list">
+        {status.results.map((result) => (
+          <ResultRow key={result.story.id} result={result} />
+        ))}
+      </ul>
+      <Button variant="quiet" onClick={onDismiss}>
+        Fermer le compte rendu de transfert
+      </Button>
+    </div>
+  );
+}
+
+function ResultRow({ result }: { result: BulkSendResult }): React.JSX.Element {
+  const chip: { tone: StateChipTone; label: string } =
+    result.kind === "sent"
+      ? { tone: "success", label: "envoyée" }
+      : result.kind === "failed"
+        ? { tone: "error", label: "échec" }
+        : { tone: "neutral", label: "non envoyée" };
+  return (
+    <li className="device-bulk-send__item">
+      <div className="device-bulk-send__item-head">
+        <StateChip tone={chip.tone} label={chip.label} />
+        <span className="device-bulk-send__item-title">
+          {result.story.title}
+        </span>
+      </div>
+      {result.kind === "failed" ? (
+        <p className="device-bulk-send__item-reason">
+          {result.error.message}
+          {result.error.userAction ? ` ${result.error.userAction}` : ""}
+        </p>
+      ) : null}
+    </li>
+  );
+}

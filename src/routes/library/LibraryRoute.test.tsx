@@ -329,7 +329,9 @@ import { useUpdateShell } from "../../shell/state/update-shell-store";
 import { CollectionScreenRoute } from "./CollectionScreenRoute";
 import {
   LibraryRoute,
+  bulkSendLabel,
   mapArchiveSendToTransferView,
+  mapBulkSendGate,
   mapDeviceForPanel,
   mapStoryValidationToView,
   mapTransferPreviewToComparison,
@@ -4588,6 +4590,234 @@ describe("<LibraryRoute />", () => {
     ).not.toBeInTheDocument();
     expect(mockSendPack).toHaveBeenCalledTimes(1);
   }, 15000);
+
+  // ----- SEVERAL selected stories sent in one gesture -----
+
+  it("mapBulkSendGate sends every selected story that can become a pack, on the pack engine only", () => {
+    const selected = [
+      { id: "s1", title: "Le soleil", sendable: true },
+      { id: "s2", title: "La lune" },
+      { id: "s3", title: "La mer", sendable: true },
+    ];
+    // A device that receives packs: the batch is the sendable stories, in
+    // the order of the collection.
+    expect(mapBulkSendGate(selected, "idle", false, true)).toEqual({
+      kind: "ready",
+      stories: [
+        { id: "s1", title: "Le soleil" },
+        { id: "s3", title: "La mer" },
+      ],
+    });
+    // …unless none of them can be sent.
+    expect(mapBulkSendGate([selected[1]!], "idle", false, true)).toEqual({
+      kind: "unavailable",
+      reason:
+        "Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée",
+    });
+    // The round-trip of a writable V1/V2 takes ONE story at a time.
+    expect(mapBulkSendGate(selected, "idle", true, false)).toEqual({
+      kind: "unavailable",
+      reason: "Envoi indisponible: sélection multiple",
+    });
+    // No device to send to: the device's own reason, never the selection's.
+    expect(mapBulkSendGate(selected, "absent", false, false)).toEqual({
+      kind: "unavailable",
+      reason: "Envoi indisponible: aucun appareil connecté",
+    });
+    expect(mapBulkSendGate(selected, "scanning", false, false)).toEqual({
+      kind: "unavailable",
+      reason: "Envoi indisponible: détection en cours",
+    });
+  });
+
+  it("bulkSendLabel names how many stories the batch sends, family-correct", () => {
+    expect(bulkSendLabel(3, "lunii")).toBe("Ajouter 3 histoires à la Lunii");
+    expect(bulkSendLabel(1, undefined)).toBe("Ajouter 1 histoire à la Lunii");
+    expect(bulkSendLabel(2, "flam")).toBe("Ajouter 2 histoires à l'appareil");
+  });
+
+  it("sends SEVERAL selected stories to a V3 in one gesture, each presenting the identifier the previous send handed back", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "s1", title: "Le soleil", sendable: true },
+        { id: "s2", title: "La lune", sendable: true },
+        { id: "s3", title: "La mer", sendBlocker: "missingAudio" },
+      ],
+    });
+    const sendableV3 = {
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    };
+    mockDevice.mockResolvedValue(sendableV3);
+    mockDeviceLibrary.mockResolvedValue(readableTwo);
+    const afterFirst = "11111111111111111111111111111111";
+    const afterSecond = "22222222222222222222222222222222";
+    mockSendPack
+      .mockResolvedValueOnce({
+        packUuid: "abababab-abab-abab-abab-00000000000a",
+        imageCount: 1,
+        audioCount: 2,
+        deviceIdentifier: afterFirst,
+      })
+      .mockResolvedValueOnce({
+        packUuid: "abababab-abab-abab-abab-00000000000b",
+        imageCount: 0,
+        audioCount: 1,
+        deviceIdentifier: afterSecond,
+      });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    await user.keyboard("{Control>}");
+    await user.click(screen.getByRole("button", { name: /la lune/i }));
+    await user.click(screen.getByRole("button", { name: /la mer/i }));
+    await user.keyboard("{/Control}");
+
+    // The bar says how many stories the gesture sends — the one that
+    // cannot become a pack is left out, and said so before the click.
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const send = await within(bar).findByRole("button", {
+      name: "Ajouter 2 histoires à la Lunii",
+    });
+    expect(send).not.toHaveAttribute("aria-disabled", "true");
+    expect(
+      within(bar).getByText("1 ne peut pas être envoyée"),
+    ).toBeInTheDocument();
+    // The details of the selection show the same gate as the bar: the send
+    // is offered there too, never refused for a "sélection multiple".
+    const panel = openDetails();
+    expect(
+      within(panel).getByRole("button", { name: /envoyer vers la lunii/i }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+    expect(
+      within(panel).queryByText("Envoi indisponible: sélection multiple"),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(panel).getByRole("button", { name: "Fermer les détails" }),
+    );
+    await user.click(send);
+
+    // One send per story, IN THE ORDER THE COLLECTION SHOWS THEM (by title:
+    // "La lune" before "Le soleil" — never the order they were clicked);
+    // the second presents the identifier the first one handed back — never
+    // the one the batch started with.
+    await waitFor(() => expect(mockSendPack).toHaveBeenCalledTimes(2));
+    expect(mockSendPack.mock.calls.map(([input]) => input)).toEqual([
+      { deviceIdentifier: sendableV3.deviceIdentifier, storyId: "s2" },
+      { deviceIdentifier: afterFirst, storyId: "s1" },
+    ]);
+
+    // The outcome is one click away, story by story.
+    await user.click(
+      await screen.findByRole("button", { name: "Voir le transfert" }),
+    );
+    const details = screen.getByRole("dialog", {
+      name: "Détails du transfert",
+    });
+    expect(
+      await within(details).findByText("2 envoyées sur la Lunii"),
+    ).toBeInTheDocument();
+    expect(within(details).getByText("Le soleil")).toBeInTheDocument();
+    expect(within(details).getByText("La lune")).toBeInTheDocument();
+    expect(within(details).queryByText("La mer")).not.toBeInTheDocument();
+
+    await user.click(
+      within(details).getByRole("button", {
+        name: "Fermer le compte rendu de transfert",
+      }),
+    );
+    expect(
+      within(details).getByText("Aucun transfert en cours."),
+    ).toBeInTheDocument();
+  });
+
+  it("says before the click which selected stories are already on the device and will be replaced", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "s1", title: "Le soleil", sendable: true },
+        { id: "s2", title: "La lune", sendable: true },
+      ],
+    });
+    const sendableV3 = {
+      ...supportedV3,
+      supportedOperations: {
+        ...supportedV3.supportedOperations,
+        sendArchive: true,
+        reorderStories: false,
+      },
+    };
+    mockDevice.mockResolvedValue(sendableV3);
+    // The device already holds the pack of "Le soleil".
+    mockDeviceLibrary.mockResolvedValue({
+      ...readableTwo,
+      stories: [
+        {
+          ...readableTwo.stories[0],
+          alreadyImported: true,
+          localStoryId: "s1",
+        },
+        ...readableTwo.stories.slice(1),
+      ],
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    await user.keyboard("{Control>}");
+    await user.click(screen.getByRole("button", { name: /la lune/i }));
+    await user.keyboard("{/Control}");
+
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    await within(bar).findByRole("button", {
+      name: "Ajouter 2 histoires à la Lunii",
+    });
+    expect(
+      await within(bar).findByText(
+        "1 déjà sur la Lunii, elle sera remplacée",
+      ),
+    ).toBeInTheDocument();
+    expect(mockSendPack).not.toHaveBeenCalled();
+  });
+
+  it("keeps the batch unavailable on a device that takes one story at a time, with its reason", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "s1", title: "Le soleil", transferable: true },
+        { id: "s2", title: "La lune", transferable: true },
+      ],
+    });
+    mockDevice.mockResolvedValue(writableOrigine);
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    await user.keyboard("{Control>}");
+    await user.click(screen.getByRole("button", { name: /la lune/i }));
+    await user.keyboard("{/Control}");
+
+    const bar = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const send = within(bar).getByRole("button", {
+      name: "Ajouter à la Lunii",
+    });
+    await waitFor(() => expect(send).toHaveAttribute("aria-disabled", "true"));
+    expect(
+      within(bar).getByText("Envoi indisponible: sélection multiple"),
+    ).toBeInTheDocument();
+    await user.click(send);
+    expect(mockStartTransfer).not.toHaveBeenCalled();
+    expect(mockSendPack).not.toHaveBeenCalled();
+  });
 
   it("disables the Envoyer CTA for a story a V3 cannot receive, with the card's reason", async () => {
     const user = userEvent.setup();
