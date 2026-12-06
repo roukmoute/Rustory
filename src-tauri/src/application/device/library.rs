@@ -12,6 +12,7 @@
 //! [`MockDeviceLibraryReader`] and exercise the full pipeline without a
 //! runtime or a real mount.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::domain::device::{
@@ -48,6 +49,11 @@ pub enum DeviceLibraryOutcome {
         /// sends remembered for THIS device are looked up by. Local only —
         /// never on the wire.
         device_key: Option<String>,
+        /// Where the device is mounted: the folder the library was read
+        /// from, for the checks that look at the device once more (which
+        /// packs it still holds as they were sent). Local only — never on
+        /// the wire.
+        mount_path: PathBuf,
         family: DeviceFamily,
         firmware_cohort: FirmwareCohort,
         library: DeviceLibrary,
@@ -112,6 +118,7 @@ pub fn read_device_library(
             Ok(DeviceLibraryOutcome::Readable {
                 device_identifier: profile.device_identifier,
                 device_key: resolved.supported_device_key,
+                mount_path,
                 family: profile.family,
                 firmware_cohort: profile.firmware_cohort,
                 library,

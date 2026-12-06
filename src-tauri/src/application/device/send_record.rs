@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use crate::application::story::now_iso_ms;
 use crate::domain::shared::AppError;
 use crate::infrastructure::db::DbHandle;
+use crate::infrastructure::device::DeviceV3PackWriter;
 use crate::infrastructure::filesystem::resolve_source_archive_path;
 
 use super::send::{archive_send_fingerprint, story_pack_send_fingerprint, KnownSend, SendRecord};
@@ -70,25 +71,26 @@ pub fn sends_to_device(db: &DbHandle, device_key: &str) -> Vec<(String, KnownSen
     read().unwrap_or_default()
 }
 
-/// The packs sent from this library to the device `device_key` whose story
-/// would be sent, now, exactly as it was then: the fingerprint remembered at
-/// the send equals the one a send would be built from today. What the
-/// device inventory stamps `upToDate`.
+/// The sends from this library to the device `device_key` whose story would
+/// be sent, now, exactly as it was then: the fingerprint remembered at the
+/// send equals the one a send would be built from today. The SOURCE half of
+/// "the device already holds this story" — it says nothing of what the
+/// device holds (see [`packs_held_as_sent`]).
 ///
 /// Best-effort and fail-closed: a story that cannot be fingerprinted (gone,
 /// refused by the pack engine, unreadable archive) or a local store that
-/// cannot be read leaves its pack OUT of the set — the story is then simply
-/// offered for sending, never wrongly withheld.
+/// cannot be read leaves its send OUT — the story is then simply offered
+/// for sending, never wrongly withheld.
 ///
 /// Takes the library's mutex rather than a handle: the records and the
 /// synthesized packs are read under it (a pure library read), the retained
 /// archives AFTER it is released (a file read never runs under the lock).
-pub fn unchanged_sent_packs(
+pub fn unchanged_sends(
     db: &Mutex<DbHandle>,
     app_data_dir: &Path,
     device_key: &str,
-) -> HashSet<String> {
-    let mut unchanged = HashSet::new();
+) -> Vec<KnownSend> {
+    let mut unchanged = Vec::new();
     let mut archived = Vec::new();
     {
         let db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -104,7 +106,7 @@ pub fn unchanged_sent_packs(
                 .ok()
                 .and_then(|pack| story_pack_send_fingerprint(&pack));
             if current.as_deref() == Some(known.source_fingerprint.as_str()) {
-                unchanged.insert(known.pack_uuid);
+                unchanged.push(known);
             }
         }
     }
@@ -112,10 +114,37 @@ pub fn unchanged_sent_packs(
         if archive_send_fingerprint(&archive_path).as_deref()
             == Some(known.source_fingerprint.as_str())
         {
-            unchanged.insert(known.pack_uuid);
+            unchanged.push(known);
         }
     }
     unchanged
+}
+
+/// The packs the device mounted at `mount_path` holds EXACTLY as this
+/// library sent them: unchanged at the source ([`unchanged_sends`]) and
+/// still there file for file ([`DeviceV3PackWriter::holds_pack`]) — the very
+/// proofs a send takes before it skips a write. What the device inventory
+/// stamps `upToDate`.
+///
+/// The screen withholds the send of a stamped story, so the stamp must
+/// never say more than the send would: a pack the device lost a file of,
+/// or that another tool rewrote, is NOT up to date — it is offered for
+/// sending, and the send puts it back.
+///
+/// Costs one directory walk per pack sent from this library and unchanged
+/// since (names and sizes, no file content), after the library read.
+pub fn packs_held_as_sent(
+    db: &Mutex<DbHandle>,
+    app_data_dir: &Path,
+    device_key: &str,
+    writer: &dyn DeviceV3PackWriter,
+    mount_path: &Path,
+) -> HashSet<String> {
+    unchanged_sends(db, app_data_dir, device_key)
+        .into_iter()
+        .filter(|known| writer.holds_pack(mount_path, &known.pack_uuid, &known.content_manifest))
+        .map(|known| known.pack_uuid)
+        .collect()
 }
 
 /// Remember that `story_id` was just written to a device as `pack_uuid`:

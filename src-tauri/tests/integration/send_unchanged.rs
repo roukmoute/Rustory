@@ -17,7 +17,7 @@ use rustory_lib::application::device::send::{
     send_story_pack_unless_held, SendStoryPackRequest, SentToDevice,
 };
 use rustory_lib::application::device::send_record::{
-    known_sends, record_send, unchanged_sent_packs,
+    known_sends, packs_held_as_sent, record_send, unchanged_sends,
 };
 use rustory_lib::application::device::story_pack::plan_story_pack;
 use rustory_lib::application::device::{read_connected_lunii, ConnectedLuniiOutcome};
@@ -174,6 +174,18 @@ fn send(library: &Library, volume: &Path, story_id: &str) -> SentToDevice {
     sent
 }
 
+/// The packs the inventory of `volume` stamps `upToDate`: unchanged at the
+/// source AND still held by the device, file for file.
+fn stamped(library: &Library, volume: &Path) -> std::collections::HashSet<String> {
+    packs_held_as_sent(
+        &library.db,
+        library.app_data.path(),
+        &device_key(volume),
+        &SystemDeviceV3PackWriter,
+        volume,
+    )
+}
+
 /// Every file under `root` with its bytes, to prove a volume was not touched.
 fn snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
@@ -201,8 +213,7 @@ fn an_unchanged_story_is_sent_once_and_a_changed_one_again() {
     let library = library();
     let id = story(&library, "Le soleil", 0.30);
     let volume = scratch_v3_volume(b"0123456789abcd");
-    let key = device_key(volume.path());
-    let unchanged = || unchanged_sent_packs(&library.db, library.app_data.path(), &key);
+    let unchanged = || stamped(&library, volume.path());
 
     // Never sent: nothing to remember, nothing up to date.
     assert!(unchanged().is_empty());
@@ -248,8 +259,10 @@ fn a_story_is_sent_again_to_a_device_that_lost_part_of_it() {
     let library = library();
     let id = story(&library, "La lune", 0.30);
     let volume = scratch_v3_volume(b"0123456789abcd");
+    let key = device_key(volume.path());
     send(&library, volume.path(), &id);
     let whole = snapshot(volume.path());
+    assert_eq!(stamped(&library, volume.path()), [id.clone()].into());
 
     // One file of the pack disappears from the device.
     let folder = volume
@@ -258,15 +271,42 @@ fn a_story_is_sent_again_to_a_device_that_lost_part_of_it() {
         .join(short_id_from_pack_uuid(&id).expect("short id"));
     std::fs::remove_file(folder.join("ni")).expect("remove a file of the pack");
 
-    // The library still remembers the send, but the device no longer holds
-    // what it wrote: the send goes ahead and the pack is whole again.
+    // The library still remembers the send of the unchanged story…
+    assert_eq!(
+        unchanged_sends(&library.db, library.app_data.path(), &key)
+            .into_iter()
+            .map(|known| known.pack_uuid)
+            .collect::<Vec<_>>(),
+        vec![id.clone()]
+    );
+    // …but the device no longer holds what it wrote: the inventory does NOT
+    // stamp the story up to date — the screen would otherwise withhold the
+    // very send that repairs it — and the send goes ahead: the pack is
+    // whole again, and stamped again.
+    assert!(stamped(&library, volume.path()).is_empty());
     let again = send(&library, volume.path(), &id);
     assert!(!again.already_up_to_date);
     assert_eq!(snapshot(volume.path()), whole);
+    assert_eq!(stamped(&library, volume.path()), [id.clone()].into());
+
+    // A file that changed size (truncated, or rewritten by another tool) is
+    // not the file that was sent either.
+    let before = std::fs::read(folder.join("ni")).expect("read a file of the pack");
+    std::fs::write(folder.join("ni"), &before[..before.len() - 1]).expect("truncate it");
+    assert!(stamped(&library, volume.path()).is_empty());
+    assert!(!send(&library, volume.path(), &id).already_up_to_date);
+    assert_eq!(snapshot(volume.path()), whole);
+
+    // A file the send never wrote, added to the pack's folder: not the pack
+    // that was sent.
+    std::fs::write(folder.join("stray"), b"x").expect("add a stray file");
+    assert!(stamped(&library, volume.path()).is_empty());
+    assert!(!send(&library, volume.path(), &id).already_up_to_date);
 
     // Delisted from the wheel: for the device the story is gone, whatever
     // its folder still holds.
     std::fs::write(volume.path().join(".pi"), OTHER_PACK).expect("delist the pack");
+    assert!(stamped(&library, volume.path()).is_empty());
     assert!(!send(&library, volume.path(), &id).already_up_to_date);
 }
 
@@ -282,11 +322,8 @@ fn a_story_sent_to_one_device_is_still_sent_to_another() {
 
     assert!(!send(&library, first_device.path(), &id).already_up_to_date);
     // Up to date on the first device only.
-    assert_eq!(
-        unchanged_sent_packs(&library.db, library.app_data.path(), &first_key),
-        [id.clone()].into()
-    );
-    assert!(unchanged_sent_packs(&library.db, library.app_data.path(), &second_key).is_empty());
+    assert_eq!(stamped(&library, first_device.path()), [id.clone()].into());
+    assert!(stamped(&library, second_device.path()).is_empty());
 
     // The second device is written, and remembered beside the first.
     assert!(!send(&library, second_device.path(), &id).already_up_to_date);
@@ -297,10 +334,7 @@ fn a_story_sent_to_one_device_is_still_sent_to_another() {
     // still holds the old story, and is not said to be up to date.
     set_sound(&library, &id, 0.45);
     assert!(!send(&library, first_device.path(), &id).already_up_to_date);
-    assert_eq!(
-        unchanged_sent_packs(&library.db, library.app_data.path(), &first_key),
-        [id.clone()].into()
-    );
-    assert!(unchanged_sent_packs(&library.db, library.app_data.path(), &second_key).is_empty());
+    assert_eq!(stamped(&library, first_device.path()), [id.clone()].into());
+    assert!(stamped(&library, second_device.path()).is_empty());
     assert!(!send(&library, second_device.path(), &id).already_up_to_date);
 }

@@ -10,7 +10,7 @@ use crate::application::device::import::ImportDeviceStoryRequest;
 use crate::application::device::library::DeviceLibraryOutcome;
 use crate::application::device::reorder::ReorderDeviceStoriesRequest;
 use crate::application::device::send::{SendArchiveRequest, SendStoryPackRequest};
-use crate::application::device::send_record::{known_sends, record_send, unchanged_sent_packs};
+use crate::application::device::send_record::{known_sends, packs_held_as_sent, record_send};
 use crate::application::device::story_pack::plan_story_pack;
 use crate::application::device::title::{
     record_sent_pack, resolve_local_truth, set_user_title, LocalTruth,
@@ -317,16 +317,36 @@ pub async fn read_device_library(
         }
     };
 
-    // Which of the device's packs are UNCHANGED since they were sent from
-    // this library to this very device — so the library never offers to
-    // send a story the device already holds as it is.
+    // Which of the device's packs it holds EXACTLY as this library sent
+    // them — unchanged at the source, and still there file for file — so
+    // the library never offers to send a story the device already holds as
+    // it is, and never withholds one a send would in fact rewrite. It looks
+    // at the device once more (one directory walk per such pack): blocking
+    // I/O, kept off the async runtime like the read itself. A walk that
+    // cannot run stamps nothing — the stories are then simply offered.
     if let DeviceLibraryOutcome::Readable {
         device_key: Some(device_key),
+        mount_path,
         ..
     } = &outcome
     {
         if let Ok(app_data_dir) = app.path().app_data_dir() {
-            local_truth.up_to_date = unchanged_sent_packs(&state.db, &app_data_dir, device_key);
+            let writer = state.pack_writer_v3.clone();
+            let device_key = device_key.clone();
+            let mount_path = mount_path.clone();
+            let task_app = app.clone();
+            local_truth.up_to_date = tauri::async_runtime::spawn_blocking(move || {
+                let state = task_app.state::<AppState>();
+                packs_held_as_sent(
+                    &state.db,
+                    &app_data_dir,
+                    &device_key,
+                    writer.as_ref(),
+                    &mount_path,
+                )
+            })
+            .await
+            .unwrap_or_default();
         }
     }
 

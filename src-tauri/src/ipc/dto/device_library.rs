@@ -224,6 +224,7 @@ mod tests {
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
                 device_key: Some("k".repeat(64)),
+                mount_path: std::path::PathBuf::from("/lunii"),
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::V3,
@@ -271,6 +272,7 @@ mod tests {
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
                 device_key: None,
+                mount_path: std::path::PathBuf::from("/lunii"),
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
@@ -313,6 +315,7 @@ mod tests {
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
                 device_key: None,
+                mount_path: std::path::PathBuf::from("/lunii"),
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
@@ -348,6 +351,7 @@ mod tests {
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
                 device_key: None,
+                mount_path: std::path::PathBuf::from("/lunii"),
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
@@ -394,6 +398,7 @@ mod tests {
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
                 device_key: None,
+                mount_path: std::path::PathBuf::from("/lunii"),
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
@@ -431,6 +436,7 @@ mod tests {
         let dto = DeviceLibraryDto::from_outcome(
             DeviceLibraryOutcome::Readable {
                 device_key: None,
+                mount_path: std::path::PathBuf::from("/lunii"),
                 family: crate::domain::device::DeviceFamily::Lunii,
                 firmware_cohort: crate::domain::device::FirmwareCohort::Lunii(
                     crate::domain::device::LuniiFirmwareCohort::OrigineV1,
