@@ -287,7 +287,8 @@ mod tests {
         let v = serde_json::to_value(&dto).expect("ser");
         assert_eq!(v["firmwareCohort"], "origineV1");
         assert_eq!(v["supportedOperations"]["writeStory"], true);
-        // The V1/V2 XXTEA cipher is not ported: no archive send there.
+        // The V1/V2 XXTEA cipher is ported for the decipher at import, but
+        // a send TO this cohort is unproven: no archive send there.
         assert_eq!(v["supportedOperations"]["sendArchive"], false);
     }
 

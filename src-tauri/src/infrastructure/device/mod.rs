@@ -14,6 +14,7 @@ pub mod audio_transcode;
 pub mod automount;
 pub mod catalog_source;
 pub mod cipher;
+pub mod cipher_v1v2;
 pub mod deleter;
 pub mod library_reader;
 pub mod pack_assembly;
@@ -42,6 +43,10 @@ pub use catalog_source::{LuniiHttpCatalogSource, OfficialCatalogSource};
 pub use cipher::{
     reverse_bytes_per_u32, v3_cipher_in_place, v3_decipher_in_place, v3_forge_bt, v3_story_key_iv,
     V3_CIPHER_REGION,
+};
+pub use cipher_v1v2::{
+    v1_v2_cipher_in_place, v1_v2_ciphered_prefix_len, v1_v2_decipher_in_place,
+    LUNII_V1_V2_GENERIC_KEY, V1_V2_CIPHER_REGION,
 };
 pub use deleter::{DeleteFailure, DeleteOutcome, DevicePackDeleter, SystemDevicePackDeleter};
 pub use library_reader::{DeviceLibraryReader, SystemDeviceLibraryReader};

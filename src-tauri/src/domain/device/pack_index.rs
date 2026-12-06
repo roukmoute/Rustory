@@ -10,10 +10,12 @@
 //! application reads (`story.json`: stage nodes, action nodes), so such an
 //! archive is created as a story like any other pack archive.
 //!
-//! PURE: bytes in, a graph out. NO KEY IS EVER USED: a pack whose tables are
-//! ciphered — the copy of a pack as a device stores it — is reported as
-//! [`DevicePackIndexIssue::Ciphered`] and read no further. Rustory does not
-//! decipher a device pack.
+//! PURE: bytes in, a graph out. THE READER USES NO KEY: a pack whose tables
+//! are ciphered — the copy of a pack as a device stores it — is reported as
+//! [`DevicePackIndexIssue::Ciphered`] and read no further by this module.
+//! The decipher of a pack held under the key every Lunii V1/V2 shares
+//! happens above this reader, which is then called again on the deciphered
+//! tables — see the pack archive reader.
 //!
 //! Everything `transcode_pack` writes is read back: the stage records (their
 //! picture, their sound, their two transitions, their five control flags),
@@ -46,7 +48,9 @@ pub enum DevicePackIndexIssue {
     /// know, or counts that do not fit the file.
     NodeIndex,
     /// An asset table is CIPHERED: the pack is the copy of a pack as a
-    /// device stores it, not a pack in the clear. Nothing is deciphered.
+    /// device stores it, not a pack in the clear. This reader decipher
+    /// nothing: the caller may hold the key and call it again on the
+    /// deciphered tables.
     Ciphered,
     /// The tables are in the clear but do not agree with the node index: a
     /// table shorter than its count, a malformed entry, an index out of

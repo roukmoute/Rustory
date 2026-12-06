@@ -397,7 +397,7 @@ describe("<CreateStoryDialog />", () => {
     const onCreateFromArchiveRequest = vi.fn();
     const { onClose } = renderImportDialog({ onCreateFromArchiveRequest });
     expect(
-      screen.getByText("Un pack communautaire, ou un pack d'appareil en clair"),
+      screen.getByText("Un pack communautaire, ou un pack d'appareil"),
     ).toBeInTheDocument();
     await user.click(
       screen.getByRole("button", {

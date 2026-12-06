@@ -471,7 +471,7 @@ export function CreateStoryDialog({
                     }
                   >
                     <strong>Choisir une archive de pack (.zip, .7z, .pk)…</strong>
-                    <span>Un pack communautaire, ou un pack d'appareil en clair</span>
+                    <span>Un pack communautaire, ou un pack d'appareil</span>
                   </Button>
                   {isCreateFromArchiveUnavailable && (
                     <p

@@ -12,8 +12,14 @@
 //!   optional `uuid.bin`, `_metadata.json`), in a zip or a 7z, at the root
 //!   of the archive or under the one folder it holds.
 //!
-//! A device pack whose tables are CIPHERED — the copy of a pack as a device
-//! stores it — is recognized and named for what it is
+//! A device pack whose tables are CIPHERED under the key every Lunii V1/V2
+//! shares (`li`, `ri`, `si` and the first 512 bytes of every media — the
+//! export of a pack as such a device stores it) is deciphered under that
+//! shared key and read as the same pack in the clear: the tables at the
+//! look, the head of every media as it is probed and written. The decipher
+//! is a pure function of the bytes — NO DEVICE IS CONSULTED, no
+//! authorization file is fabricated. A ciphered pack held under a key
+//! Rustory does not hold is recognized and named for what it is
 //! ([`PickedArchive::CipheredPack`]); it is never deciphered.
 //!
 //! A 7z archive is usually SOLID: its entries decompress in sequence, never
@@ -43,6 +49,10 @@ use crate::domain::import::{
     archive_referenced_media, MediaProbe, MAX_ARCHIVE_MEDIA_BYTES, MAX_ARCHIVE_TOTAL_MEDIA_BYTES,
     STRUCTURED_ARCHIVE_ASSETS_PREFIX, STRUCTURED_ARCHIVE_STORY_JSON_NAME,
 };
+use crate::infrastructure::device::{
+    v1_v2_ciphered_prefix_len, v1_v2_decipher_in_place, LUNII_V1_V2_GENERIC_KEY,
+    V1_V2_CIPHER_REGION,
+};
 use crate::infrastructure::filesystem::sniff_media;
 
 use super::archive_creation::{MAX_ARCHIVE_ENTRIES, MAX_STORY_JSON_BYTES};
@@ -61,9 +71,13 @@ const SEVENZ_MEMORY_LIMIT_KB: usize = 512 * 1024;
 /// archive carries), and an archive declaring more is refused unread. A
 /// few kilobytes of 7z can declare terabytes.
 const MAX_SEVENZ_DECLARED_BYTES: u64 = MAX_ARCHIVE_TOTAL_MEDIA_BYTES + 1024 * 1024 * 1024;
-/// Bytes kept from the head of every entry — the media sniffer's longest
-/// magic-byte need.
-const MEDIA_SNIFF_BYTES: usize = 16;
+/// Bytes kept from the head of every media entry: the V1/V2 decipher
+/// region, whole — the head of an entry held under the shared V1/V2 key
+/// must be decipherable in ONE XXTEA operation (a ciphered region is one
+/// array of words: no sub-region deciphers to the region's real head). For
+/// a file of at least 512 bytes that is the full region; the media
+/// sniffer's magic-byte need is a prefix of it.
+const MEDIA_HEAD_BYTES: usize = V1_V2_CIPHER_REGION;
 /// Ceiling on one index file of a device pack (`ni`, `li`, `ri`, `si`):
 /// the largest node index this reader walks is under 3 MiB.
 const MAX_PACK_INDEX_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -101,7 +115,7 @@ struct MediaEntry {
     /// The entry of the picked archive that holds its bytes.
     entry_name: String,
     byte_size: u64,
-    /// Its first [`MEDIA_SNIFF_BYTES`] bytes.
+    /// Its first [`MEDIA_HEAD_BYTES`] bytes.
     head: Vec<u8>,
 }
 
@@ -114,17 +128,31 @@ pub(crate) struct ConvertedArchive {
     /// Every referenced media that is in the archive, by the name the
     /// descriptor gives it.
     media: BTreeMap<String, MediaEntry>,
+    /// The archive held a device pack ciphered under the key every Lunii
+    /// V1/V2 shares: the head of every media is deciphered under that key
+    /// before it is judged (the probe) or written (the documented archive)
+    /// — the tables were already deciphered at the look.
+    v1v2_decipher: bool,
 }
 
 impl ConvertedArchive {
     /// The probe of the media the descriptor names `basename` — the facts
     /// the documented archive's reader takes from an entry: presence, size
-    /// against the per-media bound, and what the first bytes say.
+    /// against the per-media bound, and what the first bytes say. A media
+    /// held under the shared V1/V2 key is judged as the device HOLDS it:
+    /// the head deciphered, as it is probed here and as it is written in
+    /// the documented archive.
     pub(crate) fn probe(&self, basename: &str) -> MediaProbe {
         let Some(entry) = self.media.get(basename) else {
             return MediaProbe::Absent;
         };
-        let kind = sniff_media(&entry.head).map(|sniffed| folder_kind(sniffed.kind));
+        let kind = {
+            let mut head = entry.head.clone();
+            if self.v1v2_decipher {
+                v1_v2_decipher_in_place(&mut head, &LUNII_V1_V2_GENERIC_KEY);
+            }
+            sniff_media(&head).map(|sniffed| folder_kind(sniffed.kind))
+        };
         if entry.byte_size > MAX_ARCHIVE_MEDIA_BYTES {
             return MediaProbe::Oversize { kind };
         }
@@ -209,8 +237,25 @@ impl ConvertedArchive {
                     options(zip::CompressionMethod::Stored),
                 )
                 .map_err(zip_error)?;
+            // A media held under the shared V1/V2 key comes out as the
+            // device holds it: its ciphered head read whole (one XXTEA
+            // array, deciphered), the rest of the file streamed as it is.
+            let region = if self.v1v2_decipher {
+                v1_v2_ciphered_prefix_len(byte_size as usize)
+            } else {
+                0
+            };
+            let mut head = Vec::with_capacity(region);
+            if data.take(region as u64).read_to_end(&mut head)? != region {
+                return Err(std::io::Error::other("a media is not the size it declared"));
+            }
+            if !head.is_empty() {
+                v1_v2_decipher_in_place(&mut head, &LUNII_V1_V2_GENERIC_KEY);
+                archive.write_all(&head)?;
+            }
             // Held to the size that was judged, on the bytes actually read.
-            let copied = std::io::copy(&mut data.take(byte_size + 1), &mut archive)?;
+            let tail = byte_size - region as u64;
+            let copied = region as u64 + std::io::copy(&mut data.take(tail + 1), &mut archive)?;
             if copied != byte_size {
                 return Err(std::io::Error::other("a media is not the size it declared"));
             }
@@ -290,8 +335,9 @@ impl Capture {
                 }
             }
             None => {
-                let mut head = Vec::with_capacity(MEDIA_SNIFF_BYTES);
-                data.take(MEDIA_SNIFF_BYTES as u64).read_to_end(&mut head)?;
+                let head_bytes = size.min(MEDIA_HEAD_BYTES as u64);
+                let mut head = Vec::with_capacity(head_bytes as usize);
+                data.take(head_bytes).read_to_end(&mut head)?;
                 self.heads.entry(name.to_string()).or_insert((size, head));
             }
         }
@@ -349,11 +395,15 @@ impl Capture {
             container,
             story_json,
             media,
+            // A pack with its descriptor is not a device pack: its media is
+            // the media the descriptor names, as the archive holds it.
+            v1v2_decipher: false,
         }
     }
 
     /// The files of a device pack under `root` (`""` or `folder/`): read in
-    /// the clear, and written as the descriptor of the same pack.
+    /// the clear — or deciphered under the key every Lunii V1/V2 shares —,
+    /// and written as the descriptor of the same pack.
     fn device_pack(&self, container: Container, root: &str) -> PickedArchive {
         let file = |names: &[&str]| {
             names
@@ -368,10 +418,32 @@ impl Capture {
         ) else {
             return PickedArchive::Unreadable;
         };
-        let index = match read_device_pack_index(ni, li, ri, si) {
-            Ok(index) => index,
-            Err(DevicePackIndexIssue::Ciphered) => return PickedArchive::CipheredPack,
+        // The decipher is the test for the key every Lunii V1/V2 shares: a
+        // table that deciphers to a readable one was held under that key,
+        // and the pack is the same pack in the clear. A table that does not
+        // is told for what it is. `ni` is never ciphered on such a device.
+        let (deciphered, index, v1v2_decipher) = match read_device_pack_index(ni, li, ri, si) {
+            Ok(index) => (None, index, false),
+            Err(DevicePackIndexIssue::Ciphered) => {
+                let mut li = li.clone();
+                let mut ri = ri.clone();
+                let mut si = si.clone();
+                v1_v2_decipher_in_place(&mut li, &LUNII_V1_V2_GENERIC_KEY);
+                v1_v2_decipher_in_place(&mut ri, &LUNII_V1_V2_GENERIC_KEY);
+                v1_v2_decipher_in_place(&mut si, &LUNII_V1_V2_GENERIC_KEY);
+                match read_device_pack_index(ni, &li, &ri, &si) {
+                    Ok(index) => (Some((li, ri, si)), index, true),
+                    Err(_) => return PickedArchive::CipheredPack,
+                }
+            }
             Err(_) => return PickedArchive::Unreadable,
+        };
+        // The identity is drawn from the tables as the pack HOLDS them:
+        // deciphered when it holds them deciphered, so the same pack, the
+        // same identity, clear or ciphered.
+        let index_files: [&Vec<u8>; 4] = match &deciphered {
+            Some((li, ri, si)) => [ni, li, ri, si],
+            None => [ni, li, ri, si],
         };
 
         let metadata: Option<Value> =
@@ -393,7 +465,7 @@ impl Capture {
             .or_else(|| metadata_text("uuid").and_then(|uuid| pack_uuid_of(&uuid)))
             // A pack that names itself nowhere is filed under an identity
             // drawn from its own index: the same pack, the same identity.
-            .unwrap_or_else(|| derived_pack_uuid(&[ni, li, ri, si]));
+            .unwrap_or_else(|| derived_pack_uuid(&index_files));
         let night_mode = self.whole.contains_key(&format!("{root}nm"));
 
         let pack = index.to_studio_pack(&pack_uuid, night_mode);
@@ -453,6 +525,7 @@ impl Capture {
             container,
             story_json,
             media,
+            v1v2_decipher,
         })
     }
 }
@@ -651,17 +724,20 @@ pub(crate) mod test_support {
     //! by the tests of the archive reader and of the creation flow.
     //!
     //! A pack is laid out by the application's own transcoder, so its files
-    //! are exactly the ones a device holds once deciphered. No cipher is
-    //! implemented anywhere here: a "ciphered" pack is the same files with
-    //! their heads scrambled, which is all a reader that deciphers nothing
-    //! can tell.
+    //! are exactly the ones a device holds once deciphered. A pack ciphered
+    //! under the key every Lunii V1/V2 shares is ciphered with the
+    //! application's own cipher ([`v1v2_ciphered_entries`]); a "ciphered"
+    //! pack under a key Rustory does not hold is the same files with their
+    //! heads scrambled ([`scrambled`]), which is all a decipher can tell.
 
     use std::io::Write;
     use std::path::Path;
 
     use crate::application::import_export::archive_creation::test_support::DEVICE_SOUND_HEADER;
     use crate::domain::device::{parse_canonical_pack_uuid, transcode_pack, StudioStoryPack};
-    use crate::infrastructure::device::to_device_image;
+    use crate::infrastructure::device::{
+        to_device_image, v1_v2_cipher_in_place, LUNII_V1_V2_GENERIC_KEY,
+    };
 
     /// The identity of the packs of these tests.
     pub const PACK_UUID: &str = "01a06ed9-2040-77c1-9e03-b8f429f4e954";
@@ -801,6 +877,22 @@ pub(crate) mod test_support {
             entries.push((format!("{path}.{extension}"), bytes.clone()));
         }
         entries
+    }
+
+    /// `entries` as a Lunii V1/V2 device holds them: the head of every file
+    /// but `ni` and `nm` ciphered under the key every V1 and V2 shares —
+    /// the application's own cipher, not a stand-in for one.
+    pub fn v1v2_ciphered_entries(entries: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+        entries
+            .into_iter()
+            .map(|(name, mut bytes)| {
+                let base = name.rsplit('/').next().unwrap_or(name.as_str());
+                if base != "ni" && base != "nm" {
+                    v1_v2_cipher_in_place(&mut bytes, &LUNII_V1_V2_GENERIC_KEY);
+                }
+                (name, bytes)
+            })
+            .collect()
     }
 
     /// `entries` as a device's cipher leaves them: the head of every file
@@ -1081,6 +1173,48 @@ mod tests {
             open_picked_archive(&sevenz_path),
             PickedArchive::CipheredPack
         ));
+    }
+
+    #[test]
+    fn a_pack_ciphered_under_the_key_every_v1_v2_shares_reads_as_the_clear_pack() {
+        let dir = tempfile::tempdir().expect("dir");
+        let pack = menu_pack();
+        // As a V1/V2 device stores it: the tables and the media ciphered
+        // under the shared key, `ni` in the clear — under the folder that
+        // bears the pack's name with its hyphens.
+        let ciphered = v1v2_ciphered_entries(device_entries(&pack, &format!("{PACK_UUID}/")));
+        let zip_path = dir.path().join("brigade.v1v2.zip");
+        write_zip(&zip_path, &ciphered);
+        for solid in [true, false] {
+            let sevenz_path = dir.path().join(format!("brigade-{solid}.v1v2.7z"));
+            write_7z(&sevenz_path, &ciphered, solid);
+            for path in [&zip_path, &sevenz_path] {
+                let archive = converted(open_picked_archive(path));
+                let descriptor: Value = serde_json::from_slice(&archive.story_json).expect("json");
+                // The pack names itself by its folder, and carries no title.
+                assert_eq!(descriptor["stageNodes"][0]["uuid"], PACK_UUID);
+                assert!(descriptor.get("title").is_none());
+                // The deciphered pack is the clear pack: every referenced
+                // media is what the clear pack says it is.
+                for (basename, _kind) in archive_referenced_media(&archive.story_json) {
+                    assert!(
+                        matches!(archive.probe(&basename), MediaProbe::Usable { .. }),
+                        "{basename} in {}",
+                        path.display()
+                    );
+                }
+                // The documented archive: the media byte for byte as the
+                // clear pack holds them — heads deciphered, tails untouched
+                // — and a graph that lays out as the very same pack.
+                let entries = documented(&archive, path, dir.path());
+                assert_eq!(media_bytes(&entries), sorted_media(&pack));
+                let read: StudioStoryPack =
+                    serde_json::from_slice(&entries["story.json"]).expect("pack");
+                let again = transcode_pack(&read).expect("transcode");
+                assert_eq!(again.ni, pack.ni);
+                assert_eq!(again.li, pack.li);
+            }
+        }
     }
 
     #[test]

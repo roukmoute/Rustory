@@ -10,8 +10,9 @@
 //! pass for the analysis, and written as the documented archive when the
 //! story is created, so that everything downstream (the extraction below,
 //! the retention, the device send) keeps ONE format to read. A device pack
-//! whose tables are ciphered is refused with its reason; nothing is ever
-//! deciphered.
+//! ciphered under the key every Lunii V1/V2 shares is deciphered under that
+//! key and read as the same pack in the clear; one ciphered under a key
+//! Rustory does not hold is refused with its reason.
 //!
 //! The phases:
 //!
@@ -95,9 +96,12 @@ const CONVERT_SEGMENT: u8 = 20;
 const EXTRACT_SEGMENT: u8 = 30;
 const PROMOTE_SEGMENT_END: u8 = 99;
 
-/// The verdict copy of a device pack whose tables are ciphered (frozen in
+/// The verdict copy of a device pack whose tables are ciphered under a key
+/// Rustory does not hold (frozen in
 /// `product-language.md#Structured-archive recognition copy`): what the
-/// archive is, what Rustory does not do with it, and the next gesture.
+/// archive is, what Rustory does not do with it, and the next gesture. A
+/// pack ciphered under the key every Lunii V1/V2 shares is deciphered and
+/// read, and never reaches this verdict.
 pub const CIPHERED_PACK_MESSAGE: &str = "L'archive contient un pack chiffré, tel qu'un appareil le stocke. Rustory ne déchiffre pas ce type de pack : choisis une archive de pack en clair.";
 
 /// The application-level outcome of analyzing a picked archive: the typed

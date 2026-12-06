@@ -116,9 +116,11 @@ const V3_REVERSE_ENGINEERING_REASON: &str = "Rétro-ingénierie du format en cou
 /// The frozen reason of the FLAM Gen1 write cell.
 const FLAM_WRITE_UNPROVEN_REASON: &str = "Écriture non prouvée sur matériel réel";
 
-/// The frozen reason of the V1/V2 archive-send cells: those cohorts
-/// cipher their packs with XXTEA, which this distribution has not
-/// ported (only the V3 AES pipeline is proven on real hardware).
+/// The frozen reason of the V1/V2 archive-send cells: the V1/V2 XXTEA cipher
+/// is ported and proven on the way IN — a pack archive ciphered under the
+/// key every V1/V2 shares is deciphered and read at import — but a send TO
+/// such a cohort is still the unproven part (only the V3 AES pipeline is
+/// proven on real hardware).
 const V1_V2_ARCHIVE_CIPHER_REASON: &str = "Chiffrement v1/v2 non pris en charge";
 
 /// THE official device support matrix of this distribution — activated
@@ -140,8 +142,9 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
             write_story: OperationSupport::Available,
             delete_story: OperationSupport::Available,
             // The archive-send transcodes + ciphers a STUdio `.zip`; the
-            // V1/V2 XXTEA cipher is not ported (round-trip writes copy
-            // opaque bytes and never needed it).
+            // V1/V2 XXTEA cipher is ported (the decipher of a pack archive
+            // at import) but a send to this cohort is unproven (round-trip
+            // writes copy opaque bytes and never needed it).
             send_archive: OperationSupport::NotAvailable {
                 reason: V1_V2_ARCHIVE_CIPHER_REASON,
             },
@@ -295,8 +298,9 @@ mod tests {
         assert!(ops.inspect_story);
         assert!(ops.import_story);
         assert!(ops.write_story);
-        // The archive-send stays closed: the V1/V2 XXTEA cipher is not
-        // ported — with the frozen reason on the cell.
+        // The archive-send stays closed: the V1/V2 XXTEA cipher is ported
+        // for the decipher at import, but a send to this cohort is unproven
+        // — with the frozen reason on the cell.
         assert!(!ops.send_archive);
         let line = official_device_support_matrix()
             .iter()
