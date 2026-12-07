@@ -103,8 +103,12 @@
   --text-secondary: var(--color-text-secondary);
 }
 
-/* Outline survives forced-color modes and component-specific shadows. */
-*:focus-visible {
+/* Outline survives forced-color modes and component-specific shadows.
+   An element the application itself brought the keyboard to — a card
+   reached with an arrow — shows the same ring on its own mark: a browser
+   that last saw a click keeps a focus moved by a script invisible. */
+*:focus-visible,
+[data-reached-by-keyboard]:focus {
   outline: 2px solid var(--color-action-primary);
   outline-offset: 3px;
 }

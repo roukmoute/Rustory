@@ -307,7 +307,8 @@
   background: #f5f8ef;
 }
 
-.device-story-card__focusable[role="button"]:focus-visible {
+.device-story-card__focusable[role="button"]:focus-visible,
+.device-story-card__focusable[role="button"][data-reached-by-keyboard]:focus {
   outline: 3px solid #1f7a55;
   outline-offset: -3px;
 }

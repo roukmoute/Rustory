@@ -617,6 +617,50 @@ describe("useCollectionSelection — what the keyboard reaches is shown", () => 
     return { shown, nextFrame };
   }
 
+  /** The items that say the keyboard brought the focus to them. */
+  const marked = (container: HTMLElement): Array<string | undefined> =>
+    [
+      ...container.querySelectorAll<HTMLElement>("[data-reached-by-keyboard]"),
+    ].map((item) => item.dataset.id);
+
+  it("marks the item an arrow reached, for its focus to show, and unmarks it when the focus goes on", () => {
+    const { key, item, getByRole, container } = show();
+    // A click gave b the focus: the browser draws no ring, and none is asked.
+    act(() => item("b").focus());
+    expect(marked(container)).toEqual([]);
+    key("b", { key: "ArrowRight" });
+    expect(marked(container)).toEqual(["c"]);
+    key("c", { key: "ArrowRight", ctrlKey: true });
+    expect(marked(container)).toEqual(["d"]);
+    // An arrow with nowhere to go still says where the keyboard is.
+    key("e", { key: "ArrowRight" });
+    expect(marked(container)).toEqual(["e"]);
+    act(() => getByRole("button", { name: "ailleurs" }).focus());
+    expect(marked(container)).toEqual([]);
+  });
+
+  it("keeps the mark while the window, not the item, loses the focus", () => {
+    const { key, item, container } = show();
+    key("b", { key: "ArrowRight" });
+    // Another window comes forward: the item hears a blur and stays the
+    // page's focused element.
+    act(() => {
+      item("c").dispatchEvent(new FocusEvent("blur"));
+    });
+    expect(document.activeElement).toBe(item("c"));
+    expect(marked(container)).toEqual(["c"]);
+    // Back, the focus goes on with the arrows: the mark follows it.
+    key("c", { key: "ArrowRight" });
+    expect(marked(container)).toEqual(["d"]);
+  });
+
+  it("marks the item that takes the focus of one that went away", () => {
+    const { rerender, props, item, container } = show();
+    act(() => item("b").focus());
+    rerender(<Items {...props} order={["a", "c", "d", "e"]} />);
+    expect(marked(container)).toEqual(["c"]);
+  });
+
   it("shows the whole card of the item an arrow reached, once the page has taken its shape", () => {
     const { shown, nextFrame } = watchScrolls();
     const { key } = show();

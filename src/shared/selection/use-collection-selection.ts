@@ -74,14 +74,30 @@ function isOverlayOpen(): boolean {
   return document.querySelector('dialog[open], [role="menu"]') !== null;
 }
 
+/** An item the keyboard reached stops saying so when the focus goes on. */
+function forgetReached(event: Event): void {
+  const item = event.currentTarget as HTMLElement;
+  // The WINDOW lost the focus, not the item: the keyboard is still there.
+  if (document.activeElement === item) return;
+  delete item.dataset.reachedByKeyboard;
+  item.removeEventListener("blur", forgetReached);
+}
+
 /**
  * Give the focus to an item the keyboard has reached, and show the whole of
  * it — its card, not only the part that takes the focus. The page is
  * scrolled once it has taken the shape the move gives it: the first
  * selection brings a bar of actions over the bottom of the page, and the
  * card must stop clear of it (its scroll margins say by how much).
+ *
+ * The item says the keyboard brought the focus there
+ * (`data-reached-by-keyboard`, while it keeps the focus), and its ring is
+ * drawn on that: a browser that last saw a click keeps a focus moved by a
+ * script invisible, and the user would not see where the arrows took them.
  */
 function reach(item: HTMLElement): void {
+  item.dataset.reachedByKeyboard = "";
+  item.addEventListener("blur", forgetReached);
   item.focus();
   requestAnimationFrame(() => {
     if (!item.isConnected) return;
