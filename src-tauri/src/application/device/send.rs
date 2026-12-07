@@ -8,15 +8,17 @@
 //!   SYNTHESIZED from the story's structure (`domain::device::story_pack`)
 //!   and its assets read from the node-media store.
 //!
-//! Both compose the proven V3 engine: authoritative re-scan + `send_archive`
-//! gate → [`transcode_pack`] → per-asset DEVICE NORMALIZATION
+//! Both compose the proven engine, per GENERATION: authoritative re-scan +
+//! `send_archive` gate → [`transcode_pack`] → per-asset DEVICE NORMALIZATION
 //! ([`to_device_image`] / [`to_device_audio`]: verbatim when already
 //! device-ready, converted/transcoded otherwise, refused when unprovable) →
-//! assembly for the device ([`V3PackAssembler`], with its `.md`) →
-//! [`DeviceV3PackWriter`]. The flow re-keys the ciphering for the TARGET
-//! device (its own `.md` content key), so a pack made for one device plays
-//! on another. Synchronous by design (the command hands it to
-//! `spawn_blocking`).
+//! assembly for the device (with its `.md` — the V3 [`V3PackAssembler`],
+//! AES under the device's own content key, or the V1/V2
+//! [`V1V2PackAssembler`], XXTEA under the key every V1/V2 shares, the
+//! per-device key forging the `bt`) → [`DeviceV3PackWriter`]. The flow
+//! re-keys the ciphering for the TARGET device (its own `.md`), so a pack
+//! made for one device plays on another. Synchronous by design (the command
+//! hands it to `spawn_blocking`).
 //!
 //! A story the device ALREADY holds as it is now is not written again, and
 //! a send finds that out in one of two ways ([`HeldProof`]):
@@ -40,16 +42,16 @@ use sha2::{Digest, Sha256};
 
 use crate::domain::device::{
     check_device_space, format_device_bytes, transcode_pack, DeviceFamily, DeviceProfile,
-    DeviceSpaceVerdict, FirmwareCohort, StudioStoryPack, SupportedOperation, TranscodedPack,
-    LUNII_PRIMARY_MARKER,
+    DeviceSpaceVerdict, FirmwareCohort, LuniiFirmwareCohort, StudioStoryPack, SupportedOperation,
+    TranscodedPack, LUNII_PRIMARY_MARKER,
 };
 use crate::domain::import::MAX_ARCHIVE_MEDIA_BYTES;
 use crate::domain::shared::AppError;
 use crate::domain::transfer::short_id_from_pack_uuid;
 use crate::infrastructure::device::{
     audio_is_device_ready, compute_device_key, pack_manifest, to_device_audio, to_device_image,
-    v3_media_rel_path, AssetConvertError, DeviceScanner, DeviceV3PackWriter, V3MediaKind,
-    V3PackAssembler, WriteProgress,
+    v3_media_rel_path, AssembledFile, AssetConvertError, DeviceScanner, DeviceV3PackWriter,
+    V1V2PackAssembler, V3MediaKind, V3PackAssembler, WriteProgress,
 };
 use crate::infrastructure::filesystem::{read_media, NodeMediaError, WEB_MAX_MEDIA_BYTES};
 
@@ -459,8 +461,8 @@ fn resolve_send_target(
     };
 
     // Fail-closed gate BEFORE any device mutation. The DEDICATED archive-send
-    // capability (the V3 pack engine) — never `write_story` (the round-trip
-    // of an imported pack), so opening one can never open the other.
+    // capability (the pack engine) — never `write_story` (the round-trip of
+    // an imported pack), so opening one can never open the other.
     check_operation_allowed(&profile, SupportedOperation::SendArchive)?;
     Ok((profile, mount_path))
 }
@@ -502,6 +504,33 @@ pub(crate) trait PackAssetSource {
     }
 }
 
+/// The pack's files AS THE RECEIVING GENERATION HOLDS THEM: V3 (AES `.md`
+/// key + IV, the SNU-forged 32-byte `bt`) and V1/V2 (the shared XXTEA key,
+/// no padding, the per-device-key `bt` forged from the ciphered `ri`) both
+/// answer the same two questions — the index files of a pack, and the file
+/// of one media — so the send engine branches on the generation exactly
+/// once, at the `.md`.
+enum PackAssembler {
+    V3(V3PackAssembler),
+    V1V2(V1V2PackAssembler),
+}
+
+impl PackAssembler {
+    fn index_files(&self, transcoded: &TranscodedPack) -> Vec<AssembledFile> {
+        match self {
+            Self::V3(assembler) => assembler.index_files(transcoded),
+            Self::V1V2(assembler) => assembler.index_files(transcoded),
+        }
+    }
+
+    fn media_file(&self, kind: V3MediaKind, device_name: &str, bytes: Vec<u8>) -> AssembledFile {
+        match self {
+            Self::V3(assembler) => assembler.media_file(kind, device_name, bytes),
+            Self::V1V2(assembler) => assembler.media_file(kind, device_name, bytes),
+        }
+    }
+}
+
 /// The engine proper, from a parsed pack + its asset source to the device.
 fn send_pack(
     writer: &dyn DeviceV3PackWriter,
@@ -518,9 +547,11 @@ fn send_pack(
     // Transcode the graph → binary index files + ordered asset lists.
     let transcoded = transcode_pack(pack).map_err(|_| pack_error("transcode"))?;
 
-    // The TARGET device's `.md` (content key + IV + SNU): it re-keys the pack
-    // for THIS device, and it is what names the device from one send to the
-    // next (its identifier follows its pack index, its metadata does not).
+    // The TARGET device's `.md`: it re-keys the pack for THIS device — a
+    // V3 one carries the content key + IV (+ the SNU the forged `bt` takes),
+    // a V1/V2 one the per-device key the forged `bt` is wrapped with — and
+    // it is what names the device from one send to the next (its identifier
+    // follows its pack index, its metadata does not).
     let md = std::fs::read(mount_path.join(LUNII_PRIMARY_MARKER))
         .map_err(|_| device_write_error("md_unreadable"))?;
     let device_key = compute_device_key(&md);
@@ -557,9 +588,27 @@ fn send_pack(
     // forged `bt`), then a first look at the device: nothing remembers this
     // send, but the device may hold the very pack all the same — sent before
     // sends were remembered, or from another computer. Nothing is written
-    // from here on unless the device turns out to hold something else.
-    let assembler =
-        V3PackAssembler::for_device(&md).map_err(|_| device_write_error("md_unreadable"))?;
+    // from here on unless the device turns out to hold something else. The
+    // assembler follows the device's GENERATION: V3 re-ciphers under the
+    // device's own content key (the SNU forges its `bt`); V1/V2 under the
+    // key every V1 and V2 shares (the per-device key from the `.md` forges
+    // the `bt` from the already-ciphered `ri` — no padding, the file lengths
+    // never change).
+    let assembler = match profile.firmware_cohort {
+        FirmwareCohort::Lunii(LuniiFirmwareCohort::V3) => PackAssembler::V3(
+            V3PackAssembler::for_device(&md).map_err(|_| device_write_error("md_unreadable"))?,
+        ),
+        FirmwareCohort::Lunii(LuniiFirmwareCohort::OrigineV1 | LuniiFirmwareCohort::MidGenV2) => {
+            PackAssembler::V1V2(
+                V1V2PackAssembler::for_device(&md)
+                    .map_err(|_| device_write_error("md_unreadable"))?,
+            )
+        }
+        // Fail closed: the capability gate refuses these before a write — a
+        // FLAM cannot receive a pack archive — but if one ever reaches this
+        // point, refuse with the write error rather than guess an assembler.
+        _ => return Err(device_write_error("md_unreadable")),
+    };
     let mut files = assembler.index_files(&transcoded);
     let index_file_count = files.len();
     let media = [
@@ -1268,7 +1317,10 @@ fn device_write_error(cause: &'static str) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infrastructure::device::{compute_device_identifier, MockDeviceScanner};
+    use crate::infrastructure::device::{
+        compute_device_identifier, v1_v2_cipher_in_place, v1_v2_decipher_in_place,
+        MockDeviceScanner, LUNII_V1_V2_GENERIC_KEY,
+    };
 
     const V1_METADATA_VERSION: u8 = 3;
     const V3_METADATA_VERSION: u8 = 7;
@@ -1288,6 +1340,9 @@ mod tests {
         calls: std::sync::Mutex<Vec<(String, usize)>>,
         written_bytes: std::sync::Mutex<u64>,
         free_space: Option<u64>,
+        /// The files of the LAST `write_pack` call, verbatim — the regime
+        /// assertions read them (ciphering, padding, the forged `bt`).
+        last_files: std::sync::Mutex<Vec<crate::infrastructure::device::AssembledFile>>,
     }
     impl RecordingWriter {
         fn with_free_space(bytes: u64) -> Self {
@@ -1313,6 +1368,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((pack_uuid.to_string(), files.len()));
+            *self.last_files.lock().unwrap() = files.to_vec();
             // What the volume gains: every file of the pack, each on a path
             // of its own.
             let total: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
@@ -1349,10 +1405,12 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_v1_cohort_at_the_dedicated_gate_even_though_it_may_write_story() {
-        // V1's matrix line opens `write_story` (round-trip) but CLOSES
-        // `send_archive` (XXTEA not ported) — the refusal proves the send
-        // service consults the DEDICATED capability, not `write_story`.
+    fn passes_the_v1_gate_then_fails_honestly_on_an_unreadable_archive() {
+        // V1's matrix line OPENS `send_archive` alongside the round-trip
+        // `write_story` — the flow must get PAST the capability gate (no
+        // DEVICE_UNSUPPORTED) and only then refuse the unreadable source
+        // archive. (V3's twin covers the other direction: a device whose
+        // `write_story` is closed still passes this gate.)
         let scanner = MockDeviceScanner::new();
         scanner.enqueue_supported_lunii(V1_METADATA_VERSION);
         let writer = RecordingWriter::default();
@@ -1362,11 +1420,10 @@ mod tests {
         };
         let err =
             send_archive_to_device(&scanner, &writer, &req, Duration::from_millis(200), &|_| {})
-                .expect_err("V1 must refuse the archive send");
+                .expect_err("missing archive refuses");
         let v = serde_json::to_value(&err).unwrap();
-        assert_eq!(v["code"], "DEVICE_UNSUPPORTED");
-        assert_eq!(v["details"]["source"], "capability_gate");
-        assert_eq!(v["details"]["operation"], "send_archive");
+        assert_eq!(v["code"], "DEVICE_WRITE_FAILED");
+        assert_eq!(v["details"]["source"], "archive");
         assert!(
             writer.calls.lock().unwrap().is_empty(),
             "no write attempted"
@@ -1543,7 +1600,7 @@ mod tests {
         run_migrations(&mut db).expect("migrate");
         let card = accept_structured_archive_creation(&mut db, app_data.path(), &zip)
             .expect("import the archive");
-        assert!(card.sendable, "an imported archive must be V3-sendable");
+        assert!(card.sendable, "an imported archive must be sendable");
 
         // 2. Resolve the retained archive by story id — EXACTLY what the
         //    `send_pack_to_device` command does (no path from the UI).
@@ -1609,17 +1666,29 @@ mod tests {
     /// with the mount's `.md` → writer) without hardware.
     fn scratch_v3_mount() -> (tempfile::TempDir, MockDeviceScanner, String) {
         let dir = tempfile::tempdir().expect("mount dir");
-        let (scanner, identifier) = scratch_v3_mount_at(dir.path());
+        let (scanner, identifier) = scratch_mount_at(dir.path(), scratch_v3_md());
+        (dir, scanner, identifier)
+    }
+
+    /// A scratch V1/V2 mount: the 512-byte `.md` of
+    /// [`scratch_v1v2_md`] for the given metadata version (3 = V1, 6 = V2),
+    /// plus `.pi` + `.bt` and a mock scanner report pointing at it — the
+    /// whole engine on a V1/V2 cohort, without hardware.
+    fn scratch_v1v2_mount(metadata_version: u8) -> (tempfile::TempDir, MockDeviceScanner, String) {
+        let dir = tempfile::tempdir().expect("mount dir");
+        let (scanner, identifier) = scratch_mount_at(dir.path(), scratch_v1v2_md(metadata_version));
         (dir, scanner, identifier)
     }
 
     /// Seed (or re-seed the markers of) a V3 scratch mount at `root` and a
-    /// mock scanner report pointing at it. The mock identity is derived from
-    /// the report's `.pi` bytes + serial, like the production scanner's.
+    /// mock scanner report pointing at it.
     fn scratch_v3_mount_at(root: &Path) -> (MockDeviceScanner, String) {
-        use crate::domain::device::{LUNII_BINARY_TOKEN_MARKER, LUNII_DEVICE_ID_MARKER};
-        use crate::infrastructure::device::{CandidateFacts, DeviceCandidate, DeviceScanReport};
+        scratch_mount_at(root, scratch_v3_md())
+    }
 
+    /// A deterministic 256-byte v7 `.md`: version byte 7, the SNU hex at
+    /// 0x1A, the key/IV region at 0x40.
+    fn scratch_v3_md() -> Vec<u8> {
         let mut md = vec![0u8; 256];
         md[0] = V3_METADATA_VERSION;
         for (i, b) in md.iter_mut().enumerate().skip(0x1A).take(14) {
@@ -1628,6 +1697,42 @@ mod tests {
         for (i, b) in md.iter_mut().enumerate().skip(0x40).take(32) {
             *b = i as u8;
         }
+        md
+    }
+
+    /// The 16-byte device key the scratch V1/V2 `.md`s carry.
+    const SCRATCH_V1V2_DEVICE_KEY: [u8; 16] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x0F,
+    ];
+
+    /// A deterministic 512-byte V1/V2 `.md` for the given metadata version:
+    /// the version byte + the 256-byte block at 0x100 carrying
+    /// [`SCRATCH_V1V2_DEVICE_KEY`] the way the devices carry it (the two
+    /// 8-byte halves swapped, ciphered under the key every V1 and V2
+    /// shares).
+    fn scratch_v1v2_md(metadata_version: u8) -> Vec<u8> {
+        let mut block = [0u8; 256];
+        block[0..8].copy_from_slice(&SCRATCH_V1V2_DEVICE_KEY[8..16]);
+        block[8..16].copy_from_slice(&SCRATCH_V1V2_DEVICE_KEY[0..8]);
+        for (i, byte) in block[16..].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        v1_v2_cipher_in_place(&mut block, &LUNII_V1_V2_GENERIC_KEY);
+        let mut md = vec![0u8; 512];
+        md[0] = metadata_version;
+        md[0x100..0x200].copy_from_slice(&block);
+        md
+    }
+
+    /// Seed (or re-seed the markers of) a scratch mount at `root` with the
+    /// given `.md` bytes + `.pi` + `.bt`, and a mock scanner report pointing
+    /// at it. The mock identity is derived from the report's `.pi` bytes +
+    /// serial, like the production scanner's.
+    fn scratch_mount_at(root: &Path, md: Vec<u8>) -> (MockDeviceScanner, String) {
+        use crate::domain::device::{LUNII_BINARY_TOKEN_MARKER, LUNII_DEVICE_ID_MARKER};
+        use crate::infrastructure::device::{CandidateFacts, DeviceCandidate, DeviceScanReport};
+
         std::fs::write(root.join(LUNII_PRIMARY_MARKER), &md).expect(".md");
         // An EMPTY `.pi` on first seeding (a whole number of 16-byte entries —
         // the real writer refuses a fragment); the scanner report carries the
@@ -1724,6 +1829,77 @@ mod tests {
             *progress.last().unwrap(),
             99,
             "the recorded write completes"
+        );
+    }
+
+    #[test]
+    fn sends_a_story_pack_to_a_v1_cohort_under_the_v1v2_regime() {
+        // V1's matrix line OPENS `send_archive`: the whole engine (gate →
+        // V1/V2 assembly → writer) runs on a mock V1 mount, and the written
+        // files follow the V1/V2 regime — the shared XXTEA key on every
+        // content head, NO padding (a file's length never changes), the
+        // per-device key from the `.md` on the forged `bt`.
+        let (_mount, scanner, device_identifier) = scratch_v1v2_mount(V1_METADATA_VERSION);
+        let (media, audio_name, image_name) = scratch_media_store();
+        let pack = scratch_story_pack(&audio_name, &image_name);
+        let writer = RecordingWriter::default();
+        let out = send_story_pack_to_device(
+            &scanner,
+            &writer,
+            &SendStoryPackRequest {
+                device_identifier,
+                pack,
+                media_dir: media.path().to_path_buf(),
+            },
+            Duration::from_millis(500),
+            &|_| {},
+        )
+        .expect("the V1 gate opens and the send completes");
+        assert_eq!(out.pack_uuid, STORY_ID);
+        assert_eq!((out.image_count, out.audio_count), (1, 1));
+
+        let files = writer.last_files.lock().unwrap().clone();
+        let file = |path: &str| files.iter().find(|f| f.rel_path == path).expect(path);
+
+        // No padding at all: the ri of one image stays 12 bytes (the V3
+        // regime would have zero-padded it to 16), and deciphered under the
+        // shared key it names the image, entry for entry.
+        assert_eq!(file("ri").bytes.len(), 12, "V1/V2 does not pad the ri");
+        let mut ri = file("ri").bytes.clone();
+        v1_v2_decipher_in_place(&mut ri, &LUNII_V1_V2_GENERIC_KEY);
+        assert_eq!(ri, b"000\\5678EF01");
+
+        // The forged bt: the WHOLE (ciphered) ri re-ciphered under the
+        // per-device key — the device's own invariant (decipher(bt,
+        // device_key) == ri[0..64], the whole ri when it is under 64).
+        assert_eq!(
+            file("bt").bytes.len(),
+            12,
+            "a 12-byte ri carries a 12-byte bt"
+        );
+        let mut bt = file("bt").bytes.clone();
+        v1_v2_decipher_in_place(&mut bt, &SCRATCH_V1V2_DEVICE_KEY);
+        assert_eq!(bt, file("ri").bytes, "decipher(bt, device_key) == ri");
+
+        // The media: the device-format conversion ran (a BMP, a bare MP3),
+        // then the V1/V2 head region ciphered under the shared key. Recompute
+        // each expected file and compare byte-for-byte — the length is the
+        // encoder's length, nothing padded.
+        let png = std::fs::read(media.path().join(&image_name)).expect("png");
+        let mut expected_bmp = to_device_image(&png).expect("device image");
+        v1_v2_cipher_in_place(&mut expected_bmp, &LUNII_V1_V2_GENERIC_KEY);
+        assert_eq!(
+            file("rf/000/5678EF01").bytes.as_slice(),
+            expected_bmp.as_slice(),
+            "the image is device-format, head ciphered, length unchanged"
+        );
+        let wav = std::fs::read(media.path().join(&audio_name)).expect("wav");
+        let mut expected_mp3 = to_device_audio(&wav).expect("device audio");
+        v1_v2_cipher_in_place(&mut expected_mp3, &LUNII_V1_V2_GENERIC_KEY);
+        assert_eq!(
+            file("sf/000/1234ABCD").bytes.as_slice(),
+            expected_mp3.as_slice(),
+            "the audio is device-format, head ciphered, length unchanged"
         );
     }
 

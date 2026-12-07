@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn from_outcome_maps_supported_v1_with_send_archive_disabled() {
+    fn from_outcome_maps_supported_v1_with_send_archive_enabled() {
         let outcome = ConnectedLuniiOutcome::Supported(
             match crate::domain::device::classify_lunii(3, true, true, "id") {
                 crate::domain::device::DeviceProfileClassification::Supported(p) => p,
@@ -287,9 +287,10 @@ mod tests {
         let v = serde_json::to_value(&dto).expect("ser");
         assert_eq!(v["firmwareCohort"], "origineV1");
         assert_eq!(v["supportedOperations"]["writeStory"], true);
-        // The V1/V2 XXTEA cipher is ported for the decipher at import, but
-        // a send TO this cohort is unproven: no archive send there.
-        assert_eq!(v["supportedOperations"]["sendArchive"], false);
+        // The V1/V2 XXTEA send pipeline (the key every V1/V2 shares + the
+        // per-device key on the forged `bt`) is proven: the archive send
+        // opens alongside the round-trip write, each on its own gate.
+        assert_eq!(v["supportedOperations"]["sendArchive"], true);
     }
 
     #[test]

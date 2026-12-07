@@ -174,22 +174,20 @@ fn device_limit_reasons_are_frozen_on_the_official_lines() {
         flam.support.send_archive.reason(),
         Some("Écriture non prouvée sur matériel réel")
     );
-    // The V1/V2 archive-send cells carry the XXTEA-not-ported reason —
-    // and the V3 cell carries NONE (the dedicated pipeline is open).
+    // The archive-send cells carry NO reason on every Lunii cohort — the
+    // dedicated pipeline is open (V1/V2: the shared XXTEA key + the
+    // per-device key on the forged `bt`; V3: the device's own AES key).
     for cohort in [
         LuniiFirmwareCohort::OrigineV1,
         LuniiFirmwareCohort::MidGenV2,
+        LuniiFirmwareCohort::V3,
     ] {
         let line = official_device_support_matrix()
             .iter()
             .find(|line| line.cohort == FirmwareCohort::Lunii(cohort))
-            .expect("V1/V2 line");
-        assert_eq!(
-            line.support.send_archive.reason(),
-            Some("Chiffrement v1/v2 non pris en charge")
-        );
+            .expect("Lunii line");
+        assert_eq!(line.support.send_archive.reason(), None);
     }
-    assert_eq!(v3.support.send_archive.reason(), None);
 }
 
 #[test]

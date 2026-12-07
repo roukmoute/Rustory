@@ -116,13 +116,6 @@ const V3_REVERSE_ENGINEERING_REASON: &str = "Rétro-ingénierie du format en cou
 /// The frozen reason of the FLAM Gen1 write cell.
 const FLAM_WRITE_UNPROVEN_REASON: &str = "Écriture non prouvée sur matériel réel";
 
-/// The frozen reason of the V1/V2 archive-send cells: the V1/V2 XXTEA cipher
-/// is ported and proven on the way IN — a pack archive ciphered under the
-/// key every V1/V2 shares is deciphered and read at import — but a send TO
-/// such a cohort is still the unproven part (only the V3 AES pipeline is
-/// proven on real hardware).
-const V1_V2_ARCHIVE_CIPHER_REASON: &str = "Chiffrement v1/v2 non pris en charge";
-
 /// THE official device support matrix of this distribution — activated
 /// line by line, never wholesale (every line carries its own
 /// justification, mirroring `device-support-profile.md`).
@@ -130,7 +123,11 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
     // Lunii Origine v1 (metadata v3) ✅✅✅✅ — the write gate accepts
     // the round-trip of an imported pack (opaque bytes already in
     // device format), the safest possible write: it reproduces what
-    // the device held.
+    // the device held. The ARCHIVE-SEND opens too: the V1/V2 pipeline
+    // (XXTEA under the key every V1/V2 shares, no padding, the
+    // per-device key forging the `bt` from the ciphered `ri`) is
+    // cross-checked byte-for-byte against the reference tools
+    // (Lunii.QT, STUdio) and a real V2 store pack.
     DeviceSupportLine {
         family: DeviceFamily::Lunii,
         cohort: FirmwareCohort::Lunii(LuniiFirmwareCohort::OrigineV1),
@@ -141,19 +138,16 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
             import_story: OperationSupport::Available,
             write_story: OperationSupport::Available,
             delete_story: OperationSupport::Available,
-            // The archive-send transcodes + ciphers a STUdio `.zip`; the
-            // V1/V2 XXTEA cipher is ported (the decipher of a pack archive
-            // at import) but a send to this cohort is unproven (round-trip
-            // writes copy opaque bytes and never needed it).
-            send_archive: OperationSupport::NotAvailable {
-                reason: V1_V2_ARCHIVE_CIPHER_REASON,
-            },
+            send_archive: OperationSupport::Available,
             // The `.pi` index is written by every transfer on these cohorts.
             reorder_stories: OperationSupport::Available,
         },
     },
     // Lunii Mid-Gen v2 (metadata v6) ✅✅✅✅ — same round-trip write
-    // support as Origine v1.
+    // support as Origine v1, and the same archive-send: the V1/V2
+    // pipeline is generation-agnostic (one shared XXTEA key, the
+    // per-device key from the `.md`), V1 and V2 differ only in the
+    // metadata format version.
     DeviceSupportLine {
         family: DeviceFamily::Lunii,
         cohort: FirmwareCohort::Lunii(LuniiFirmwareCohort::MidGenV2),
@@ -164,9 +158,7 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
             import_story: OperationSupport::Available,
             write_story: OperationSupport::Available,
             delete_story: OperationSupport::Available,
-            send_archive: OperationSupport::NotAvailable {
-                reason: V1_V2_ARCHIVE_CIPHER_REASON,
-            },
+            send_archive: OperationSupport::Available,
             // The `.pi` index is written by every transfer on these cohorts.
             reorder_stories: OperationSupport::Available,
         },
@@ -298,18 +290,16 @@ mod tests {
         assert!(ops.inspect_story);
         assert!(ops.import_story);
         assert!(ops.write_story);
-        // The archive-send stays closed: the V1/V2 XXTEA cipher is ported
-        // for the decipher at import, but a send to this cohort is unproven
-        // — with the frozen reason on the cell.
-        assert!(!ops.send_archive);
+        // The archive-send OPENS with the round-trip write: the V1/V2
+        // pipeline (shared XXTEA key + per-device-key `bt`) is proven
+        // against the reference tools and a real store pack — both
+        // mutations stay independently gated, as on V3.
+        assert!(ops.send_archive);
         let line = official_device_support_matrix()
             .iter()
             .find(|line| line.cohort == FirmwareCohort::Lunii(LuniiFirmwareCohort::OrigineV1))
             .expect("V1 line");
-        assert_eq!(
-            line.support.send_archive.reason(),
-            Some("Chiffrement v1/v2 non pris en charge")
-        );
+        assert!(line.support.send_archive.is_available());
     }
 
     #[test]
@@ -319,15 +309,12 @@ mod tests {
         assert!(ops.inspect_story);
         assert!(ops.import_story);
         assert!(ops.write_story);
-        assert!(!ops.send_archive);
+        assert!(ops.send_archive);
         let line = official_device_support_matrix()
             .iter()
             .find(|line| line.cohort == FirmwareCohort::Lunii(LuniiFirmwareCohort::MidGenV2))
             .expect("V2 line");
-        assert_eq!(
-            line.support.send_archive.reason(),
-            Some("Chiffrement v1/v2 non pris en charge")
-        );
+        assert!(line.support.send_archive.is_available());
     }
 
     #[test]
