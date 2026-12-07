@@ -13,6 +13,11 @@ import {
 import type { AppError } from "../../../shared/errors/app-error";
 import type { DeviceStoryDto } from "../../../shared/ipc-contracts/device-library";
 import {
+  selectionIntentOfClick,
+  type ItemSelectionMode,
+} from "../../../shared/selection/collection-selection";
+import { useCollectionSelection } from "../../../shared/selection/use-collection-selection";
+import {
   movePackUuid,
   placePackUuid,
 } from "../../../shared/ipc-contracts/device-reorder";
@@ -76,6 +81,12 @@ export interface DeviceStoryCollectionProps {
    *  action). When omitted, the cards stay non-interactive — listing only,
    *  the pre-inspection behavior. */
   onSelectStory?: (uuid: string, mode: DeviceStorySelectionMode) => void;
+  /** Select SEVERAL device stories at once — a range between two clicks, or
+   *  every story shown: `replace` makes them the selection, `add` adds them
+   *  to it. Absent: the range gestures and Ctrl+A do nothing. */
+  onSelectStories?: (uuids: readonly string[], mode: "replace" | "add") => void;
+  /** Empty the selection (Escape). Absent: Escape does nothing. */
+  onClearSelection?: () => void;
   /** Re-run the device-library read (recovery action on the error state). */
   onRetry: () => void;
   /** Write a new wheel order: the COMPLETE list of the device's visible
@@ -126,6 +137,8 @@ export function DeviceStoryCollection({
   deviceLabel,
   selectedUuids = EMPTY_UUIDS,
   onSelectStory,
+  onSelectStories,
+  onClearSelection,
   onRetry,
   onReorder,
   reorderLocked = false,
@@ -218,6 +231,32 @@ export function DeviceStoryCollection({
     }
   });
 
+  const normalizedQuery = normalizeSearch(query.trim());
+  const hasSearch = normalizedQuery.length > 0;
+  // Filtering only: the device's physical wheel order remains authoritative.
+  const shownEntries =
+    state.kind === "ready"
+      ? state.stories
+          .map((story, index) => ({ story, index }))
+          .filter(
+            ({ story }) =>
+              !hasSearch ||
+              normalizeSearch(story.title ?? "").includes(normalizedQuery) ||
+              normalizeSearch(story.shortId).includes(normalizedQuery),
+          )
+      : [];
+  // The gestures of a file manager over the stories SHOWN, in the order
+  // they are shown: a range between two clicks, Ctrl+A, Escape. A search
+  // narrows them all — what it hides is never selected.
+  const handleSelect = useCollectionSelection({
+    order: shownEntries.map(({ story }) => story.uuid),
+    selectedCount: selectedUuids.size,
+    onSelectOne: onSelectStory,
+    onSelectMany: onSelectStories,
+    onClear: onClearSelection,
+  });
+
+  // (Every hook above this line: nothing below is one.)
   if (state.kind === "idle") {
     return null;
   }
@@ -237,20 +276,6 @@ export function DeviceStoryCollection({
   const heading = deviceLabel
     ? `Histoires sur l'appareil — ${deviceLabel}`
     : "Histoires sur l'appareil";
-  const normalizedQuery = normalizeSearch(query.trim());
-  const hasSearch = normalizedQuery.length > 0;
-  // Filtering only: the device's physical wheel order remains authoritative.
-  const shownEntries =
-    state.kind === "ready"
-      ? state.stories
-          .map((story, index) => ({ story, index }))
-          .filter(
-            ({ story }) =>
-              !hasSearch ||
-              normalizeSearch(story.title ?? "").includes(normalizedQuery) ||
-              normalizeSearch(story.shortId).includes(normalizedQuery),
-          )
-      : [];
 
   // The wheel order is the order of the VISIBLE entries only: hidden entries
   // live in another device file and never move here.
@@ -415,7 +440,9 @@ export function DeviceStoryCollection({
    *  the way to move a story without a pointer. */
   const handleKeyDown = (event: React.KeyboardEvent<HTMLUListElement>): void => {
     if (event.key === "Escape" && pressRef.current?.dragging) {
-      // Give up the drag in progress: nothing moves.
+      // Give up the drag in progress: nothing moves — and the key is spent,
+      // it does not also empty the selection.
+      event.preventDefault();
       pressRef.current = null;
       stopAutoScroll();
       setDrag(null);
@@ -574,8 +601,19 @@ export function DeviceStoryCollection({
                   <span aria-hidden="true">+</span>clic (ou{" "}
                   <kbd className="device-story-collection__kbd">Cmd</kbd>
                   <span aria-hidden="true">+</span>clic sur macOS) pour en
-                  sélectionner plusieurs et les copier ou les supprimer en une
-                  fois.
+                  ajouter ou en retirer une.{" "}
+                  <kbd className="device-story-collection__kbd">Maj</kbd>
+                  <span aria-hidden="true">+</span>clic (ou{" "}
+                  <kbd className="device-story-collection__kbd">Alt</kbd>
+                  <span aria-hidden="true">+</span>clic) pour sélectionner
+                  toutes les histoires entre deux clics.{" "}
+                  <kbd className="device-story-collection__kbd">Ctrl</kbd>
+                  <span aria-hidden="true">+</span>
+                  <kbd className="device-story-collection__kbd">A</kbd> pour
+                  sélectionner toutes les histoires affichées,{" "}
+                  <kbd className="device-story-collection__kbd">Échap</kbd>{" "}
+                  pour tout désélectionner. Plusieurs histoires sélectionnées
+                  se copient ou se suppriment en une fois.
                 </p>
               ) : null}
               {onReorder !== undefined ? (
@@ -689,7 +727,9 @@ export function DeviceStoryCollection({
                         selectedUuids.has(story.uuid)
                       }
                       selectionSize={selectedUuids.size}
-                      onSelect={onSelectStory}
+                      onSelect={
+                        onSelectStory !== undefined ? handleSelect : undefined
+                      }
                     />
                   </li>
                 );
@@ -710,8 +750,9 @@ interface DeviceStoryCardProps {
    *  library's card. */
   selectionSize: number;
   /** When provided, the card is an interactive selection control; when
-   *  omitted, it renders as a static, listing-only entry. */
-  onSelect?: (uuid: string, mode: DeviceStorySelectionMode) => void;
+   *  omitted, it renders as a static, listing-only entry. It is told what
+   *  the gesture asked for — the gestures of a file manager. */
+  onSelect?: (uuid: string, mode: ItemSelectionMode) => void;
 }
 
 /**
@@ -754,13 +795,15 @@ function DeviceStoryCard({
   const coverUrl = story.coverDataUrl ?? catalogCover;
 
   const handleClick = (event: React.MouseEvent<HTMLDivElement>): void => {
-    // Shift+click (range selection) is out of scope, exactly like the local
-    // library — swallow it so it never falls through to a silent replace.
-    if (event.shiftKey) {
+    const intent = selectionIntentOfClick(event);
+    if (intent === "range" || intent === "addRange") {
+      // Every story from the last one picked to this one: the collection
+      // knows the order they are shown in, and draws the range.
       event.preventDefault();
+      onSelect?.(story.uuid, intent);
       return;
     }
-    if (event.metaKey || event.ctrlKey) {
+    if (intent === "toggle") {
       onSelect?.(story.uuid, "toggle");
       return;
     }
@@ -794,7 +837,8 @@ function DeviceStoryCard({
     // Ctrl+click.
     if (event.key === " " || event.key === "Spacebar") {
       event.preventDefault();
-      onSelect?.(story.uuid, "toggle");
+      // Shift+Space is the keyboard's Shift+click: the range up to here.
+      onSelect?.(story.uuid, event.shiftKey ? "range" : "toggle");
       return;
     }
     if (event.key === "Enter") {

@@ -1489,6 +1489,17 @@ export function LibraryRoute(): React.JSX.Element {
     });
   };
 
+  // Several device stories at once — a range between two clicks, or every
+  // story shown.
+  const handleSelectDeviceStories = (
+    uuids: readonly string[],
+    mode: "replace" | "add",
+  ): void => {
+    setSelectedDeviceUuids((prev) =>
+      mode === "replace" ? new Set(uuids) : new Set([...prev, ...uuids]),
+    );
+  };
+
   const handleClearDeviceSelection = (): void => {
     setSelectedDeviceUuids(EMPTY_DEVICE_SELECTION);
   };
@@ -2334,6 +2345,12 @@ export function LibraryRoute(): React.JSX.Element {
                   ? selectedDeviceUuids
                   : EMPTY_DEVICE_SELECTION,
                 onSelectStory: canInspect ? handleSelectDeviceStory : undefined,
+                onSelectStories: canInspect
+                  ? handleSelectDeviceStories
+                  : undefined,
+                onClearSelection: canInspect
+                  ? handleClearDeviceSelection
+                  : undefined,
                 onRetry: deviceLibrary.refresh,
                 onReorder:
                   reorderableDeviceId !== null

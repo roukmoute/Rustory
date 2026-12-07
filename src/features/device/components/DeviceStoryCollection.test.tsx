@@ -379,7 +379,7 @@ describe("<DeviceStoryCollection />", () => {
       />,
     );
     expect(
-      screen.queryByText(/pour en sélectionner plusieurs/i),
+      screen.queryByText(/pour en ajouter ou en retirer une/i),
     ).not.toBeInTheDocument();
     rerender(
       <DeviceStoryCollection
@@ -390,9 +390,150 @@ describe("<DeviceStoryCollection />", () => {
         onRetry={() => {}}
       />,
     );
-    expect(
-      screen.getByText(/pour en sélectionner plusieurs/i),
-    ).toBeInTheDocument();
+    // Every gesture of a file manager is said where several are selected.
+    const hint = screen.getByText(/pour en ajouter ou en retirer une/i);
+    expect(hint).toHaveTextContent(
+      "Maj+clic (ou Alt+clic) pour sélectionner toutes les histoires entre deux clics.",
+    );
+    expect(hint).toHaveTextContent(
+      "Ctrl+A pour sélectionner toutes les histoires affichées, Échap pour tout désélectionner.",
+    );
+  });
+
+  // ----- The gestures of a file manager -----
+
+  const readyFive: DeviceLibraryState = {
+    kind: "ready",
+    deviceIdentifier: "0123456789abcdef0123456789abcdef",
+    stories: [
+      makeStory({ uuid: "u1", shortId: "0000AAAA", title: "Le renard" }),
+      makeStory({ uuid: "u2", shortId: "0000BBBB", title: "La lune" }),
+      makeStory({ uuid: "u3", shortId: "0000CCCC", title: "Le loup" }),
+      makeStory({ uuid: "u4", shortId: "0000DDDD", title: "La mer" }),
+      makeStory({ uuid: "u5", shortId: "0000EEEE", title: "Le renardeau" }),
+    ],
+  };
+
+  function renderSelectable(
+    extra: Partial<React.ComponentProps<typeof DeviceStoryCollection>> = {},
+  ) {
+    const onSelectStory = vi.fn();
+    const onSelectStories = vi.fn();
+    const onClearSelection = vi.fn();
+    const view = render(
+      <DeviceStoryCollection
+        state={readyFive}
+        isRefreshing={false}
+        onRetry={() => {}}
+        selectedUuids={new Set()}
+        onSelectStory={onSelectStory}
+        onSelectStories={onSelectStories}
+        onClearSelection={onClearSelection}
+        {...extra}
+      />,
+    );
+    return { ...view, onSelectStory, onSelectStories, onClearSelection };
+  }
+
+  const cardOf = (shortId: string) =>
+    screen.getByRole("button", { name: new RegExp(`identifiant ${shortId}`, "i") });
+
+  it("Shift+click selects every story from the last one picked to this one, in the wheel's order", () => {
+    const { onSelectStory, onSelectStories } = renderSelectable();
+    fireEvent.click(cardOf("0000BBBB"));
+    expect(onSelectStory).toHaveBeenLastCalledWith("u2", "replace");
+    fireEvent.click(cardOf("0000DDDD"), { shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(
+      ["u2", "u3", "u4"],
+      "replace",
+    );
+    // Backwards from the same story.
+    fireEvent.click(cardOf("0000AAAA"), { shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["u1", "u2"], "replace");
+    expect(onSelectStory).toHaveBeenCalledTimes(1);
+  });
+
+  it("Alt+click selects the same range, and Ctrl held with it adds the range", () => {
+    const { onSelectStories } = renderSelectable();
+    fireEvent.click(cardOf("0000AAAA"));
+    fireEvent.click(cardOf("0000CCCC"), { altKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(
+      ["u1", "u2", "u3"],
+      "replace",
+    );
+    fireEvent.click(cardOf("0000EEEE"), { ctrlKey: true });
+    fireEvent.click(cardOf("0000DDDD"), { ctrlKey: true, shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["u4", "u5"], "add");
+  });
+
+  it("Shift+Space selects the range from the keyboard", async () => {
+    const user = userEvent.setup();
+    const { onSelectStories } = renderSelectable();
+    cardOf("0000AAAA").focus();
+    await user.keyboard(" ");
+    cardOf("0000CCCC").focus();
+    await user.keyboard("{Shift>} {/Shift}");
+    expect(onSelectStories).toHaveBeenLastCalledWith(
+      ["u1", "u2", "u3"],
+      "replace",
+    );
+  });
+
+  it("draws a range, and selects everything, only over what a search still shows", async () => {
+    const user = userEvent.setup();
+    const { onSelectStories } = renderSelectable();
+    await user.type(screen.getByRole("searchbox"), "renard");
+    (document.activeElement as HTMLElement).blur();
+    // Shown: Le renard (u1), Le renardeau (u5).
+    fireEvent.click(cardOf("0000AAAA"));
+    fireEvent.click(cardOf("0000EEEE"), { shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["u1", "u5"], "replace");
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["u1", "u5"], "replace");
+  });
+
+  it("Ctrl+A selects every story shown, and Escape empties the selection", () => {
+    const { onSelectStories, onClearSelection, rerender } = renderSelectable();
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(
+      ["u1", "u2", "u3", "u4", "u5"],
+      "replace",
+    );
+    // Nothing selected yet: Escape has nothing to empty.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClearSelection).not.toHaveBeenCalled();
+    rerender(
+      <DeviceStoryCollection
+        state={readyFive}
+        isRefreshing={false}
+        onRetry={() => {}}
+        selectedUuids={new Set(["u1", "u2"])}
+        onSelectStory={vi.fn()}
+        onSelectStories={onSelectStories}
+        onClearSelection={onClearSelection}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClearSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it("arms neither key on a list that takes no selection", () => {
+    const onSelectStories = vi.fn();
+    const onClearSelection = vi.fn();
+    render(
+      <DeviceStoryCollection
+        state={readyFive}
+        isRefreshing={false}
+        onRetry={() => {}}
+        selectedUuids={new Set(["u1"])}
+        onSelectStories={onSelectStories}
+        onClearSelection={onClearSelection}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onSelectStories).not.toHaveBeenCalled();
+    expect(onClearSelection).not.toHaveBeenCalled();
   });
 
   it("Space toggles the card into the multi-selection from the keyboard", async () => {
@@ -1039,7 +1180,12 @@ describe("<DeviceStoryCollection /> — order on the device", () => {
   });
 
   it("gives up a drag on Escape or a cancelled gesture: nothing moves", () => {
-    const { container, onReorder } = renderMovable(readyFour);
+    const onClearSelection = vi.fn();
+    const { container, onReorder } = renderMovable(readyFour, {
+      selectedUuids: new Set(["u2", "u3"]),
+      onSelectStories: vi.fn(),
+      onClearSelection,
+    });
     layOut(container, "cards");
 
     drag(container, "u1", onCard(0), onCard(2), false);
@@ -1047,6 +1193,8 @@ describe("<DeviceStoryCollection /> — order on the device", () => {
     expect(container.querySelector('[class*="--carried"]')).toBeNull();
     fireEvent.pointerUp(itemOf(container, "u1"), { pointerId: 1, ...onCard(2) });
     expect(onReorder).not.toHaveBeenCalled();
+    // The key was spent on the drag: the selection is left as it was.
+    expect(onClearSelection).not.toHaveBeenCalled();
 
     drag(container, "u1", onCard(0), onCard(2), false);
     fireEvent.pointerCancel(itemOf(container, "u1"), { pointerId: 1, ...onCard(2) });

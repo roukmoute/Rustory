@@ -4988,6 +4988,61 @@ describe("<LibraryRoute />", () => {
     },
   );
 
+  it("selects device stories between two clicks with Shift, all of them with Ctrl+A, none with Escape", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(supportedOrigine);
+    const base = readableTwo.stories[0]!;
+    mockDeviceLibrary.mockResolvedValue({
+      ...readableTwo,
+      stories: [
+        { ...base, uuid: "u1", shortId: "0000AAAA" },
+        { ...base, uuid: "u2", shortId: "0000BBBB" },
+        { ...base, uuid: "u3", shortId: "0000CCCC" },
+        { ...base, uuid: "u4", shortId: "0000DDDD" },
+      ],
+    });
+    renderLibrary({ initialScreen: "device" });
+    const main = await screen.findByRole("main", {
+      name: /histoires sur l'appareil/i,
+    });
+    const card = (shortId: string) =>
+      within(main).getByRole("button", {
+        name: new RegExp(`identifiant ${shortId}`, "i"),
+      });
+    await within(main).findByRole("button", { name: /identifiant 0000aaaa/i });
+
+    /** The device story cards shown as selected (the cards alone: the view
+     *  switch is a pressed button too). */
+    const pressedCards = () =>
+      main.querySelectorAll('.device-story-card__focusable[aria-pressed="true"]');
+    fireEvent.click(card("0000AAAA"));
+    fireEvent.click(card("0000CCCC"), { shiftKey: true });
+    expect(pressedCards()).toHaveLength(3);
+    expect(card("0000DDDD")).toHaveAttribute("aria-pressed", "false");
+    expect(
+      within(openDetails()).getByRole("region", {
+        name: /3 histoires sélectionnées/i,
+      }),
+    ).toBeInTheDocument();
+    closeDetails();
+
+    // A second range from the same story REPLACES the first…
+    fireEvent.click(card("0000BBBB"), { shiftKey: true });
+    expect(pressedCards()).toHaveLength(2);
+    expect(card("0000CCCC")).toHaveAttribute("aria-pressed", "false");
+    // …and with Ctrl held, a range is ADDED to what is selected.
+    fireEvent.click(card("0000DDDD"), { ctrlKey: true });
+    expect(pressedCards()).toHaveLength(3);
+    fireEvent.click(card("0000CCCC"), { ctrlKey: true, shiftKey: true });
+    expect(pressedCards()).toHaveLength(4);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(pressedCards()).toHaveLength(0);
+
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(pressedCards()).toHaveLength(4);
+  });
+
   it("multi-selects device stories and bulk-imports the whole selection (AC #4)", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({ stories: [] });
