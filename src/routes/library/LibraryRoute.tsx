@@ -2376,6 +2376,12 @@ export function LibraryRoute(): React.JSX.Element {
                 onClearSelection: canInspect
                   ? handleClearDeviceSelection
                   : undefined,
+                // The key exists where the device's profile deletes
+                // stories: without it, nothing says so either.
+                onDeleteSelection:
+                  canInspect && canDeleteDeviceStory
+                    ? requestDeleteDeviceSelection
+                    : undefined,
                 onRetry: deviceLibrary.refresh,
                 onReorder:
                   reorderableDeviceId !== null

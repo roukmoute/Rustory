@@ -1,5 +1,12 @@
 import type React from "react";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { LibraryErrorBanner } from "../../library/components/LibraryErrorBanner";
 import {
@@ -87,6 +94,10 @@ export interface DeviceStoryCollectionProps {
   onSelectStories?: (uuids: readonly string[], mode: "replace" | "add") => void;
   /** Empty the selection (Escape). Absent: Escape does nothing. */
   onClearSelection?: () => void;
+  /** Ask to delete the selection from the device (the Delete key) — the
+   *  parent confirms before anything goes. Absent: the device's profile
+   *  deletes nothing, and the key does nothing. */
+  onDeleteSelection?: () => void;
   /** Re-run the device-library read (recovery action on the error state). */
   onRetry: () => void;
   /** Write a new wheel order: the COMPLETE list of the device's visible
@@ -139,6 +150,7 @@ export function DeviceStoryCollection({
   onSelectStory,
   onSelectStories,
   onClearSelection,
+  onDeleteSelection,
   onRetry,
   onReorder,
   reorderLocked = false,
@@ -217,20 +229,6 @@ export function DeviceStoryCollection({
     }
   });
 
-  // Rescue keyboard focus when the focused card is removed from the DOM — e.g.
-  // its entry was purged after a re-read that no longer lists it. Without this,
-  // focus falls to <body> and the keyboard user loses their place. We keep
-  // `focusedCardRef` on a blur with no relatedTarget (the focused node was
-  // removed, or focus fell to <body>) precisely so the removal is detectable
-  // here; an intentional move to another element clears it (see handleListBlur).
-  useLayoutEffect(() => {
-    const node = focusedCardRef.current;
-    if (node && !document.contains(node)) {
-      focusedCardRef.current = null;
-      (headingRef.current ?? sectionRef.current)?.focus();
-    }
-  });
-
   const normalizedQuery = normalizeSearch(query.trim());
   const hasSearch = normalizedQuery.length > 0;
   // Filtering only: the device's physical wheel order remains authoritative.
@@ -246,14 +244,47 @@ export function DeviceStoryCollection({
           )
       : [];
   // The gestures of a file manager over the stories SHOWN, in the order
-  // they are shown: a range between two clicks, Ctrl+A, Escape. A search
-  // narrows them all — what it hides is never selected.
+  // they are shown: a range between two clicks, Ctrl+A, Escape, the arrows
+  // from one story to the next, Delete. A search narrows them all — what
+  // it hides is never selected.
   const selection = useCollectionSelection({
     order: shownEntries.map(({ story }) => story.uuid),
     selectedCount: selectedUuids.size,
     onSelectOne: onSelectStory,
     onSelectMany: onSelectStories,
     onClear: onClearSelection,
+    onDelete: onDeleteSelection,
+    itemSelector: ".device-story-card__focusable",
+  });
+  // The list is this component's (the drag, the keyboard move) and the
+  // selection's (the arrows, the focus) alike.
+  const attachSelectionList = selection.listProps.ref;
+  const attachList = useCallback(
+    (node: HTMLUListElement | null): void => {
+      listRef.current = node;
+      attachSelectionList(node);
+    },
+    [attachSelectionList],
+  );
+
+  // Rescue keyboard focus when the focused card is removed from the DOM — e.g.
+  // its entry was deleted, or purged after a re-read that no longer lists it.
+  // Without this, focus falls to <body> and the keyboard user loses their
+  // place. The story that took its place has it already when one did (the
+  // selection hook above saw to it, and this effect runs after its own);
+  // with no story left to take it, the heading does. We keep
+  // `focusedCardRef` on a blur with no relatedTarget (the focused node was
+  // removed, or focus fell to <body>) precisely so the removal is detectable
+  // here; an intentional move to another element clears it (see handleListBlur).
+  useLayoutEffect(() => {
+    const node = focusedCardRef.current;
+    if (node && !document.contains(node)) {
+      focusedCardRef.current = null;
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        (headingRef.current ?? sectionRef.current)?.focus();
+      }
+    }
   });
 
   // (Every hook above this line: nothing below is one.)
@@ -616,6 +647,24 @@ export function DeviceStoryCollection({
                   se copient ou se suppriment en une fois.
                 </p>
               ) : null}
+              {onSelectStory !== undefined ? (
+                <p className="device-story-collection__selection-hint">
+                  Au clavier, les flèches passent d'une histoire à l'autre et
+                  la sélectionnent.{" "}
+                  <kbd className="device-story-collection__kbd">Maj</kbd>
+                  <span aria-hidden="true">+</span>flèche étend la sélection,{" "}
+                  <kbd className="device-story-collection__kbd">Ctrl</kbd>
+                  <span aria-hidden="true">+</span>flèche se déplace sans la
+                  changer.
+                  {onDeleteSelection !== undefined ? (
+                    <>
+                      {" "}
+                      <kbd className="device-story-collection__kbd">Suppr</kbd>{" "}
+                      supprime la sélection de l'appareil, après confirmation.
+                    </>
+                  ) : null}
+                </p>
+              ) : null}
               {onReorder !== undefined ? (
                 <p className="device-story-collection__selection-hint">
                   Fais glisser une histoire pour changer sa place sur
@@ -654,7 +703,7 @@ export function DeviceStoryCollection({
             </section>
           ) : (
             <ul
-              ref={listRef}
+              ref={attachList}
               className={[
                 "device-story-collection__list",
                 view === "list" ? "device-story-collection__list--rows" : "",
@@ -662,13 +711,26 @@ export function DeviceStoryCollection({
               ]
                 .filter(Boolean)
                 .join(" ")}
-              onFocus={handleListFocus}
-              onBlur={handleListBlur}
+              onFocus={(event) => {
+                handleListFocus(event);
+                selection.listProps.onFocus(event);
+              }}
+              onBlur={(event) => {
+                handleListBlur(event);
+                selection.listProps.onBlur(event);
+              }}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={(event) => endPress(event, true)}
               onPointerCancel={(event) => endPress(event, false)}
-              onKeyDown={handleKeyDown}
+              onKeyDown={(event) => {
+                // A drag given up, a story stepped along the wheel: the
+                // list's own keys first — what they took is not an arrow
+                // between the stories.
+                handleKeyDown(event);
+                selection.listProps.onKeyDown(event);
+              }}
+              onKeyUp={selection.listProps.onKeyUp}
               onClickCapture={(event) => {
                 if (!swallowClickRef.current) return;
                 swallowClickRef.current = false;

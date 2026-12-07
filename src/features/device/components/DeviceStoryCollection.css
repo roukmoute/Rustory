@@ -188,6 +188,10 @@
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  /* A story reached with an arrow is shown whole, clear of the bar of
+     actions (see LibraryLayout.css). */
+  scroll-margin-block: var(--library-reveal-margin-top, 16px)
+    var(--library-reveal-margin-bottom, 16px);
 }
 
 /* Moving a story on the wheel: it is dragged to its place. The carried

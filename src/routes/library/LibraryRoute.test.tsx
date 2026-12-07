@@ -5713,6 +5713,104 @@ describe("<LibraryRoute />", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("asks on Delete for the confirmation of the device stories selected: several, then the one an arrow reached", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(deletableV3);
+    mockDeviceLibrary.mockResolvedValue(readableThree);
+    renderLibrary({ initialScreen: "device" });
+
+    await selectThreeDeviceStories(user);
+    fireEvent.keyDown(window, { key: "Delete" });
+    let dialog = await screen.findByRole("dialog", {
+      name: "Supprimer 3 histoires de l'appareil ?",
+    });
+    // Under the confirmation, the key opens nothing more.
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    await user.click(within(dialog).getByRole("button", { name: "Annuler" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // An arrow from « La rivière » reaches the story before it, which
+    // becomes the selection: Delete asks for that one, by its own
+    // confirmation.
+    const main = screen.getByRole("main", {
+      name: /histoires sur l'appareil/i,
+    });
+    const riviere = within(main).getByRole("button", { name: /^la rivière/i });
+    riviere.focus();
+    fireEvent.keyDown(riviere, { key: "ArrowLeft" });
+    const reached = within(main).getByRole("button", {
+      name: /^histoire non reconnue, identifiant 0000beef/i,
+    });
+    expect(reached).toHaveFocus();
+    expect(
+      main.querySelectorAll(
+        '.device-story-card__focusable[aria-pressed="true"]',
+      ),
+    ).toHaveLength(1);
+    expect(reached).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(window, { key: "Delete" });
+    dialog = await screen.findByRole("dialog", {
+      name: "Supprimer de l'appareil ?",
+    });
+    expect(dialog).toHaveTextContent(/retirée de l'appareil/i);
+
+    // The key asked twice, and deleted nothing.
+    expect(mockDeleteDeviceStories).not.toHaveBeenCalled();
+    expect(mockDeleteDevice).not.toHaveBeenCalled();
+  });
+
+  it("does nothing on Delete on a profile that may not delete, and does not offer the key", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue({
+      ...deletableV3,
+      supportedOperations: {
+        ...deletableV3.supportedOperations,
+        deleteStory: false,
+      },
+    });
+    mockDeviceLibrary.mockResolvedValue(readableThree);
+    renderLibrary({ initialScreen: "device" });
+
+    await selectThreeDeviceStories(user);
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/les flèches passent d'une histoire/i),
+    ).not.toHaveTextContent("Suppr");
+  });
+
+  it("holds the Delete key back on the device's screen while a deletion in the library still runs, like the bar's button", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({ stories: [{ id: "s1", title: "Le soleil" }] });
+    mockDevice.mockResolvedValue(deletableV3);
+    mockDeviceLibrary.mockResolvedValue(readableThree);
+    mockDeleteStories.mockImplementation(() => new Promise(() => {}));
+    const router = renderLibrary();
+    fireEvent.click(await screen.findByRole("button", { name: "Le soleil" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Supprimer l'histoire ?" }),
+      ).getByRole("button", { name: "Confirmer la suppression" }),
+    );
+    await waitFor(() => expect(mockDeleteStories).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await router.navigate("/device");
+    });
+    const bar = await selectThreeDeviceStories(user);
+    expect(
+      within(bar).getByRole("button", {
+        name: "Supprimer 3 histoires de l'appareil",
+      }),
+    ).toHaveAttribute("aria-disabled", "true");
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
   it("deletes nothing when the batch confirmation is left by Annuler, the cross or a click outside", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({ stories: [] });

@@ -517,6 +517,84 @@ describe("<DeviceStoryCollection />", () => {
     expect(onClearSelection).toHaveBeenCalledTimes(1);
   });
 
+  it("takes the focus from story to story with the arrows, and selects the story reached", () => {
+    const { onSelectStory, onSelectStories } = renderSelectable();
+    cardOf("0000BBBB").focus();
+    fireEvent.keyDown(cardOf("0000BBBB"), { key: "ArrowRight" });
+    expect(cardOf("0000CCCC")).toHaveFocus();
+    expect(onSelectStory).toHaveBeenLastCalledWith("u3", "replace");
+    fireEvent.keyDown(cardOf("0000CCCC"), { key: "Home" });
+    expect(cardOf("0000AAAA")).toHaveFocus();
+    expect(onSelectStory).toHaveBeenLastCalledWith("u1", "replace");
+    // With Shift the range runs from the story picked last.
+    fireEvent.keyDown(cardOf("0000AAAA"), { key: "ArrowRight", shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["u1", "u2"], "replace");
+    // With Ctrl the focus moves and nothing more is selected.
+    fireEvent.keyDown(cardOf("0000BBBB"), { key: "End", ctrlKey: true });
+    expect(cardOf("0000EEEE")).toHaveFocus();
+    expect(onSelectStory).toHaveBeenCalledTimes(2);
+    expect(onSelectStories).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets the focus run alone while an arrow is held, and selects where it stops or where it leaves the list", () => {
+    const { onSelectStory } = renderSelectable();
+    cardOf("0000AAAA").focus();
+    fireEvent.keyDown(cardOf("0000AAAA"), { key: "ArrowRight" });
+    fireEvent.keyDown(cardOf("0000BBBB"), { key: "ArrowRight", repeat: true });
+    fireEvent.keyDown(cardOf("0000CCCC"), { key: "ArrowRight", repeat: true });
+    expect(cardOf("0000DDDD")).toHaveFocus();
+    expect(onSelectStory.mock.calls).toEqual([["u2", "replace"]]);
+    fireEvent.keyUp(cardOf("0000DDDD"), { key: "ArrowRight" });
+    expect(onSelectStory).toHaveBeenLastCalledWith("u4", "replace");
+
+    // Held again, and the focus goes to the search before the key is up.
+    fireEvent.keyDown(cardOf("0000DDDD"), { key: "ArrowRight", repeat: true });
+    expect(onSelectStory).toHaveBeenCalledTimes(2);
+    screen.getByRole("searchbox").focus();
+    expect(onSelectStory).toHaveBeenLastCalledWith("u5", "replace");
+  });
+
+  it("follows with the arrows only the stories a search still shows", async () => {
+    const user = userEvent.setup();
+    const { onSelectStory } = renderSelectable();
+    await user.type(screen.getByRole("searchbox"), "renard");
+    // Shown: Le renard (u1), Le renardeau (u5).
+    cardOf("0000AAAA").focus();
+    fireEvent.keyDown(cardOf("0000AAAA"), { key: "ArrowRight" });
+    expect(cardOf("0000EEEE")).toHaveFocus();
+    expect(onSelectStory).toHaveBeenLastCalledWith("u5", "replace");
+  });
+
+  it("asks to delete the selection from the device on Delete, where its profile deletes", () => {
+    const onDeleteSelection = vi.fn();
+    const { rerender, onSelectStories } = renderSelectable({
+      selectedUuids: new Set(["u1", "u2"]),
+      onDeleteSelection,
+    });
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(onDeleteSelection).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/les flèches passent d'une histoire/i)).toHaveTextContent(
+      "Au clavier, les flèches passent d'une histoire à l'autre et la sélectionnent. Maj+flèche étend la sélection, Ctrl+flèche se déplace sans la changer. Suppr supprime la sélection de l'appareil, après confirmation.",
+    );
+    // A profile that deletes nothing: the key does nothing, and the help
+    // does not promise it.
+    rerender(
+      <DeviceStoryCollection
+        state={readyFive}
+        isRefreshing={false}
+        onRetry={() => {}}
+        selectedUuids={new Set(["u1", "u2"])}
+        onSelectStory={vi.fn()}
+        onSelectStories={onSelectStories}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(onDeleteSelection).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByText(/les flèches passent d'une histoire/i),
+    ).not.toHaveTextContent("Suppr");
+  });
+
   it("arms neither key on a list that takes no selection", () => {
     const onSelectStories = vi.fn();
     const onClearSelection = vi.fn();
@@ -684,7 +762,7 @@ describe("<DeviceStoryCollection />", () => {
     ).toBeInTheDocument();
   });
 
-  it("rescues keyboard focus to the section heading when the selected card is removed by a re-read", () => {
+  it("keeps keyboard focus among the stories when the focused card is removed by a re-read, and falls back to the heading when none is left", () => {
     const { rerender } = render(
       <DeviceStoryCollection
         state={readyTwo}
@@ -699,7 +777,10 @@ describe("<DeviceStoryCollection />", () => {
     expect(card).toHaveFocus();
 
     // The re-read no longer lists u1 (the parent has not purged the selection
-    // yet): the focused card unmounts and focus would otherwise fall to <body>.
+    // yet): the focused card unmounts and focus would otherwise fall to
+    // <body>. The story that took its place gets it — the arrows keep
+    // answering — and nothing is selected by that.
+    const onSelectStory = vi.fn();
     rerender(
       <DeviceStoryCollection
         state={{
@@ -709,14 +790,119 @@ describe("<DeviceStoryCollection />", () => {
         }}
         isRefreshing={false}
         selectedUuids={new Set(["u1"])}
+        onSelectStory={onSelectStory}
+        onRetry={() => {}}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: /identifiant 0000beef/i }),
+    ).toHaveFocus();
+    expect(onSelectStory).not.toHaveBeenCalled();
+
+    // That one goes too: no story is left to take the focus.
+    rerender(
+      <DeviceStoryCollection
+        state={{
+          kind: "ready",
+          deviceIdentifier: "0123456789abcdef0123456789abcdef",
+          stories: [],
+        }}
+        isRefreshing={false}
+        selectedUuids={new Set()}
+        onSelectStory={onSelectStory}
+        onRetry={() => {}}
+      />,
+    );
+    expect(
+      screen.getByRole("heading", { name: /histoires sur l'appareil/i }),
+    ).toHaveFocus();
+  });
+
+  it("leaves the focus to the story that took it even when the list did not hear of it", () => {
+    const { rerender } = render(
+      <DeviceStoryCollection
+        state={readyTwo}
+        isRefreshing={false}
         onSelectStory={() => {}}
         onRetry={() => {}}
       />,
     );
-
+    screen.getByRole("button", { name: /identifiant 0000abcd/i }).focus();
+    // A window that is not the active one moves its focus without telling:
+    // no focus event reaches the list.
+    const silence = (event: Event): void => event.stopPropagation();
+    document.addEventListener("focusin", silence, true);
+    try {
+      rerender(
+        <DeviceStoryCollection
+          state={{ ...readyTwo, stories: readyTwo.stories.slice(1) }}
+          isRefreshing={false}
+          onSelectStory={() => {}}
+          onRetry={() => {}}
+        />,
+      );
+    } finally {
+      document.removeEventListener("focusin", silence, true);
+    }
+    // The story in its place has the focus: the heading does not take it.
     expect(
-      screen.getByRole("heading", { name: /histoires sur l'appareil/i }),
+      screen.getByRole("button", { name: /identifiant 0000beef/i }),
     ).toHaveFocus();
+  });
+
+  it("gives the focus to the story before when the last one of the list is removed", () => {
+    const three: DeviceLibraryState = {
+      kind: "ready",
+      deviceIdentifier: "0123456789abcdef0123456789abcdef",
+      stories: [
+        makeStory({ uuid: "u1", shortId: "0000ABCD" }),
+        makeStory({ uuid: "u2", shortId: "0000BEEF" }),
+        makeStory({ uuid: "u3", shortId: "0000CAFE" }),
+      ],
+    };
+    const { rerender } = render(
+      <DeviceStoryCollection
+        state={three}
+        isRefreshing={false}
+        onSelectStory={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    screen.getByRole("button", { name: /identifiant 0000cafe/i }).focus();
+    rerender(
+      <DeviceStoryCollection
+        state={{ ...three, stories: three.stories.slice(0, 2) }}
+        isRefreshing={false}
+        onSelectStory={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: /identifiant 0000beef/i }),
+    ).toHaveFocus();
+  });
+
+  it("leaves the focus where the user took it when a story they had left is removed", () => {
+    const { rerender } = render(
+      <DeviceStoryCollection
+        state={readyTwo}
+        isRefreshing={false}
+        onSelectStory={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    screen.getByRole("button", { name: /identifiant 0000abcd/i }).focus();
+    const search = screen.getByRole("searchbox");
+    search.focus();
+    rerender(
+      <DeviceStoryCollection
+        state={{ ...readyTwo, stories: readyTwo.stories.slice(1) }}
+        isRefreshing={false}
+        onSelectStory={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    expect(search).toHaveFocus();
   });
 
   it("does not steal focus on mount, nor when a re-read keeps the focused card", () => {
@@ -942,7 +1128,36 @@ describe("<DeviceStoryCollection /> — search and display", () => {
     ).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("rescues focus to the named collection when its heading is omitted", () => {
+  it("gives the focus back to the stories once the list is read again, after the collection held it meanwhile", () => {
+    const props = {
+      isRefreshing: false,
+      onRetry: vi.fn(),
+      onSelectStory: vi.fn(),
+      hideHeading: true,
+    };
+    const { rerender } = render(
+      <DeviceStoryCollection {...props} state={inventory} />,
+    );
+    screen.getByRole("button", { name: /Zoé et les étoiles/ }).focus();
+    // A story was deleted: the device is read again, and its list is away.
+    rerender(<DeviceStoryCollection {...props} state={{ kind: "loading" }} />);
+    const region = screen.getByRole("region", {
+      name: "Bibliothèque de l'appareil",
+    });
+    expect(region).toHaveFocus();
+    // The list is back without the story that had the focus: the one in
+    // its place takes it, and the arrows answer again.
+    rerender(
+      <DeviceStoryCollection
+        {...props}
+        state={{ ...inventory, stories: inventory.stories.slice(1) }}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /À la mer/ })).toHaveFocus();
+    expect(props.onSelectStory).not.toHaveBeenCalled();
+  });
+
+  it("rescues focus to the named collection when its heading is omitted and no story is left to take it", () => {
     const props = {
       state: inventory,
       isRefreshing: false,
@@ -952,7 +1167,12 @@ describe("<DeviceStoryCollection /> — search and display", () => {
     };
     const { rerender } = render(<DeviceStoryCollection {...props} />);
     screen.getByRole("button", { name: /Zoé et les étoiles/ }).focus();
+    // The focused story is no longer shown, another one is: it takes the
+    // focus.
     rerender(<DeviceStoryCollection {...props} query="beef" />);
+    expect(screen.getByRole("button", { name: /À la mer/ })).toHaveFocus();
+    // No story shown at all: the collection itself takes it.
+    rerender(<DeviceStoryCollection {...props} query="introuvable" />);
     expect(
       screen.queryByRole("heading", { name: /Histoires sur l'appareil/ }),
     ).not.toBeInTheDocument();
@@ -1249,7 +1469,7 @@ describe("<DeviceStoryCollection /> — order on the device", () => {
   });
 
   it("steps the focused story along the wheel with Alt and an arrow, and keeps the focus on it", () => {
-    const { rerender, onReorder } = renderMovable(readyFour);
+    const { rerender, onReorder, onSelectStory } = renderMovable(readyFour);
     const card = (name: RegExp) => screen.getByRole("button", { name });
     const step = (name: RegExp, key: string) =>
       fireEvent.keyDown(card(name), { key, altKey: true });
@@ -1266,12 +1486,19 @@ describe("<DeviceStoryCollection /> — order on the device", () => {
     expect(onReorder).toHaveBeenLastCalledWith(["u2", "u1", "u3", "u4"]);
     expect(onReorder).toHaveBeenCalledTimes(4);
 
+    // Alt held, the arrow carries the story: the focus stays on it.
+    expect(card(/^Deux/)).toHaveFocus();
+
     // No room: the first cannot go earlier, the last cannot go later.
     step(/^Un/, "ArrowLeft");
     step(/^Quatre/, "ArrowRight");
-    // An arrow without Alt is not a move.
+    // Carrying a story selects nothing.
+    expect(onSelectStory).not.toHaveBeenCalled();
+    // An arrow without Alt is not a move: it goes to the next story.
     fireEvent.keyDown(card(/^Deux/), { key: "ArrowRight" });
     expect(onReorder).toHaveBeenCalledTimes(4);
+    expect(card(/^Trois/)).toHaveFocus();
+    expect(onSelectStory.mock.calls).toEqual([["u3", "replace"]]);
 
     // The list re-rendered in the order asked for: the story keeps the
     // focus, so the next key moves it again.
