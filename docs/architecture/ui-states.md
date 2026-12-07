@@ -628,7 +628,7 @@ anything (the import flow is a later story).
 | Persistence | None. Never survives a restart, and is dropped when the readable device changes or the selected entry is absent from a fresh inventory read — no silent stale target (a `uuid` that resolves to no current entry renders no inspector for that render). |
 | Capability gate | Offered only when the detected profile authorizes `inspectStory` (✅ for every supported Lunii cohort — V3 included — AND for FLAM Gen1; distinct from `importStory`, which is ❌ for V3). When `inspectStory` is false, the device cards stay non-interactive. Family-neutral: the matrix decides, never the family name. |
 | Non-color signal | A selected device card renders a colored border, a visible `✓` prefix in the DOM and `aria-pressed="true"` — the selection survives grayscale / color-blindness, exactly like a local `Story Card`. |
-| Interaction | A selectable device card is a `role="button" aria-pressed={selected}` focus stop. Click (or `Space` / `Enter` on the focused card) toggles its selection. There is no double-click / open: a device story is not editable. |
+| Interaction | A selectable device card is a `role="button" aria-pressed={selected}` focus stop. Click (or `Space` / `Enter` on the focused card) toggles its selection. There is no double-click / open: a device story is not editable. Several stories are picked with the gestures of a file manager, exactly as in the library — `Ctrl+click`, `Shift+click` / `Alt+click` for a range along the wheel order shown, `Ctrl+A`, `Escape` (see "The gestures of a file manager" in the Story Card Interaction Contract). |
 
 The inspector lives in the explicitly opened details dialog of `/device` and renders only when a
 device story is selected. Switching to `/library` preserves the device selection
@@ -1519,13 +1519,40 @@ A `Story Card` is a `role="button" aria-pressed={selected}` focus stop. Interact
 | --- | --- |
 | Click (no modifier) | `replace` — the card becomes the unique selection. |
 | `Ctrl+click` / `Cmd+click` | `toggle` — add or remove the card from the current selection. |
-| `Shift+click` | Not implemented in the MVP (deferred). |
+| `Shift+click`, `Alt+click` | `range` — every card from the ANCHOR to this one, in the order shown, becomes the selection. |
+| `Ctrl+Shift+click` (`Cmd`, or `Alt` for `Shift`) | `addRange` — that range is ADDED to the current selection. |
 | Double-click | Open the edit route (`/story/:storyId/edit`). |
 | `Enter` on the focused card | Open the edit route. |
 | `Space` on the focused card | `toggle` the selection for that card. |
+| `Shift+Space` on the focused card | `range`, as `Shift+click`. |
 | `Tab` / `Shift+Tab` | Linear traversal through the collection (no composite listbox keyboard model at this stage). |
 
 A click that lands outside a card (header, controls, empty space, other columns) MUST NOT modify the selection — UX-DR7 forbids silent disappearance of selection.
+
+### The gestures of a file manager
+
+The three collections that let several stories be picked — the library, the
+drafts, the stories of the device — take the selection gestures a file
+manager teaches, through ONE implementation
+(`src/shared/selection/`: the pure rules in `collection-selection.ts`, the
+hook `useCollectionSelection`). The cards only say what their gesture asked
+for; the collection, which knows the order its stories are SHOWN in, draws
+the range.
+
+| Rule | Value |
+| --- | --- |
+| Range key | `Shift` — the key file managers use. `Alt` asks for the same: some people reach for it, and it clashes with nothing (the device's `Alt`+arrow moves a story; it is a key, not a click). A window manager may keep `Alt`+click for itself; `Shift`+click always reaches the application. |
+| Anchor | The last story picked ALONE, added or taken back (click, `Ctrl+click`, `Space`). A range never moves it: a second `Shift+click` re-draws the range from the same story. Held by the collection, never persisted. |
+| No anchor | Nothing picked yet, the anchor no longer shown (a search hides it, the story is gone), or the selection emptied by `Escape`: the range gesture selects its story alone, and that story becomes the anchor. |
+| Order | The order SHOWN: the sort and the search of the library and of the drafts, the wheel order of the device narrowed by its search. A range never reaches a story the search hides. |
+| `Ctrl+A` (`Cmd+A`) | Every story SHOWN becomes the selection — never the page's text, never a story a search hides. Nothing shown: the key is left alone. |
+| `Escape` | The selection is emptied, and the anchor forgotten. No selection: the key is left alone. |
+| Where the two keys are heard | On the window, whatever holds the focus — a card need not be focused. NOT while the user types in a field (the search: `Ctrl+A` selects its text), NOT while a dialog or a menu is open above the collection (the keys are theirs, and what is behind must not change under them), NOT when another handler already took the key (`Escape` giving up a drag on the device's list leaves the selection as it was), never on key auto-repeat. |
+| Said to the user | The collection's help (`Sélectionner plusieurs histoires` / `Sélectionner et déplacer des histoires`): `Maj+clic (ou Alt+clic) pour sélectionner toutes les histoires entre deux clics. Ctrl+A pour sélectionner toutes les histoires affichées, Échap pour tout désélectionner.` |
+
+`Visibility vs selection` (Library Selection Contract) still holds for what
+was selected BEFORE a search: a search never drops a selected story. It is
+the new gestures that only reach what is shown.
 
 ### The « Sur la Lunii » stamp
 
