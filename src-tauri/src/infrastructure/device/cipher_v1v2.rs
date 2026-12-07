@@ -25,6 +25,10 @@
 //! - the loop runs `1 + 52 / words` iterations (integer division) — NOT
 //!   the classic `6 + 52/n`: ONE iteration for a full 512-byte region;
 //! - bytes past the region are plaintext and stay untouched.
+//!
+//! The per-DEVICE key (which wraps the `bt` authorization file of every
+//! pack sent to THAT device) is derived from the device's `.md`, under
+//! the same generic key: [`v1_v2_device_key`].
 
 /// Bytes ciphered at the head of a V1/V2 content file; the rest is
 /// plaintext.
@@ -138,6 +142,29 @@ pub fn v1_v2_decipher_in_place(data: &mut [u8], key: &[u8; 16]) {
     for (bytes, word) in data[..n].chunks_exact_mut(4).zip(words) {
         bytes.copy_from_slice(&word.to_le_bytes());
     }
+}
+
+/// The per-DEVICE 16-byte key of a V1/V2, derived from its `.md`: the
+/// 256-byte block at `0x100..0x200` is deciphered under the key every
+/// V1 and V2 shares (64 words, ONE iteration — that region's round count),
+/// and the device key is the deciphered block with its two 8-byte halves
+/// swapped. It wraps the `bt` authorization file of every pack the device
+/// receives (the device checks `decipher(bt, device_key) == ri[0..64]`).
+///
+/// Cross-checked against Lunii.QT's `__md1to5_parse` (`dec =
+/// xxtea.decrypt(md[0x100:0x200], lunii_generic_key, padding=False,
+/// rounds=lunii_tea_rounds(…))`, `device_key = dec[8:16] + dec[0:8]` —
+/// the same no-padding contract this module implements). `None` when the
+/// `.md` does not carry the 512-byte V1/V2 layout — the version byte is
+/// NOT judged here: the cohort is classified upstream, and the layout is
+/// what the derivation needs.
+pub fn v1_v2_device_key(md: &[u8]) -> Option<[u8; 16]> {
+    let mut block: [u8; 256] = md.get(0x100..0x200)?.try_into().ok()?;
+    v1_v2_decipher_in_place(&mut block, &LUNII_V1_V2_GENERIC_KEY);
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&block[8..16]);
+    key[8..].copy_from_slice(&block[0..8]);
+    Some(key)
 }
 
 /// Cipher, in place, the head of a V1/V2 content file under `key` — the
@@ -370,6 +397,67 @@ mod tests {
         assert_eq!(
             re, ciphered,
             "re-ciphering the clear ri reproduces the device bytes"
+        );
+    }
+
+    /// A 512-byte V1/V2-shaped `.md` holding `device_key` the way the
+    /// devices hold it: the 256-byte block at `0x100` ciphered under the
+    /// generic key, the two 8-byte halves of the key swapped in place.
+    /// The remaining block bytes are deterministic pseudo-content, so the
+    /// derivation is exercised over the WHOLE ciphered block.
+    fn v1v2_md_with_key(device_key: &[u8; 16], version_byte: u8) -> Vec<u8> {
+        let mut block = [0u8; 256];
+        block[0..8].copy_from_slice(&device_key[8..16]);
+        block[8..16].copy_from_slice(&device_key[0..8]);
+        for (i, byte) in block[16..].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        v1_v2_cipher_in_place(&mut block, &LUNII_V1_V2_GENERIC_KEY);
+        let mut md = vec![0u8; 512];
+        md[0] = version_byte;
+        md[0x100..0x200].copy_from_slice(&block);
+        md
+    }
+
+    #[test]
+    fn the_device_key_is_derived_from_the_md_block_under_the_generic_key() {
+        let key = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xFF, 0x0F,
+        ];
+        // Every version byte of the V1/V2 cohorts (3 and 6 — the
+        // derivation does not judge it, but a real device carries one).
+        for version in [3u8, 6] {
+            let md = v1v2_md_with_key(&key, version);
+            assert_eq!(
+                v1_v2_device_key(&md),
+                Some(key),
+                "version byte {version} derives the key"
+            );
+        }
+    }
+
+    #[test]
+    fn the_device_key_refuses_a_md_without_the_512_byte_v1v2_layout() {
+        let key = [7u8; 16];
+        // Exactly one byte short of the key block.
+        let md = v1v2_md_with_key(&key, 3);
+        assert_eq!(v1_v2_device_key(&md[..0x1FF]), None);
+        // The V3 layout (112 / 128 bytes): the block is not there.
+        assert_eq!(v1_v2_device_key(&[7; 112]), None);
+        assert_eq!(v1_v2_device_key(&[7; 128]), None);
+        // Empty.
+        assert_eq!(v1_v2_device_key(&[]), None);
+    }
+
+    #[test]
+    fn two_devices_with_different_md_blocks_derive_different_keys() {
+        let md_one = v1v2_md_with_key(&[1; 16], 3);
+        let md_two = v1v2_md_with_key(&[2; 16], 6);
+        assert_ne!(
+            v1_v2_device_key(&md_one),
+            v1_v2_device_key(&md_two),
+            "the key is per device, never the generic one"
         );
     }
 }
