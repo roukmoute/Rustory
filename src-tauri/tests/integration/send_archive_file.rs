@@ -13,11 +13,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use rustory_lib::application::device::device_copy::CopyDifference;
-use rustory_lib::application::device::send::{HeldProof, SendEffect, SendPhase, SendProgress};
+use rustory_lib::application::device::send::{
+    send_archive_to_device, HeldProof, SendArchiveRequest, SendEffect, SendPhase, SendProgress,
+};
 use rustory_lib::application::device::send_file::{
     send_archive_file_to_device, SendArchiveFileRequest, SentArchiveFile,
 };
 use rustory_lib::application::device::{read_connected_lunii, ConnectedLuniiOutcome};
+use rustory_lib::domain::device::{FirmwareCohort, LuniiFirmwareCohort};
 use rustory_lib::domain::shared::AppError;
 use rustory_lib::infrastructure::device::{SystemDeviceScanner, SystemDeviceV3PackWriter};
 use rustory_lib::infrastructure::filesystem::resolve_source_archives_dir;
@@ -44,6 +47,41 @@ fn scratch_v3_volume() -> TempDir {
     std::fs::write(dir.path().join(".pi"), OTHER_PACK).expect(".pi");
     std::fs::write(dir.path().join(".bt"), b"bt").expect(".bt");
     dir
+}
+
+/// A scratch volume carrying the markers of a Lunii V1 (metadata version
+/// `3`) or V2 (`6`): the 512-byte metadata marker, with its version byte and
+/// the 256-byte block a device of those generations keeps its key in. The
+/// block is plain deterministic bytes drawn from `seed` — whatever key they
+/// stand for IS the key of this scratch device, the same for every volume
+/// built from the same seed. Nothing is ciphered here.
+fn scratch_v1v2_volume(metadata_version: u8, seed: u8) -> TempDir {
+    let dir = TempDir::new().expect("volume");
+    let mut md = vec![0u8; 512];
+    md[0] = metadata_version;
+    for (i, byte) in md.iter_mut().enumerate().skip(0x100).take(0x100) {
+        *byte = (i as u8).wrapping_mul(13).wrapping_add(seed);
+    }
+    std::fs::write(dir.path().join(".md"), &md).expect(".md");
+    std::fs::write(dir.path().join(".pi"), OTHER_PACK).expect(".pi");
+    std::fs::write(dir.path().join(".bt"), b"bt").expect(".bt");
+    dir
+}
+
+/// The pack archive at `archive` sent to `volume` by the send engine's own
+/// entry point — the one a library story's retained archive goes through.
+fn engine_send(volume: &Path, archive: &Path) {
+    send_archive_to_device(
+        &scanner(volume),
+        &SystemDeviceV3PackWriter,
+        &SendArchiveRequest {
+            device_identifier: detected_identifier(volume),
+            archive_path: archive.to_path_buf(),
+        },
+        Duration::from_secs(30),
+        &|_| {},
+    )
+    .expect("the engine sends the archive");
 }
 
 fn scanner(volume: &Path) -> SystemDeviceScanner {
@@ -76,6 +114,32 @@ fn documented_entries(title: Option<&str>) -> Vec<(String, Vec<u8>)> {
         ("story.json".to_string(), descriptor.into_bytes()),
         (format!("assets/{SOUND}"), sound),
     ]
+}
+
+/// A small picture, as a pack archive carries its cover.
+fn png() -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(96, 64, |x, y| {
+        image::Rgba([(x * 2) as u8, (y * 3) as u8, 120, 255])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+/// The documented archive of a pack WITH a cover picture: its picture
+/// table is not empty, so neither is the authorization file a V1/V2
+/// derives from it.
+fn documented_entries_with_cover(title: &str) -> Vec<(String, Vec<u8>)> {
+    let mut entries = documented_entries(Some(title));
+    let descriptor = String::from_utf8(entries[0].1.clone()).expect("descriptor");
+    assert_eq!(descriptor.matches(r#""image":null"#).count(), 1);
+    entries[0].1 = descriptor
+        .replace(r#""image":null"#, r#""image":"cover.png""#)
+        .into_bytes();
+    entries.push(("assets/cover.png".to_string(), png()));
+    entries
 }
 
 fn write_zip(path: &Path, entries: &[(String, Vec<u8>)]) {
@@ -495,4 +559,159 @@ fn a_file_that_holds_no_pack_is_refused_and_the_device_is_not_touched() {
     let v = serde_json::to_value(&err).expect("ser");
     assert_eq!(v["details"]["cause"], "invalid_path");
     assert_eq!(snapshot(volume.path()), before);
+}
+
+#[test]
+fn a_pack_archive_file_reaches_a_lunii_v1_and_v2_as_the_send_engine_writes_it() {
+    let out = TempDir::new().expect("out");
+    let archive = out.path().join("Le renard.zip");
+    write_zip(
+        &archive,
+        &documented_entries_with_cover("Le renard et la lune"),
+    );
+
+    // What the same file leaves on a V3: another regime altogether.
+    let v3 = scratch_v3_volume();
+    let app_data = TempDir::new().expect("app data");
+    send(app_data.path(), v3.path(), &archive)
+        .0
+        .expect("the V3 takes the file");
+    let on_v3 = snapshot(&pack_folder(v3.path()));
+
+    for (metadata_version, cohort) in [
+        (3u8, LuniiFirmwareCohort::OrigineV1),
+        (6u8, LuniiFirmwareCohort::MidGenV2),
+    ] {
+        let app_data = TempDir::new().expect("app data");
+        let volume = scratch_v1v2_volume(metadata_version, 1);
+        let (outcome, ticks) = send(app_data.path(), volume.path(), &archive);
+        let file = outcome.expect("the file is sent");
+        // The send ran on THAT cohort, and wrote the pack.
+        assert_eq!(file.sent.firmware_cohort, FirmwareCohort::Lunii(cohort));
+        assert_eq!(
+            file.sent.effect,
+            SendEffect::Written {
+                instead_of: CopyDifference::Absent
+            }
+        );
+        assert_eq!(file.sent.pack_uuid, PACK_UUID);
+        assert_eq!(file.title, "Le renard et la lune");
+        assert_eq!(
+            ticks.last().map(|tick| tick.phase),
+            Some(SendPhase::Writing),
+            "{cohort:?}"
+        );
+        // Listed on the wheel after the pack the device held.
+        let pi = std::fs::read(volume.path().join(".pi")).expect(".pi");
+        assert_eq!(pi.len(), 32, "{cohort:?}");
+        assert_eq!(&pi[..16], &OTHER_PACK);
+        // Nothing of it on the computer: no library, no retained archive.
+        assert_eq!(snapshot(app_data.path()).len(), 0, "{cohort:?}");
+
+        // The device holds, byte for byte, what the send engine writes for
+        // the very same archive on a device of the same key: the file send
+        // adds nothing to the engine and takes nothing from it.
+        let twin = scratch_v1v2_volume(metadata_version, 1);
+        engine_send(twin.path(), &archive);
+        let on_device = snapshot(&pack_folder(volume.path()));
+        // One picture, one sound, the four tables and the authorization
+        // file. This pack has no choice to offer, so its option table is
+        // empty; none of the others is.
+        assert_eq!(on_device.len(), 7, "{:?}", on_device.keys());
+        assert!(on_device["li"].is_empty(), "{cohort:?}");
+        for table in ["ni", "ri", "si", "bt"] {
+            assert!(!on_device[table].is_empty(), "{table} on {cohort:?}");
+        }
+        assert_eq!(on_device, snapshot(&pack_folder(twin.path())), "{cohort:?}");
+
+        // It is the pack of a V1/V2, not the one a V3 holds: its tables
+        // are ciphered — no entry in the clear — and not as a V3 ciphers
+        // them.
+        for table in ["ri", "si"] {
+            assert!(!on_device[table].starts_with(b"000\\"), "{table}");
+            assert_ne!(on_device[table], on_v3[table], "{table} on {cohort:?}");
+        }
+        // …and it is the pack of THIS device: another device of the same
+        // generation gets the same tables and media, and an authorization
+        // file of its own.
+        let other = scratch_v1v2_volume(metadata_version, 2);
+        send(app_data.path(), other.path(), &archive)
+            .0
+            .expect("the other device takes the file");
+        let on_other = snapshot(&pack_folder(other.path()));
+        for (path, bytes) in &on_device {
+            if path == "bt" {
+                assert_ne!(&on_other[path], bytes, "{cohort:?}");
+            } else {
+                assert_eq!(&on_other[path], bytes, "{path} on {cohort:?}");
+            }
+        }
+
+        // The same file again: compared with the device, not written.
+        let before = snapshot(volume.path());
+        let (again, ticks) = send(app_data.path(), volume.path(), &archive);
+        assert_eq!(
+            again.expect("the send settles").sent.effect,
+            SendEffect::AlreadyThere(HeldProof::DeviceFiles),
+            "{cohort:?}"
+        );
+        assert_eq!(snapshot(volume.path()), before, "{cohort:?}");
+        assert!(ticks.iter().all(|tick| tick.phase != SendPhase::Writing));
+        assert_eq!(snapshot(app_data.path()).len(), 0, "{cohort:?}");
+    }
+}
+
+#[test]
+fn an_archive_of_another_shape_reaches_a_lunii_v2_and_leaves_nothing_on_the_computer() {
+    let out = TempDir::new().expect("out");
+    let entries = documented_entries_with_cover("Le renard et la lune");
+    let sevenz = out.path().join("Le renard.7z");
+    write_solid_7z(&sevenz, &entries);
+    let zip = out.path().join("Le renard.zip");
+    write_zip(&zip, &entries);
+
+    let app_data = TempDir::new().expect("app data");
+    let volume = scratch_v1v2_volume(6, 1);
+    let (outcome, ticks) = send(app_data.path(), volume.path(), &sevenz);
+    let file = outcome.expect("the 7z is sent");
+    assert_eq!(
+        file.sent.firmware_cohort,
+        FirmwareCohort::Lunii(LuniiFirmwareCohort::MidGenV2)
+    );
+    assert_eq!(
+        file.sent.effect,
+        SendEffect::Written {
+            instead_of: CopyDifference::Absent
+        }
+    );
+    // Written for the send, on the one scale of the send — its picture
+    // then its sound, up to the fifth of the scale that writing it takes —
+    // then removed: the staging area is empty and nothing was retained
+    // beside it.
+    assert!(ticks.windows(2).all(|w| w[0].percent <= w[1].percent));
+    assert!(
+        ticks.first().is_some_and(|tick| tick.percent < 20),
+        "{ticks:?}"
+    );
+    assert!(
+        ticks.contains(&SendProgress {
+            percent: 20,
+            phase: SendPhase::Preparing
+        }),
+        "{ticks:?}"
+    );
+    assert_eq!(
+        ticks.last().map(|tick| tick.phase),
+        Some(SendPhase::Writing)
+    );
+    assert_eq!(staged(app_data.path()), Vec::<PathBuf>::new());
+    let kept: Vec<String> = snapshot(app_data.path()).into_keys().collect();
+    assert_eq!(kept, Vec::<String>::new());
+
+    // The very pack the documented archive gives on a device of that key.
+    let twin = scratch_v1v2_volume(6, 1);
+    engine_send(twin.path(), &zip);
+    let on_device = snapshot(&pack_folder(volume.path()));
+    assert!(!on_device["bt"].is_empty());
+    assert_eq!(on_device, snapshot(&pack_folder(twin.path())));
 }
