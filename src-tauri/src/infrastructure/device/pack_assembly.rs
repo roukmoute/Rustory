@@ -1,29 +1,40 @@
-//! Assemble the complete on-device file set of a Lunii **V3** pack
-//! (`.content/<SHORTID>/…`) from a transcoded pack + the device `.md`.
+//! Assemble the complete on-device file set of a Lunii pack
+//! (`.content/<SHORTID>/…`) from a transcoded pack + the device `.md` —
+//! per GENERATION:
 //!
-//! Combines the two proven layers — the pure [`transcode_pack`] (binary index
-//! files) and the [`cipher`](super::cipher) (AES-128-CBC first-512) — plus the
-//! asset copy and the forged `bt`, producing the exact bytes the device
-//! expects. PURE: returns `(relative path, bytes)` pairs; the on-volume write
-//! (staging + atomic promotion + `.pi` append) is a separate infrastructure
-//! step that consumes this.
+//! - **V3** ([`V3PackAssembler`], [`assemble_v3_pack`]): AES-128-CBC under
+//!   the target device's own content key + IV from the `.md` — the first 512
+//!   bytes for files of at least 512 bytes; a SHORTER file is zero-padded to
+//!   the next AES-block multiple and ciphered over its whole length (see
+//!   [`pad_short_ciphered_file`]); the forged `bt` (32 bytes) carries the
+//!   device's SNU-derived story key/IV.
+//! - **V1/V2** ([`V1V2PackAssembler`], [`assemble_v1v2_pack`]): XXTEA under
+//!   the ONE key every V1 and V2 shares ([`cipher_v1v2`](super::cipher_v1v2))
+//!   — the first `min(512, len)` bytes, rounded down to the no-padding
+//!   contract and NEVER length-changed (no padding at all); the forged `bt`
+//!   (the ciphered `ri` head, re-ciphered under the per-device key from the
+//!   `.md`) is what the device checks instead of story keys.
 //!
-//! One pack at once ([`assemble_v3_pack`]) or file by file
-//! ([`V3PackAssembler`]): a send assembles each media as soon as it is ready,
-//! so it can look at what the device already holds before it reads the next
-//! one. Both give the very same files.
+//! Both combine the pure [`transcode_pack`] (binary index files) with the
+//! generation's cipher plus the asset copy and the forged `bt`, producing
+//! the exact bytes the device expects. PURE: they return `(relative path,
+//! bytes)` pairs; the on-volume write (staging + atomic promotion + `.pi`
+//! append) is a separate infrastructure step that consumes this.
 //!
-//! Cleartext on device: `ni`, `nm`, `bt`. Ciphered: `li`, `ri`, `si`, and
-//! every `rf/000/*` / `sf/000/*` asset — the first 512 bytes for files of at
-//! least 512 bytes; a SHORTER file is zero-padded to the next AES-block
-//! multiple and ciphered over its whole length (see
-//! [`pad_short_ciphered_file`]). Validated byte-for-byte against a real device
-//! by `assembles_a_real_pack_matching_the_device` — every produced file equals
-//! the device's actual file.
+//! One pack at once or file by file (the `*PackAssembler`s): a send
+//! assembles each media as soon as it is ready, so it can look at what the
+//! device already holds before it reads the next one. Both give the very
+//! same files. Cleartext on device, both generations: `ni`, `nm`, `bt`.
+//! Ciphered: `li`, `ri`, `si`, and every `rf/000/*` / `sf/000/*` asset.
+//! Validated byte-for-byte against real devices by
+//! `assembles_a_real_pack_matching_the_device` (V3) and
+//! `assembles_a_real_v1v2_pack_matching_the_device` (V1/V2) — every produced
+//! file equals the device's actual file.
 
 use crate::domain::device::pack_transcode::TranscodedPack;
 
 use super::cipher::{v3_cipher_in_place, v3_forge_bt, v3_story_key_iv, V3_CIPHER_REGION};
+use super::cipher_v1v2::{v1_v2_cipher_in_place, v1_v2_device_key, LUNII_V1_V2_GENERIC_KEY};
 
 /// One file of an assembled pack, path relative to `.content/<SHORTID>/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +46,9 @@ pub struct AssembledFile {
 /// Why a pack could not be assembled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssembleError {
-    /// The device `.md` is not a readable v7 metadata (no key/IV/SNU).
+    /// The device `.md` is not readable for the assembler's generation:
+    /// a V3 one that is not a readable v7 metadata (no key/IV/SNU), a
+    /// V1/V2 one without the 512-byte layout (no per-device key block).
     UnreadableDeviceMetadata,
     /// An asset referenced by the pack has no bytes from the resolver.
     MissingAsset(String),
@@ -140,6 +153,102 @@ impl V3PackAssembler {
     }
 }
 
+/// Assembles the files of a pack for ONE V1/V2 device: it holds what the
+/// device's `.md` gives — the per-DEVICE key every `bt` it receives is
+/// wrapped with. The content itself takes the key EVERY V1 and V2 shares
+/// (the "generic key" — the device never distinguishes them there), so
+/// nothing else of the device is needed to cipher a pack for it.
+pub struct V1V2PackAssembler {
+    device_key: [u8; 16],
+}
+
+impl V1V2PackAssembler {
+    /// The assembler for the device whose `.md` is `md`. Refused when the
+    /// `.md` does not carry the 512-byte V1/V2 layout (no per-device key).
+    pub fn for_device(md: &[u8]) -> Result<Self, AssembleError> {
+        let device_key = v1_v2_device_key(md).ok_or(AssembleError::UnreadableDeviceMetadata)?;
+        Ok(Self { device_key })
+    }
+
+    /// The files of the pack that are NOT media: `ni`, `bt`, `nm` when the
+    /// pack has a night mode, then the ciphered `li`, `ri`, `si`. The V1/V2
+    /// regime: the head of every content file — `min(512, len)`, rounded
+    /// down to the no-padding contract — ciphered under the generic key,
+    /// with NO padding (the file's length never changes). `bt` is built
+    /// from the ALREADY-ciphered `ri` and the per-device key — the device's
+    /// own invariant, which it re-checks on every pack it receives
+    /// (`decipher(bt, device_key) == ri[0..64]`).
+    pub fn index_files(&self, transcoded: &TranscodedPack) -> Vec<AssembledFile> {
+        // Ciphered index files (head region, generic key, no padding).
+        let mut li = transcoded.li.clone();
+        let mut ri = transcoded.ri.clone();
+        let mut si = transcoded.si.clone();
+        for file in [&mut li, &mut ri, &mut si] {
+            v1_v2_cipher_in_place(file, &LUNII_V1_V2_GENERIC_KEY);
+        }
+
+        let mut files = Vec::new();
+        // Cleartext index + markers.
+        files.push(AssembledFile {
+            rel_path: "ni".to_string(),
+            bytes: transcoded.ni.clone(),
+        });
+        files.push(AssembledFile {
+            rel_path: "bt".to_string(),
+            bytes: v1_v2_bt(&ri, &self.device_key),
+        });
+        if transcoded.night_mode {
+            files.push(AssembledFile {
+                rel_path: NIGHT_MODE_MARKER.to_string(),
+                bytes: Vec::new(),
+            });
+        }
+        files.push(AssembledFile {
+            rel_path: "li".to_string(),
+            bytes: li,
+        });
+        files.push(AssembledFile {
+            rel_path: "ri".to_string(),
+            bytes: ri,
+        });
+        files.push(AssembledFile {
+            rel_path: "si".to_string(),
+            bytes: si,
+        });
+        files
+    }
+
+    /// The file of ONE media: its DEVICE-FORMAT `bytes`, with the V1/V2
+    /// head region ciphered under the generic key — no padding, the length
+    /// the transcoder gave it is the length on the device — under the
+    /// device name the transcoder gave it (the one its `ri` / `si` entry
+    /// carries, and no other media's).
+    pub fn media_file(
+        &self,
+        kind: V3MediaKind,
+        device_name: &str,
+        mut bytes: Vec<u8>,
+    ) -> AssembledFile {
+        v1_v2_cipher_in_place(&mut bytes, &LUNII_V1_V2_GENERIC_KEY);
+        AssembledFile {
+            rel_path: v3_media_rel_path(kind, device_name),
+            bytes,
+        }
+    }
+}
+
+/// The `bt` authorization file of a V1/V2 pack: the head of the
+/// ALREADY-ciphered `ri`, re-ciphered under the per-device key. The device
+/// checks `decipher(bt, device_key) == ri[0..64]` on every pack (Lunii.QT
+/// `__story_check_v2bt`); the head is the whole `ri` when it is under 64
+/// bytes (a file under the no-padding contract is left as is, and the
+/// check compares what is there).
+fn v1_v2_bt(enc_ri: &[u8], device_key: &[u8; 16]) -> Vec<u8> {
+    let mut head = enc_ri[..enc_ri.len().min(64)].to_vec();
+    v1_v2_cipher_in_place(&mut head, device_key);
+    head
+}
+
 /// The empty file whose presence in a pack folder tells the device the pack
 /// has a night mode.
 pub const NIGHT_MODE_MARKER: &str = "nm";
@@ -161,6 +270,43 @@ pub fn assemble_v3_pack(
     resolve_asset: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<Vec<AssembledFile>, AssembleError> {
     let assembler = V3PackAssembler::for_device(md)?;
+    let mut files = assembler.index_files(transcoded);
+
+    // Ciphered assets, each under its device name in rf/000 (images) and
+    // sf/000 (audio), in index order.
+    for (kind, assets) in [
+        (V3MediaKind::Image, &transcoded.images),
+        (V3MediaKind::Audio, &transcoded.audios),
+    ] {
+        for asset in assets {
+            let bytes = resolve_asset(&asset.source_ref)
+                .ok_or_else(|| AssembleError::MissingAsset(asset.source_ref.clone()))?;
+            files.push(assembler.media_file(kind, &asset.device_name, bytes));
+        }
+    }
+
+    Ok(files)
+}
+
+/// Assemble every file of `.content/<SHORTID>/` for a V1/V2 device whose
+/// `.md` is `md` — the V1/V2 regime of the module docs: the shared XXTEA
+/// key on every content head, no padding, the per-device key only on the
+/// forged `bt`. `resolve_asset(source_ref)` returns DEVICE-FORMAT bytes of
+/// an asset (BMP-4bit-RLE4-320x240 / bare MP3 — the send layer normalizes
+/// them via `asset_convert` before handing the resolver over); they are
+/// copied as-is, then ciphered per that regime. Every returned file has a
+/// path of its own: an asset is written under the device name the
+/// transcoder gave it, which no other asset of its kind bears.
+///
+/// The caller writes each returned file under the pack folder, then appends
+/// the pack UUID to the device `.pi` (files first, index second — the
+/// writer's existing discipline, generation-agnostic).
+pub fn assemble_v1v2_pack(
+    transcoded: &TranscodedPack,
+    md: &[u8],
+    resolve_asset: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Vec<AssembledFile>, AssembleError> {
+    let assembler = V1V2PackAssembler::for_device(md)?;
     let mut files = assembler.index_files(transcoded);
 
     // Ciphered assets, each under its device name in rf/000 (images) and
@@ -608,6 +754,280 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ===== The V1/V2 regime — the shared XXTEA key, NO padding (a file's
+    // length never changes), and the per-device key on the forged `bt` —
+    // the device's own invariant: `decipher(bt, device_key) == ri[0..64]`. =====
+
+    const V1V2_DEVICE_KEY: [u8; 16] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x0F,
+    ];
+
+    /// A 512-byte V1/V2 `.md` holding `device_key` the way the devices hold
+    /// it (version byte 6, the key block at `0x100` ciphered under the
+    /// generic key, halves swapped).
+    fn v1v2_md(device_key: &[u8; 16]) -> Vec<u8> {
+        let mut block = [0u8; 256];
+        block[0..8].copy_from_slice(&device_key[8..16]);
+        block[8..16].copy_from_slice(&device_key[0..8]);
+        for (i, byte) in block[16..].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        super::super::cipher_v1v2::v1_v2_cipher_in_place(&mut block, &LUNII_V1_V2_GENERIC_KEY);
+        let mut md = vec![0u8; 512];
+        md[0] = 6;
+        md[0x100..0x200].copy_from_slice(&block);
+        md
+    }
+
+    #[test]
+    fn the_v1v2_pack_carries_the_generic_regime_and_the_bt_the_device_checks() {
+        // Six stages, ONE PICTURE EACH (all different — `ri` is one
+        // 12-byte entry per image, not per stage) + one shared sound:
+        // ri = 72 bytes (past 64, so `bt` is its 64-byte head), si = 12,
+        // li empty, night mode on. Asset lengths: one past the 512-byte
+        // region, the rest under it — every file must keep its EXACT length.
+        let pic = |i: u8| format!("{}{i:04X}ABCD.bmp", "a".repeat(28));
+        let sound = format!("{}5678ef01.mp3", "c".repeat(32));
+        let stages: Vec<String> = (0..6u8)
+            .map(|index| {
+                format!(
+                    r#"{{"uuid":"s{index}","squareOne":{},"image":"{}","audio":"{sound}",
+                     "okTransition":null,"homeTransition":null,
+                     "controlSettings":{{"wheel":true,"ok":true,"home":false,"pause":false,"autoplay":false}}}}"#,
+                    index == 0,
+                    pic(index)
+                )
+            })
+            .collect();
+        let json = format!(
+            r#"{{"version":1,"nightModeAvailable":true,"stageNodes":[{}],"actionNodes":[]}}"#,
+            stages.join(",")
+        );
+        let pack: crate::domain::device::StudioStoryPack = serde_json::from_str(&json).unwrap();
+        let transcoded = transcode_pack(&pack).unwrap();
+        assert_eq!(transcoded.ri.len(), 72, "six 12-byte ri entries");
+        assert_eq!(transcoded.si.len(), 12, "one 12-byte si entry");
+
+        let mut assets: HashMap<String, Vec<u8>> = HashMap::new();
+        for i in 0..6u8 {
+            assets.insert(pic(i), asset_bytes(i + 1, if i == 0 { 600 } else { 100 }));
+        }
+        assets.insert(sound.clone(), asset_bytes(9, 100));
+        let resolve = |f: &str| assets.get(f).cloned();
+        let files = assemble_v1v2_pack(&transcoded, &v1v2_md(&V1V2_DEVICE_KEY), &resolve)
+            .expect("assemble");
+        let by_path: HashMap<&str, &Vec<u8>> = files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), &f.bytes))
+            .collect();
+
+        let paths: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
+        let mut expected = vec![
+            "ni".to_string(),
+            "bt".to_string(),
+            "nm".to_string(),
+            "li".to_string(),
+            "ri".to_string(),
+            "si".to_string(),
+        ];
+        for i in 0..6u8 {
+            expected.push(format!("rf/000/{i:04X}ABCD"));
+        }
+        expected.push("sf/000/5678EF01".to_string());
+        assert_eq!(paths, expected);
+
+        // Cleartext files, untouched.
+        assert_eq!(
+            by_path.get("ni").unwrap().as_slice(),
+            transcoded.ni.as_slice()
+        );
+        assert!(by_path.get("nm").unwrap().is_empty());
+        assert!(by_path.get("li").unwrap().is_empty());
+
+        // The ciphered index files: the head region under the GENERIC key,
+        // NO padding (72 stays 72), deciphering restores the clear tables.
+        for (name, plain) in [
+            ("li", &transcoded.li),
+            ("ri", &transcoded.ri),
+            ("si", &transcoded.si),
+        ] {
+            let file = by_path.get(name).unwrap();
+            assert_eq!(file.len(), plain.len(), "{name}: the length is unchanged");
+            let mut got = file.to_vec();
+            super::super::cipher_v1v2::v1_v2_decipher_in_place(&mut got, &LUNII_V1_V2_GENERIC_KEY);
+            assert_eq!(
+                got, **plain,
+                "{name}: the generic key restores the clear table"
+            );
+        }
+
+        // The device's own invariant on our forged `bt`: deciphering it under
+        // the per-DEVICE key gives the head of the ciphered `ri`.
+        let bt = by_path.get("bt").unwrap();
+        assert_eq!(bt.len(), 64, "a 72-byte ri carries a 64-byte bt head");
+        let mut bt_plain = bt.to_vec();
+        super::super::cipher_v1v2::v1_v2_decipher_in_place(&mut bt_plain, &V1V2_DEVICE_KEY);
+        assert_eq!(
+            bt_plain,
+            &by_path.get("ri").unwrap()[..64],
+            "decipher(bt, device_key) == ri[0..64]"
+        );
+
+        // The media: the 600-byte picture keeps its tail cleartext, the
+        // 100-byte ones are ciphered WHOLE and NOT padded — every file
+        // round-trips to its asset under the generic key, length unchanged.
+        let pic_zero = pic(0);
+        assert_eq!(
+            &by_path["rf/000/0000ABCD"][512..],
+            &assets[&pic_zero][512..],
+            "the tail past the 512-byte region stays cleartext"
+        );
+        for i in 0..6u8 {
+            let rel = format!("rf/000/{i:04X}ABCD");
+            let file = by_path.get(rel.as_str()).unwrap();
+            let asset = &assets[&pic(i)];
+            assert_eq!(
+                file.len(),
+                asset.len(),
+                "{rel}: no padding, length unchanged"
+            );
+            let mut got = file.to_vec();
+            super::super::cipher_v1v2::v1_v2_decipher_in_place(&mut got, &LUNII_V1_V2_GENERIC_KEY);
+            assert_eq!(
+                got,
+                asset.as_slice(),
+                "{rel}: the generic key restores the asset"
+            );
+        }
+        let audio = by_path.get("sf/000/5678EF01").unwrap();
+        assert_eq!(audio.len(), 100, "no padding: 100 stays 100");
+        let mut got = audio.to_vec();
+        super::super::cipher_v1v2::v1_v2_decipher_in_place(&mut got, &LUNII_V1_V2_GENERIC_KEY);
+        assert_eq!(
+            got,
+            assets[&sound].as_slice(),
+            "the generic key restores the audio"
+        );
+    }
+
+    #[test]
+    fn a_v1v2_ri_under_64_bytes_gives_a_bt_of_its_own_length() {
+        // ONE picture: ri = 12 bytes — the V3 regime would pad it to 16,
+        // the V1/V2 one keeps it 12, and the `bt` takes the whole
+        // (ciphered) ri re-ciphered under the per-device key.
+        let json = r#"{
+            "version":1,"nightModeAvailable":false,
+            "stageNodes":[{"uuid":"s0","squareOne":true,"image":"aaaaaaaaaaaaaaaa1234abcd.bmp",
+                "audio":"bbbbbbbbbbbbbbbb5678ef01.mp3",
+                "okTransition":null,"homeTransition":null,
+                "controlSettings":{"wheel":true,"ok":true,"home":false,"pause":false,"autoplay":false}}],
+            "actionNodes":[]
+        }"#;
+        let pack: crate::domain::device::StudioStoryPack = serde_json::from_str(json).unwrap();
+        let transcoded = transcode_pack(&pack).unwrap();
+        assert_eq!(transcoded.ri.len(), 12, "one 12-byte ri entry");
+
+        let files = assemble_v1v2_pack(&transcoded, &v1v2_md(&V1V2_DEVICE_KEY), &|_| {
+            Some(vec![0u8; 16])
+        })
+        .expect("assemble");
+        let by_path: HashMap<&str, &Vec<u8>> = files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), &f.bytes))
+            .collect();
+        assert!(!by_path.contains_key("nm"), "no night mode, no marker");
+
+        let ri = by_path.get("ri").unwrap();
+        assert_eq!(ri.len(), 12, "V1/V2 does not pad (V3 would give 16)");
+        let bt = by_path.get("bt").unwrap();
+        assert_eq!(bt.len(), 12, "the bt is the whole ciphered ri");
+        let mut bt_plain = bt.to_vec();
+        super::super::cipher_v1v2::v1_v2_decipher_in_place(&mut bt_plain, &V1V2_DEVICE_KEY);
+        assert_eq!(
+            bt_plain.as_slice(),
+            ri.as_slice(),
+            "decipher(bt, device_key) == ri, whole"
+        );
+    }
+
+    #[test]
+    fn a_v1v2_assembly_refuses_a_md_without_the_512_byte_layout() {
+        let json = r#"{
+            "version":1,"nightModeAvailable":false,
+            "stageNodes":[{"uuid":"s0","squareOne":true,"image":null,"audio":null,
+                "okTransition":null,"homeTransition":null,
+                "controlSettings":{"wheel":true,"ok":true,"home":false,"pause":false,"autoplay":false}}],
+            "actionNodes":[]
+        }"#;
+        let pack: crate::domain::device::StudioStoryPack = serde_json::from_str(json).unwrap();
+        let transcoded = transcode_pack(&pack).unwrap();
+        // The V3 layout (128 bytes): the key block is not there.
+        assert_eq!(
+            assemble_v1v2_pack(&transcoded, &[7; 128], &|_| None),
+            Err(AssembleError::UnreadableDeviceMetadata)
+        );
+    }
+
+    /// Ground truth (V1/V2): assemble the full pack from a real STUdio
+    /// `story.json` + its `.zip` assets + the device `.md`, and assert EVERY
+    /// produced file equals the V2 device's actual `.content/<SHORTID>/`
+    /// file, byte-for-byte — the forged `bt` included, against the device's
+    /// own. Env-gated like the V3 twin:
+    /// RUSTORY_TEST_STORYJSON, RUSTORY_TEST_ASSETS (dir), RUSTORY_TEST_MD
+    /// (the V2 device's 512-byte `.md`), RUSTORY_TEST_CONTENT (the device
+    /// `.content/<SHORTID>` dir).
+    #[test]
+    #[ignore = "manual: set RUSTORY_TEST_STORYJSON/_ASSETS/_MD/_CONTENT"]
+    fn assembles_a_real_v1v2_pack_matching_the_device() {
+        use std::path::PathBuf;
+        let json =
+            std::fs::read_to_string(std::env::var("RUSTORY_TEST_STORYJSON").unwrap()).unwrap();
+        let pack: crate::domain::device::StudioStoryPack = serde_json::from_str(&json).unwrap();
+        let transcoded = transcode_pack(&pack).unwrap();
+        let md = std::fs::read(std::env::var("RUSTORY_TEST_MD").unwrap()).unwrap();
+        let assets_dir = PathBuf::from(std::env::var("RUSTORY_TEST_ASSETS").unwrap());
+        let content_dir = PathBuf::from(std::env::var("RUSTORY_TEST_CONTENT").unwrap());
+        let resolve = |f: &str| std::fs::read(assets_dir.join(f)).ok();
+
+        let files = assemble_v1v2_pack(&transcoded, &md, &resolve).expect("assemble");
+
+        // The device's own invariant on our forged `bt`, under the key the
+        // real `.md` gives.
+        let bt = files
+            .iter()
+            .find(|f| f.rel_path == "bt")
+            .expect("the bt is assembled");
+        let ri = files
+            .iter()
+            .find(|f| f.rel_path == "ri")
+            .expect("the ri is assembled");
+        let mut bt_plain = bt.bytes.clone();
+        super::super::cipher_v1v2::v1_v2_decipher_in_place(
+            &mut bt_plain,
+            &v1_v2_device_key(&md).expect("the real md carries a device key"),
+        );
+        assert_eq!(
+            bt_plain,
+            &ri.bytes[..ri.bytes.len().min(64)],
+            "the device's own bt check must pass on what we write"
+        );
+
+        let mut checked = 0usize;
+        for f in &files {
+            let device_path = content_dir.join(&f.rel_path);
+            let device_bytes = std::fs::read(&device_path)
+                .unwrap_or_else(|_| panic!("device file missing: {}", f.rel_path));
+            assert_eq!(
+                f.bytes, device_bytes,
+                "[v1v2-assembly] mismatch on {}",
+                f.rel_path
+            );
+            checked += 1;
+        }
+        eprintln!("[v1v2-assembly] {checked} files all match the device byte-for-byte ✓");
     }
 
     /// Ground truth: assemble the full pack from a real STUdio `story.json` + its

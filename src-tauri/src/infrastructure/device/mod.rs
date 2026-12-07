@@ -45,14 +45,14 @@ pub use cipher::{
     V3_CIPHER_REGION,
 };
 pub use cipher_v1v2::{
-    v1_v2_cipher_in_place, v1_v2_ciphered_prefix_len, v1_v2_decipher_in_place,
+    v1_v2_cipher_in_place, v1_v2_ciphered_prefix_len, v1_v2_decipher_in_place, v1_v2_device_key,
     LUNII_V1_V2_GENERIC_KEY, V1_V2_CIPHER_REGION,
 };
 pub use deleter::{DeleteFailure, DeleteOutcome, DevicePackDeleter, SystemDevicePackDeleter};
 pub use library_reader::{DeviceLibraryReader, SystemDeviceLibraryReader};
 pub use pack_assembly::{
-    assemble_v3_pack, v3_media_rel_path, AssembleError, AssembledFile, V3MediaKind,
-    V3PackAssembler, NIGHT_MODE_MARKER,
+    assemble_v1v2_pack, assemble_v3_pack, v3_media_rel_path, AssembleError, AssembledFile,
+    V1V2PackAssembler, V3MediaKind, V3PackAssembler, NIGHT_MODE_MARKER,
 };
 pub use pack_reader::{AcquiredPack, DevicePackReader, SystemDevicePackReader};
 pub use parser::{
