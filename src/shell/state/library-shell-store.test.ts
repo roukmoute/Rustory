@@ -43,6 +43,31 @@ describe("libraryShell store", () => {
     expect([...useLibraryShell.getState().selectedStoryIds]).toEqual(["b"]);
   });
 
+  it("selectStories makes several stories the selection, or adds them to it", () => {
+    useLibraryShell.getState().selectStory("a", "replace");
+    // A range between two clicks replaces what was selected…
+    useLibraryShell.getState().selectStories(["b", "c", "d"], "replace");
+    expect([...useLibraryShell.getState().selectedStoryIds]).toEqual([
+      "b",
+      "c",
+      "d",
+    ]);
+    // …or is added to it, an id already there counted once.
+    useLibraryShell.getState().selectStories(["d", "e"], "add");
+    expect([...useLibraryShell.getState().selectedStoryIds]).toEqual([
+      "b",
+      "c",
+      "d",
+      "e",
+    ]);
+  });
+
+  it("selectStories with nothing to replace by empties the selection", () => {
+    useLibraryShell.getState().selectStories(["a", "b"], "replace");
+    useLibraryShell.getState().selectStories([], "replace");
+    expect(useLibraryShell.getState().selectedStoryIds.size).toBe(0);
+  });
+
   it("clearSelection empties the set", () => {
     useLibraryShell.getState().selectStory("a", "replace");
     useLibraryShell.getState().clearSelection();

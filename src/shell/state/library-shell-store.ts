@@ -12,6 +12,9 @@ export interface LibraryShellState {
   query: string;
   sort: LibrarySortKey;
   selectStory: (id: string, mode: SelectionMode) => void;
+  /** Several stories at once — a range between two clicks, or every story
+   *  shown: `replace` makes them the selection, `add` adds them to it. */
+  selectStories: (ids: readonly string[], mode: "replace" | "add") => void;
   clearSelection: () => void;
   pruneSelection: (presentIds: ReadonlySet<string>) => void;
   setQuery: (query: string) => void;
@@ -48,6 +51,14 @@ const createCollectionShell: StateCreator<LibraryShellState> = (set) => ({
       }
       return { selectedStoryIds: next };
     }),
+
+  selectStories: (ids, mode) =>
+    set((state) => ({
+      selectedStoryIds:
+        mode === "replace"
+          ? new Set(ids)
+          : new Set([...state.selectedStoryIds, ...ids]),
+    })),
 
   clearSelection: () => set({ selectedStoryIds: new Set() }),
 

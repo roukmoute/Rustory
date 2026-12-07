@@ -2,16 +2,13 @@ import type React from "react";
 import { useId, useMemo, useState } from "react";
 
 import type { StoryCardDto } from "../../../shared/ipc-contracts/library";
+import { useCollectionSelection } from "../../../shared/selection/use-collection-selection";
 import { Button, Field, Icon, ProgressIndicator } from "../../../shared/ui";
 import {
   applyLibraryFilters,
   type LibrarySortKey,
 } from "../hooks/use-library-collection";
-import {
-  StoryCard,
-  type StoryCardSelectionMode,
-  type StoryPreparationBadge,
-} from "./StoryCard";
+import { StoryCard, type StoryPreparationBadge } from "./StoryCard";
 
 import "./StoryCollection.css";
 
@@ -33,7 +30,15 @@ export interface StoryCollectionProps {
    *  family-correct stamp label. Absent ⇒ no stamps at all. */
   onDeviceStoryIds?: ReadonlySet<string>;
   deviceStampLabel?: string;
-  onSelectStory?: (id: string, mode: StoryCardSelectionMode) => void;
+  /** ONE story picked alone (`replace`) or added to / taken back from the
+   *  selection (`toggle`). */
+  onSelectStory?: (id: string, mode: "replace" | "toggle") => void;
+  /** SEVERAL stories picked at once — a range between two clicks, or every
+   *  story shown: `replace` makes them the selection, `add` adds them to
+   *  it. Absent: the range gestures and Ctrl+A do nothing. */
+  onSelectStories?: (ids: readonly string[], mode: "replace" | "add") => void;
+  /** Empty the selection (Escape). Absent: Escape does nothing. */
+  onClearSelection?: () => void;
   onOpenStory?: (id: string) => void;
   /** Right-click on a card: the parent opens a context menu at the cursor. */
   onStoryContextMenu?: (id: string, x: number, y: number) => void;
@@ -84,6 +89,8 @@ export function StoryCollection({
   onDeviceStoryIds,
   deviceStampLabel,
   onSelectStory,
+  onSelectStories,
+  onClearSelection,
   onOpenStory,
   onStoryContextMenu,
   onCreateStoryRequest,
@@ -123,9 +130,19 @@ export function StoryCollection({
   const showLibraryWelcome = !isDrafts && state.kind === "loaded-empty";
   const requestImport = onImportRequest ?? onImportArtifactRequest;
 
-  const handleSelect = (id: string, mode: StoryCardSelectionMode): void => {
-    onSelectStory?.(id, mode);
-  };
+  // The gestures of a file manager over the stories SHOWN, in the order
+  // they are shown: a range between two clicks, Ctrl+A, Escape.
+  const shownIds = useMemo(
+    () => (isLoading ? [] : visible.map((story) => story.id)),
+    [isLoading, visible],
+  );
+  const handleSelect = useCollectionSelection({
+    order: shownIds,
+    selectedCount,
+    onSelectOne: onSelectStory,
+    onSelectMany: onSelectStories,
+    onClear: onClearSelection,
+  });
 
   const handleOpen = (id: string): void => {
     onOpenStory?.(id);
@@ -253,8 +270,10 @@ export function StoryCollection({
             <summary>Sélectionner plusieurs histoires</summary>
             <p>
               Clique une carte pour la sélectionner. Ctrl+clic (ou Cmd+clic sur
-              macOS) pour en sélectionner plusieurs. Double-clic pour ouvrir
-              l'édition.
+              macOS) pour en ajouter ou en retirer une. Maj+clic (ou Alt+clic)
+              pour sélectionner toutes les histoires entre deux clics. Ctrl+A
+              pour sélectionner toutes les histoires affichées, Échap pour
+              tout désélectionner. Double-clic pour ouvrir l'édition.
             </p>
           </details>
         ) : null}

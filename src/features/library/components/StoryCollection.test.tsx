@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -23,6 +23,8 @@ interface HarnessProps {
   initialSort?: LibrarySortKey;
   selectedStoryIds?: ReadonlySet<string>;
   onSelectStory?: (id: string, mode: "replace" | "toggle") => void;
+  onSelectStories?: (ids: readonly string[], mode: "replace" | "add") => void;
+  onClearSelection?: () => void;
   onOpenStory?: (id: string) => void;
   onCreateStoryRequest?: () => void;
   onImportArtifactRequest?: () => void;
@@ -56,6 +58,8 @@ function Harness(props: HarnessProps) {
       }}
       selectedStoryIds={props.selectedStoryIds}
       onSelectStory={props.onSelectStory}
+      onSelectStories={props.onSelectStories}
+      onClearSelection={props.onClearSelection}
       onOpenStory={props.onOpenStory}
       onCreateStoryRequest={props.onCreateStoryRequest}
       onImportArtifactRequest={props.onImportArtifactRequest}
@@ -360,6 +364,146 @@ describe("<StoryCollection />", () => {
     );
     await user.keyboard("{/Control}");
     expect(onSelectStory).toHaveBeenCalledWith("s2", "toggle");
+  });
+
+  // ----- The gestures of a file manager -----
+  //
+  // Shown by title: Étoile filante (s3), La lune des chats (s2), Le soleil
+  // d'Éloi (s1).
+
+  const card = (name: RegExp) => screen.getByRole("button", { name });
+
+  it("Shift+click selects every story from the last one picked to this one, in the order shown", () => {
+    const onSelectStory = vi.fn();
+    const onSelectStories = vi.fn();
+    render(
+      <Harness onSelectStory={onSelectStory} onSelectStories={onSelectStories} />,
+    );
+    fireEvent.click(card(/étoile filante/i));
+    expect(onSelectStory).toHaveBeenLastCalledWith("s3", "replace");
+    fireEvent.click(card(/le soleil d'éloi/i), { shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(
+      ["s3", "s2", "s1"],
+      "replace",
+    );
+    // The range is drawn again from the same place, whichever way.
+    fireEvent.click(card(/la lune des chats/i), { shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["s3", "s2"], "replace");
+    expect(onSelectStory).toHaveBeenCalledTimes(1);
+  });
+
+  it("Alt+click selects the same range, for those who reach for that key", () => {
+    const onSelectStories = vi.fn();
+    render(<Harness onSelectStory={vi.fn()} onSelectStories={onSelectStories} />);
+    fireEvent.click(card(/le soleil d'éloi/i));
+    fireEvent.click(card(/étoile filante/i), { altKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(
+      ["s3", "s2", "s1"],
+      "replace",
+    );
+  });
+
+  it("Ctrl+Shift+click adds the range to what is selected", () => {
+    const onSelectStories = vi.fn();
+    render(<Harness onSelectStory={vi.fn()} onSelectStories={onSelectStories} />);
+    fireEvent.click(card(/la lune des chats/i), { ctrlKey: true });
+    fireEvent.click(card(/le soleil d'éloi/i), { ctrlKey: true, shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["s2", "s1"], "add");
+  });
+
+  it("draws a range only over what a search still shows", async () => {
+    const user = userEvent.setup();
+    const onSelectStories = vi.fn();
+    render(
+      <Harness
+        stories={[
+          ...sampleStories,
+          { id: "s4", title: "La mer des lunes" },
+        ]}
+        onSelectStory={vi.fn()}
+        onSelectStories={onSelectStories}
+      />,
+    );
+    // Shown: Étoile filante, La lune des chats, La mer des lunes, Le soleil.
+    fireEvent.click(card(/étoile filante/i));
+    await user.type(screen.getByRole("searchbox"), "l");
+    // "Étoile filante" and the three others all hold an "l"; narrow further.
+    await user.clear(screen.getByRole("searchbox"));
+    await user.type(screen.getByRole("searchbox"), "lune");
+    // Shown now: La lune des chats, La mer des lunes — the anchor is hidden.
+    fireEvent.click(card(/la mer des lunes/i), { shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["s4"], "replace");
+    fireEvent.click(card(/la lune des chats/i), { shiftKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["s2", "s4"], "replace");
+  });
+
+  it("Ctrl+A selects every story shown, and only those", async () => {
+    const user = userEvent.setup();
+    const onSelectStories = vi.fn();
+    render(<Harness onSelectStory={vi.fn()} onSelectStories={onSelectStories} />);
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(
+      ["s3", "s2", "s1"],
+      "replace",
+    );
+    await user.type(screen.getByRole("searchbox"), "lune");
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["s2"], "replace");
+  });
+
+  it("leaves Ctrl+A to the search field while the user types in it", async () => {
+    const user = userEvent.setup();
+    const onSelectStories = vi.fn();
+    render(<Harness onSelectStory={vi.fn()} onSelectStories={onSelectStories} />);
+    const search = screen.getByRole("searchbox");
+    await user.type(search, "lune");
+    fireEvent.keyDown(search, { key: "a", ctrlKey: true });
+    expect(onSelectStories).not.toHaveBeenCalled();
+  });
+
+  it("Escape empties the selection, and does nothing without one", () => {
+    const onClearSelection = vi.fn();
+    const { rerender } = render(
+      <Harness onSelectStory={vi.fn()} onClearSelection={onClearSelection} />,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClearSelection).not.toHaveBeenCalled();
+    rerender(
+      <Harness
+        selectedStoryIds={new Set(["s1", "s2"])}
+        onSelectStory={vi.fn()}
+        onClearSelection={onClearSelection}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClearSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it("selects nothing on Ctrl+A while the stories are still loading", () => {
+    const onSelectStories = vi.fn();
+    render(
+      <Harness
+        isLoading
+        onSelectStory={vi.fn()}
+        onSelectStories={onSelectStories}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(onSelectStories).not.toHaveBeenCalled();
+  });
+
+  it("says in its help how several stories are selected", () => {
+    render(<Harness />);
+    const help = screen
+      .getByText("Sélectionner plusieurs histoires")
+      .closest("details")!;
+    expect(help).toHaveTextContent(
+      "Maj+clic (ou Alt+clic) pour sélectionner toutes les histoires entre deux clics.",
+    );
+    expect(help).toHaveTextContent(
+      "Ctrl+A pour sélectionner toutes les histoires affichées, Échap pour tout désélectionner.",
+    );
   });
 
   it("double-click on a card calls onOpenStory", async () => {

@@ -6,12 +6,18 @@ import type {
   ImportFinding,
   ImportState,
 } from "../../../shared/ipc-contracts/import-export";
+import {
+  selectionIntentOfClick,
+  type ItemSelectionMode,
+} from "../../../shared/selection/collection-selection";
 import { Button, Icon, StateChip, SurfacePanel } from "../../../shared/ui";
 import { useStoryCover } from "../hooks/use-story-cover";
 
 import "./StoryCard.css";
 
-export type StoryCardSelectionMode = "replace" | "toggle";
+/** What a gesture on a card asks of the selection — the gestures of a file
+ *  manager (see `shared/selection/collection-selection.ts`). */
+export type StoryCardSelectionMode = ItemSelectionMode;
 
 /** Preparation / transfer state reflected as a discreet card badge (AC2 —
  *  "éléments prêts/bloquants"). Derived from the transfer flow /
@@ -50,8 +56,10 @@ export interface StoryCardProps {
 
 /**
  * Interactive library card. Click replaces the selection, Ctrl/Cmd+click
- * toggles the id in/out of the current multi-selection, double-click opens
- * the edit route. Keyboard: Space toggles selection, Enter opens the draft.
+ * toggles the id in/out of the current multi-selection, Shift+click (or
+ * Alt+click) asks for the range from the last card picked to this one,
+ * double-click opens the edit route. Keyboard: Space toggles selection,
+ * Shift+Space asks for the range, Enter opens the draft.
  *
  * The selected state is signaled redundantly (border + visible prefix glyph +
  * `aria-pressed`) so the affordance survives grayscale and color-blindness
@@ -80,13 +88,15 @@ export function StoryCard({
     onContextMenu(story.id, event.clientX, event.clientY);
   };
   const handleClick = (event: React.MouseEvent<HTMLDivElement>): void => {
-    // Shift+click is reserved for range selection, which is explicitly out
-    // of the MVP. Swallow it so power users don't get a silent `replace`.
-    if (event.shiftKey) {
+    const intent = selectionIntentOfClick(event);
+    if (intent === "range" || intent === "addRange") {
+      // Every card from the last one picked to this one: the collection
+      // knows the order they are shown in, and draws the range.
       event.preventDefault();
+      onSelect(story.id, intent);
       return;
     }
-    if (event.metaKey || event.ctrlKey) {
+    if (intent === "toggle") {
       onSelect(story.id, "toggle");
       return;
     }
@@ -124,7 +134,8 @@ export function StoryCard({
     }
     if (event.key === " " || event.key === "Spacebar") {
       event.preventDefault();
-      onSelect(story.id, "toggle");
+      // Shift+Space is the keyboard's Shift+click: the range up to here.
+      onSelect(story.id, event.shiftKey ? "range" : "toggle");
       return;
     }
     if (event.key === "Enter") {

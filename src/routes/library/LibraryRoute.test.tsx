@@ -1898,6 +1898,118 @@ describe("<LibraryRoute />", () => {
     ).toBeInTheDocument();
   });
 
+  // ----- The gestures of a file manager on the library -----
+
+  const FOUR_STORIES = {
+    stories: [
+      { id: "s1", title: "Le soleil" },
+      { id: "s2", title: "La lune" },
+      { id: "s3", title: "La mer" },
+      { id: "s4", title: "Le vent" },
+    ],
+  };
+  /** The titles of the story cards shown as selected, in the order shown
+   *  (the cards alone: the view switch is a pressed button too). */
+  function pressedTitles(): string[] {
+    return [
+      ...document.querySelectorAll<HTMLElement>(
+        '.story-card__focusable[aria-pressed="true"]',
+      ),
+    ].map((card) => card.getAttribute("aria-label") ?? "");
+  }
+
+  it("selects every story between two clicks with Shift, all of them with Ctrl+A, none with Escape", async () => {
+    mockGet.mockResolvedValue(FOUR_STORIES);
+    renderLibrary();
+    // Shown by title: La lune, La mer, Le soleil, Le vent.
+    fireEvent.click(await screen.findByRole("button", { name: "La lune" }));
+    fireEvent.click(screen.getByRole("button", { name: "Le soleil" }), {
+      shiftKey: true,
+    });
+    expect(pressedTitles()).toEqual(["La lune", "La mer", "Le soleil"]);
+    expect(
+      within(openDetails()).getByText(/^3 histoires sélectionnées$/i),
+    ).toBeInTheDocument();
+    // Behind an open window the keys are that window's: nothing changes.
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(pressedTitles()).toEqual(["La lune", "La mer", "Le soleil"]);
+    closeDetails();
+
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(pressedTitles()).toEqual([
+      "La lune",
+      "La mer",
+      "Le soleil",
+      "Le vent",
+    ]);
+    expect(
+      within(openDetails()).getByText(/^4 histoires sélectionnées$/i),
+    ).toBeInTheDocument();
+    closeDetails();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(pressedTitles()).toEqual([]);
+    expect(
+      screen.queryByRole("region", { name: "Actions pour la sélection" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("selects the same range with Alt+click, and adds a second range with Ctrl held", async () => {
+    mockGet.mockResolvedValue(FOUR_STORIES);
+    renderLibrary();
+    fireEvent.click(await screen.findByRole("button", { name: "La mer" }));
+    fireEvent.click(screen.getByRole("button", { name: "La lune" }), {
+      altKey: true,
+    });
+    expect(pressedTitles()).toEqual(["La lune", "La mer"]);
+    // Ctrl+click picks another story, Ctrl+Shift+click adds up to it.
+    fireEvent.click(screen.getByRole("button", { name: "Le vent" }), {
+      ctrlKey: true,
+    });
+    expect(pressedTitles()).toEqual(["La lune", "La mer", "Le vent"]);
+    fireEvent.click(screen.getByRole("button", { name: "Le soleil" }), {
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(pressedTitles()).toEqual([
+      "La lune",
+      "La mer",
+      "Le soleil",
+      "Le vent",
+    ]);
+  });
+
+  it("selects with Ctrl+A only the stories a search still shows", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue(FOUR_STORIES);
+    renderLibrary();
+    await screen.findByRole("button", { name: "La lune" });
+    const search = screen.getByRole("searchbox");
+    await user.type(search, "la ");
+    // While the user types, Ctrl+A is the field's.
+    fireEvent.keyDown(search, { key: "a", ctrlKey: true });
+    expect(pressedTitles()).toEqual([]);
+    search.blur();
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(pressedTitles()).toEqual(["La lune", "La mer"]);
+  });
+
+  it("keeps the drafts' selection apart: Ctrl+A there selects the drafts shown, not the library", async () => {
+    mockGet.mockResolvedValue(FOUR_STORIES);
+    const router = renderLibrary({ initialScreen: "drafts" });
+    await screen.findByRole("button", { name: "La lune" });
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(pressedTitles()).toHaveLength(4);
+    // The library has a selection of its own, still empty.
+    await act(async () => {
+      await router.navigate("/library");
+    });
+    await screen.findByRole("heading", { level: 1, name: /ma bibliothèque/i });
+    await screen.findByRole("button", { name: "La lune" });
+    expect(pressedTitles()).toEqual([]);
+  });
+
   it("Ctrl+click on a second card toggles multi-selection and disables Éditer with the canonical reason", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValueOnce({

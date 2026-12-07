@@ -153,7 +153,20 @@ describe("StoryCard", () => {
     expect(button.textContent).toContain("✓");
   });
 
-  it("Shift+click does NOT call onSelect (range selection is out of MVP)", () => {
+  /** A real click with the given keys held, dispatched through the DOM —
+   *  the userEvent v14 keyboard-modifier path does not consistently
+   *  propagate the modifiers onto the synthesized pointer event here. */
+  function clickWith(button: HTMLElement, keys: MouseEventInit): MouseEvent {
+    const event = new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      ...keys,
+    });
+    button.dispatchEvent(event);
+    return event;
+  }
+
+  it("Shift+click asks for the range up to this card, and Alt+click asks for the same", () => {
     const onSelect = vi.fn();
     render(
       <StoryCard
@@ -163,19 +176,70 @@ describe("StoryCard", () => {
         onOpen={vi.fn()}
       />,
     );
-
     const button = screen.getByRole("button", { name: STORY.title });
-    // Dispatch a real MouseEvent with shiftKey=true via the DOM — the
-    // userEvent v14 keyboard-modifier path does not consistently propagate
-    // shiftKey onto the synthesized pointer event in our setup.
-    button.dispatchEvent(
-      new MouseEvent("click", {
-        bubbles: true,
-        cancelable: true,
-        shiftKey: true,
-      }),
+    const shift = clickWith(button, { shiftKey: true });
+    expect(onSelect).toHaveBeenLastCalledWith(STORY.id, "range");
+    // The click is spent on the selection: nothing else is made of it.
+    expect(shift.defaultPrevented).toBe(true);
+    clickWith(button, { altKey: true });
+    expect(onSelect).toHaveBeenLastCalledWith(STORY.id, "range");
+    expect(onSelect).toHaveBeenCalledTimes(2);
+  });
+
+  it("Ctrl or Cmd held with Shift or Alt asks for the range ADDED to the selection", () => {
+    const onSelect = vi.fn();
+    render(
+      <StoryCard
+        story={STORY}
+        isSelected={false}
+        onSelect={onSelect}
+        onOpen={vi.fn()}
+      />,
     );
-    expect(onSelect).not.toHaveBeenCalled();
+    const button = screen.getByRole("button", { name: STORY.title });
+    clickWith(button, { shiftKey: true, ctrlKey: true });
+    clickWith(button, { shiftKey: true, metaKey: true });
+    clickWith(button, { altKey: true, ctrlKey: true });
+    expect(onSelect.mock.calls).toEqual([
+      [STORY.id, "addRange"],
+      [STORY.id, "addRange"],
+      [STORY.id, "addRange"],
+    ]);
+  });
+
+  it("asks for the range even on a card that is already selected among several", () => {
+    const onSelect = vi.fn();
+    render(
+      <StoryCard
+        story={STORY}
+        isSelected
+        selectionSize={3}
+        onSelect={onSelect}
+        onOpen={vi.fn()}
+      />,
+    );
+    const button = screen.getByRole("button", { name: STORY.title });
+    clickWith(button, { shiftKey: true });
+    expect(onSelect).toHaveBeenCalledWith(STORY.id, "range");
+  });
+
+  it("Shift+Space asks for the range from the keyboard, Space alone still toggles", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <StoryCard
+        story={STORY}
+        isSelected={false}
+        onSelect={onSelect}
+        onOpen={vi.fn()}
+      />,
+    );
+    const button = screen.getByRole("button", { name: STORY.title });
+    button.focus();
+    await user.keyboard("{Shift>} {/Shift}");
+    expect(onSelect).toHaveBeenLastCalledWith(STORY.id, "range");
+    await user.keyboard(" ");
+    expect(onSelect).toHaveBeenLastCalledWith(STORY.id, "toggle");
   });
 
   it("double-click never mutates a multi-selection (stays intact across the two clicks)", async () => {

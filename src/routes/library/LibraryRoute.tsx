@@ -166,6 +166,7 @@ export function LibraryRoute(): React.JSX.Element {
   const {
     selectedStoryIds,
     selectStory,
+    selectStories,
     clearSelection,
     query,
     sort,
@@ -2268,6 +2269,8 @@ export function LibraryRoute(): React.JSX.Element {
             "library",
             openCatalog,
             () => handleCreateStoryRequest("import"),
+            selectStories,
+            clearSelection,
           ),
           drafts: renderCenter(
             state.kind === "ready"
@@ -2304,6 +2307,8 @@ export function LibraryRoute(): React.JSX.Element {
             "drafts",
             openCatalog,
             () => handleCreateStoryRequest("import"),
+            selectStories,
+            clearSelection,
           ),
           device: (
             <DeviceScreen
@@ -3524,6 +3529,8 @@ function renderCenter(
   variant: "library" | "drafts",
   onCatalogRequest: () => void,
   onImportRequest: () => void,
+  onSelectStories: (ids: readonly string[], mode: "replace" | "add") => void,
+  onClearSelection: () => void,
 ): React.JSX.Element {
   switch (state.kind) {
     case "error": {
@@ -3555,6 +3562,8 @@ function renderCenter(
           onDeviceStoryIds={onDeviceStoryIds}
           deviceStampLabel={deviceStampLabel}
           onSelectStory={onSelectStory}
+          onSelectStories={onSelectStories}
+          onClearSelection={onClearSelection}
           onOpenStory={onOpenStory}
           onStoryContextMenu={onStoryContextMenu}
           onCreateStoryRequest={onCreateStoryRequest}
@@ -3582,6 +3591,8 @@ function renderCenter(
           onDeviceStoryIds={onDeviceStoryIds}
           deviceStampLabel={deviceStampLabel}
           onSelectStory={onSelectStory}
+          onSelectStories={onSelectStories}
+          onClearSelection={onClearSelection}
           onOpenStory={onOpenStory}
           onStoryContextMenu={onStoryContextMenu}
           onCreateStoryRequest={onCreateStoryRequest}
