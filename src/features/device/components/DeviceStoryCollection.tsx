@@ -248,7 +248,7 @@ export function DeviceStoryCollection({
   // The gestures of a file manager over the stories SHOWN, in the order
   // they are shown: a range between two clicks, Ctrl+A, Escape. A search
   // narrows them all — what it hides is never selected.
-  const handleSelect = useCollectionSelection({
+  const selection = useCollectionSelection({
     order: shownEntries.map(({ story }) => story.uuid),
     selectedCount: selectedUuids.size,
     onSelectOne: onSelectStory,
@@ -728,7 +728,9 @@ export function DeviceStoryCollection({
                       }
                       selectionSize={selectedUuids.size}
                       onSelect={
-                        onSelectStory !== undefined ? handleSelect : undefined
+                        onSelectStory !== undefined
+                          ? selection.select
+                          : undefined
                       }
                     />
                   </li>

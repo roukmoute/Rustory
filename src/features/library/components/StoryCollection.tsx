@@ -136,7 +136,7 @@ export function StoryCollection({
     () => (isLoading ? [] : visible.map((story) => story.id)),
     [isLoading, visible],
   );
-  const handleSelect = useCollectionSelection({
+  const selection = useCollectionSelection({
     order: shownIds,
     selectedCount,
     onSelectOne: onSelectStory,
@@ -467,7 +467,7 @@ export function StoryCollection({
                     ? deviceStampLabel
                     : undefined
                 }
-                onSelect={handleSelect}
+                onSelect={selection.select}
                 onOpen={handleOpen}
                 onContextMenu={onStoryContextMenu}
               />
