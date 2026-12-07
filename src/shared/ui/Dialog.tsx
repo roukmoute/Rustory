@@ -48,6 +48,12 @@ function isOnBackdrop(event: React.MouseEvent<HTMLDialogElement>): boolean {
  * Every dialog is left the same three ways: the cross at its top right, a
  * click outside it, Escape. Its content therefore carries no close button of
  * its own.
+ *
+ * What had the focus when the dialog opened gets it back when the dialog
+ * goes. The browser does that by itself for a dialog it CLOSES; most
+ * dialogs here are simply removed from the page while open, which drops
+ * the focus on the page — and the keyboard user's place with it. A dialog
+ * removed while open hands the focus back itself.
  */
 export function Dialog({
   open,
@@ -67,17 +73,38 @@ export function Dialog({
   // press that began inside (a text selection dragged past the edge) is not
   // a wish to leave.
   const pressedOnBackdrop = useRef(false);
+  // What had the focus when the dialog opened — kept only while it is
+  // open: a dialog the browser closed has given the focus back already.
+  const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     const node = ref.current;
     if (!node) return;
     if (open && !node.open) {
+      const active = document.activeElement;
+      openerRef.current = active instanceof HTMLElement ? active : null;
       node.showModal();
       initialFocusRef?.current?.focus();
     } else if (!open && node.open) {
       node.close();
+      openerRef.current = null;
     }
   }, [open, initialFocusRef]);
+
+  useEffect(
+    () => () => {
+      // Removed from the page while open: the focus goes back where it
+      // came from — unless something took it meanwhile. An opener that is
+      // gone too takes nothing: an element out of the page cannot be
+      // focused.
+      const opener = openerRef.current;
+      const active = document.activeElement;
+      if (opener !== null && (active === null || active === document.body)) {
+        opener.focus();
+      }
+    },
+    [],
+  );
 
   const dismiss = (): void => {
     if (dismissible) onClose();
@@ -92,7 +119,11 @@ export function Dialog({
       onCancel={(event) => {
         if (!dismissible) event.preventDefault();
       }}
-      onClose={onClose}
+      onClose={() => {
+        // Closed by the browser (Escape): the focus is back already.
+        openerRef.current = null;
+        onClose();
+      }}
       onMouseDown={(event) => {
         pressedOnBackdrop.current = event.button === 0 && isOnBackdrop(event);
       }}

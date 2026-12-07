@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -113,6 +113,13 @@ describe("<Dialog />", () => {
     expect(fireEvent(dialog, new Event("cancel", { cancelable: true }))).toBe(
       true,
     );
+  });
+
+  it("tells its owner when the browser closes it", () => {
+    const onClose = vi.fn();
+    render(<Dialog open title="Réglages" onClose={onClose} />);
+    fireEvent(screen.getByRole("dialog"), new Event("close"));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("is not open initially when open=false", () => {
@@ -338,5 +345,144 @@ describe("<Dialog />", () => {
     expect(
       screen.getByRole("button", { name: "Confirmer la suppression" }),
     ).toHaveFocus();
+  });
+
+  describe("the focus when the dialog goes", () => {
+    /** A confirmation rendered only while it is asked for — removed from
+     *  the page, never closed — the way most dialogs here are. */
+    function Asking(props: {
+      leaveTo?: "elsewhere";
+      dropOpener?: boolean;
+    }): React.JSX.Element {
+      const [asked, setAsked] = useState(false);
+      const [gone, setGone] = useState(false);
+      const confirm = useRef<HTMLButtonElement | null>(null);
+      const elsewhere = useRef<HTMLButtonElement | null>(null);
+      return (
+        <>
+          {gone ? null : (
+            <button type="button" onClick={() => setAsked(true)}>
+              Supprimer
+            </button>
+          )}
+          <button type="button" ref={elsewhere}>
+            Ailleurs
+          </button>
+          {asked ? (
+            <Dialog
+              open
+              title="Supprimer l'histoire ?"
+              onClose={() => setAsked(false)}
+              initialFocusRef={confirm}
+            >
+              <Button
+                buttonRef={confirm}
+                onClick={() => {
+                  if (props.leaveTo === "elsewhere") elsewhere.current?.focus();
+                  if (props.dropOpener) setGone(true);
+                  setAsked(false);
+                }}
+              >
+                Confirmer la suppression
+              </Button>
+            </Dialog>
+          ) : null}
+        </>
+      );
+    }
+
+    const ask = (): HTMLElement => {
+      const opener = screen.getByRole("button", { name: "Supprimer" });
+      opener.focus();
+      fireEvent.click(opener);
+      const confirm = screen.getByRole("button", {
+        name: "Confirmer la suppression",
+      });
+      expect(confirm).toHaveFocus();
+      return opener;
+    };
+    const answer = (): void => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Confirmer la suppression" }),
+      );
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    };
+
+    it("goes back to what had it when the dialog opened", () => {
+      render(<Asking />);
+      const opener = ask();
+      answer();
+      expect(opener).toHaveFocus();
+      // And again: the second time is like the first.
+      ask();
+      answer();
+      expect(opener).toHaveFocus();
+    });
+
+    it("stays where something took it meanwhile", () => {
+      render(<Asking leaveTo="elsewhere" />);
+      ask();
+      answer();
+      expect(screen.getByRole("button", { name: "Ailleurs" })).toHaveFocus();
+    });
+
+    it("is not sent to an element that went away with the dialog", () => {
+      render(<Asking dropOpener />);
+      ask();
+      answer();
+      expect(document.body).toHaveFocus();
+    });
+
+    it("is not moved by a dialog that was closed before it went away", () => {
+      function Kept(props: { open: boolean; shown: boolean }): React.JSX.Element {
+        return (
+          <>
+            <button type="button">Ouvrir</button>
+            {props.shown ? (
+              <Dialog open={props.open} title="Réglages" onClose={() => {}} />
+            ) : null}
+          </>
+        );
+      }
+      const { rerender } = render(<Kept open={false} shown />);
+      const opener = screen.getByRole("button", { name: "Ouvrir" });
+      opener.focus();
+      rerender(<Kept open shown />);
+      // Closed by its owner: the browser gave the focus back at once.
+      rerender(<Kept open={false} shown />);
+      opener.blur();
+      rerender(<Kept open={false} shown={false} />);
+      expect(document.body).toHaveFocus();
+    });
+
+    it("is not moved by a dialog the browser closed before it went away", () => {
+      function Escaped(props: { shown: boolean }): React.JSX.Element {
+        return (
+          <>
+            <button type="button">Ouvrir</button>
+            {props.shown ? (
+              <Dialog open title="Réglages" onClose={() => {}} />
+            ) : null}
+          </>
+        );
+      }
+      const { rerender } = render(<Escaped shown={false} />);
+      const opener = screen.getByRole("button", { name: "Ouvrir" });
+      opener.focus();
+      rerender(<Escaped shown />);
+      // Escape: the browser closes the dialog and says so.
+      fireEvent(screen.getByRole("dialog"), new Event("close"));
+      opener.blur();
+      rerender(<Escaped shown={false} />);
+      expect(document.body).toHaveFocus();
+    });
+
+    it("is left alone when nothing had it as the dialog opened", () => {
+      const { rerender } = render(
+        <Dialog open title="Supprimer l'histoire ?" onClose={() => {}} />,
+      );
+      rerender(<p>Rien</p>);
+      expect(document.body).toHaveFocus();
+    });
   });
 });
