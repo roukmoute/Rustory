@@ -36,10 +36,10 @@ pub struct StoryCardDto {
     /// file-imported card keeps its minimal shape.
     #[serde(skip_serializing_if = "is_not_transferable")]
     pub transferable: bool,
-    /// `true` iff the story can be sent to a Lunii V3 via the single
-    /// "Envoyer vers la Lunii" gesture: it either retains its ORIGINAL source
-    /// `.zip` (a structured-archive import — transcode + re-cipher for the
-    /// target) or its structure lays out as a device pack (a web / RSS /
+    /// `true` iff the story can be sent to a Lunii (V1/V2 or V3) via the
+    /// single "Envoyer vers la Lunii" gesture: it either retains its ORIGINAL
+    /// source `.zip` (a structured-archive import — transcode + re-cipher for
+    /// the target) or its structure lays out as a device pack (a web / RSS /
     /// editor story): without choices, every episode has an audio; with
     /// choices, every option leads to a node.
     /// Independent of `transferable` (the V1/V2 byte-copy round-trip).
@@ -103,13 +103,15 @@ impl StoryCardDto {
     }
 }
 
-/// Why a story cannot be sent to a Lunii V3 (see [`StoryCardDto::send_blocker`]).
+/// Why a story cannot be sent to a Lunii (V1/V2 or V3) (see
+/// [`StoryCardDto::send_blocker`]).
 /// Closed set, camelCase on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SendBlockerDto {
-    /// A device-copied (V1/V2) pack: its content is the copied pack, which
-    /// the V3 engine does not convert.
+    /// A device-copied pack: its content is the copied pack itself, which
+    /// the archive engine does not convert (on a V1/V2 it goes back through
+    /// the byte-copy round-trip, `transferable`).
     DevicePack,
     /// The structure has no episode.
     Empty,

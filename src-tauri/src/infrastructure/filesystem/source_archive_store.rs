@@ -1,6 +1,6 @@
 //! Managed on-disk store of the ORIGINAL source `.zip` archives of imported
 //! packs — the device-format material (`story.json` + BMP-RLE4/MP3 assets)
-//! that the canonical import path discards but the V3 send engine needs.
+//! that the canonical import path discards but the send engine needs.
 //!
 //! Layout under the Tauri `app_data_dir`:
 //!

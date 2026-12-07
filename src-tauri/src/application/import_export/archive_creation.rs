@@ -404,9 +404,9 @@ pub fn prepare_structured_archive_creation(
         },
     )?;
     // Retain the pack archive at commit: it carries the device-format
-    // `story.json` + assets the V3 send engine needs, which the canonical
-    // import above discards. This is what lets "Envoyer vers la Lunii" send
-    // this story to a Lunii V3 without re-picking the file. The ORIGINAL
+    // `story.json` + assets the send engine needs, which the canonical import
+    // above discards. This is what lets "Envoyer vers la Lunii" send this
+    // story to a Lunii without re-picking the file. The ORIGINAL
     // `.zip` when it is the documented archive; else the documented archive
     // written from it above, whose staging folder lives until the commit.
     Ok(match documented {
@@ -988,10 +988,10 @@ mod tests {
         let card = accept_structured_archive_creation(&mut handle, &app_data_dir, &zip_path)
             .expect("accept");
 
-        // The card returned right after import already reports V3-sendable.
+        // The card returned right after import already reports sendable.
         assert!(
             card.sendable,
-            "a structured-archive import must be V3-sendable"
+            "a structured-archive import must be sendable"
         );
 
         // The provenance flag is persisted.
@@ -1006,7 +1006,7 @@ mod tests {
         assert_eq!(retained, 1);
 
         // The source `.zip` is retained VERBATIM at the by-convention path —
-        // exactly what the V3 send engine will re-read (no picker).
+        // exactly what the send engine will re-read (no picker).
         let retained_path =
             crate::infrastructure::filesystem::resolve_source_archive_path(&app_data_dir, &card.id);
         assert!(retained_path.is_file(), "the source archive must be kept");

@@ -181,7 +181,7 @@ fn project_story_card(
 ) -> StoryCardDto {
     if device_pack {
         // A device-pack story owns its writeback artifacts — transferable
-        // (and says so as its V3 send blocker).
+        // (and says so as its send blocker).
         return StoryCardDto::device_pack(id, title);
     }
     let (sendable, send_blocker) = send_readiness(&id, structure, sendable_archive, presentation);
@@ -224,8 +224,8 @@ fn project_story_card(
         // device-format pack — not transferable via the V1/V2 byte-copy
         // round-trip.
         transferable: false,
-        // …but it CAN be sent to a Lunii V3 when it retained its source
-        // `.zip` or when its structure lays out as a device pack.
+        // …but it CAN be sent to a Lunii (V1/V2 or V3) when it retained
+        // its source `.zip` or when its structure lays out as a device pack.
         sendable,
         send_blocker,
         // Filled by the caller from the story's canonical structure.
@@ -243,8 +243,9 @@ pub(crate) struct PresentationFacts<'a> {
     pub(crate) prompt_node_ids: &'a [String],
 }
 
-/// Whether a (non device-pack) story can be sent to a Lunii V3, and why not
-/// otherwise: a retained source archive always can (the archive engine); a
+/// Whether a (non device-pack) story can be sent to a Lunii (V1/V2 or V3),
+/// and why not otherwise: a retained source archive always can (the archive
+/// engine); a
 /// structure that lays out as a device pack can (`domain::device::story_pack`)
 /// — WITHOUT choices, every episode has an audio and, for the menu layout,
 /// every spoken announcement exists; WITH choices, every option leads to a
@@ -801,7 +802,7 @@ mod tests {
         assert!(!file_import.sendable);
 
         // A structured-archive import that retained its source `.zip` is
-        // V3-sendable (but still not `transferable` via the byte-copy path),
+        // sendable (but still not `transferable` via the byte-copy path),
         // whatever its structure says.
         let archive_sendable = super::project_story_card(
             "a".into(),

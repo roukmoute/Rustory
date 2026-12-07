@@ -577,8 +577,8 @@ pub fn commit_structured_creation(
     // can send this story to a Lunii V3 later: the picked `.zip` is copied
     // into the store, an archive written for this creation is moved there.
     // BEST-EFFORT and DEGRADING: a retention failure (e.g. disk full) never
-    // undoes the successful import — the story is simply not V3-sendable
-    // (flag stays 0) until a re-import. On success the flag flips to 1 in
+    // undoes the successful import — the story is simply not sendable (flag
+    // stays 0) until a re-import. On success the flag flips to 1 in
     // its own small UPDATE.
     let mut sendable_archive = false;
     let retained = match &prepared.source_archive_to_retain {
@@ -620,8 +620,8 @@ pub fn commit_structured_creation(
         },
         transferable: false,
         // Reflects the retention that just ran: a structured-archive import
-        // whose source `.zip` was kept is immediately V3-sendable (the
-        // overview re-read also weighs the structure itself).
+        // whose source `.zip` was kept is immediately sendable (the overview
+        // re-read also weighs the structure itself).
         sendable: sendable_archive,
         send_blocker: None,
         // The overview re-read derives the authoritative cover; a fresh

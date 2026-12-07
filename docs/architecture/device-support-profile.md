@@ -59,8 +59,15 @@ The write column is wired by the transfer flow: `WriteStory` is `true` for
 **Origine v1** and **Mid-Gen v2**, and stays `false` for **V3** (device-write
 reverse-engineering is still active — same rationale as import) and **FLAM**. The
 realistic MVP write is the **round-trip of an imported story** (re-writing the
-opaque pack bytes back to the device, zero decryption); native stories have no
-device-format pack and are not transferable until a media transformer exists.
+opaque pack bytes back to the device, zero decryption); a native story has no
+device-format pack and is not transferable through that path — but it is sent
+the same way on **every** Lunii cohort (V1/V2 as well as V3) through the
+`SendArchive` pack engine, which synthesizes the pack from the story's
+structure — on V1/V2 under the shared XXTEA key (the per-device key forging
+the `bt`), on V3 under the device's own content key. The single "Envoyer vers
+la Lunii" gesture picks the path by the story: a transferable story on a
+`WriteStory` device takes the round-trip, every other sendable story takes
+the pack engine.
 
 The writer reports **progress** (bytes / files copied) during the measurable
 content-copy step so the UI can show an honest fraction — a named phase otherwise,
