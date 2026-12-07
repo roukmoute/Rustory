@@ -897,8 +897,8 @@ function DeviceStoryCard({
       return;
     }
     // Space toggles this card into/out of the selection (multi); Enter selects
-    // exactly this one (single inspection) — the keyboard mirror of plain vs
-    // Ctrl+click.
+    // exactly this one (single inspection), or takes it back when it is the
+    // only one selected — the keyboard mirror of plain vs Ctrl+click.
     if (event.key === " " || event.key === "Spacebar") {
       event.preventDefault();
       // Shift+Space is the keyboard's Shift+click: the range up to here.
@@ -907,7 +907,10 @@ function DeviceStoryCard({
     }
     if (event.key === "Enter") {
       event.preventDefault();
-      onSelect?.(story.uuid, "replace");
+      onSelect?.(
+        story.uuid,
+        isSelected && selectionSize === 1 ? "toggle" : "replace",
+      );
     }
   };
 

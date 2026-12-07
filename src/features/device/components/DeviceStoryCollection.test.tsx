@@ -648,6 +648,34 @@ describe("<DeviceStoryCollection />", () => {
     expect(onSelectStory).toHaveBeenCalledWith("u1", "replace");
   });
 
+  it("Enter takes the selection back from the only card selected, and collapses several to this one", async () => {
+    const user = userEvent.setup();
+    const onSelectStory = vi.fn();
+    const { rerender } = render(
+      <DeviceStoryCollection
+        state={readyTwo}
+        isRefreshing={false}
+        selectedUuids={new Set(["u1"])}
+        onSelectStory={onSelectStory}
+        onRetry={() => {}}
+      />,
+    );
+    screen.getByRole("button", { name: /identifiant 0000abcd/i }).focus();
+    await user.keyboard("{Enter}");
+    expect(onSelectStory).toHaveBeenLastCalledWith("u1", "toggle");
+    rerender(
+      <DeviceStoryCollection
+        state={readyTwo}
+        isRefreshing={false}
+        selectedUuids={new Set(["u1", "u2"])}
+        onSelectStory={onSelectStory}
+        onRetry={() => {}}
+      />,
+    );
+    await user.keyboard("{Enter}");
+    expect(onSelectStory).toHaveBeenLastCalledWith("u1", "replace");
+  });
+
   it("ignores OS key auto-repeat so a held Enter/Space does not flicker the selection", () => {
     const onSelectStory = vi.fn();
     render(

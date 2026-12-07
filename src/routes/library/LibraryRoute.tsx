@@ -1476,10 +1476,11 @@ export function LibraryRoute(): React.JSX.Element {
   ): void => {
     setSelectedDeviceUuids((prev) => {
       if (mode === "replace") {
-        // Clicking the only-selected entry clears it; otherwise collapse to
-        // just this one (single inspection).
-        if (prev.size === 1 && prev.has(uuid)) return EMPTY_DEVICE_SELECTION;
-        return new Set([uuid]);
+        // Exactly this one (single inspection) — and nothing changes when
+        // it already is: an arrow that lands on the story selected must
+        // leave it selected. The card that wants to take its own selection
+        // back (a click, Enter on the only one selected) asks for `toggle`.
+        return prev.size === 1 && prev.has(uuid) ? prev : new Set([uuid]);
       }
       // toggle: add/remove from the multi-selection.
       const next = new Set(prev);

@@ -5761,6 +5761,53 @@ describe("<LibraryRoute />", () => {
     expect(mockDeleteDevice).not.toHaveBeenCalled();
   });
 
+  it("keeps a device story selected when an arrow lands on it again, and lets Enter take the selection back", async () => {
+    mockGet.mockResolvedValue({ stories: [] });
+    mockDevice.mockResolvedValue(deletableV3);
+    mockDeviceLibrary.mockResolvedValue(readableThree);
+    renderLibrary({ initialScreen: "device" });
+    const main = await screen.findByRole("main", {
+      name: /histoires sur l'appareil/i,
+    });
+    const first = await within(main).findByRole("button", {
+      name: /^histoire non reconnue, identifiant 0000abcd/i,
+    });
+    const second = within(main).getByRole("button", {
+      name: /^histoire non reconnue, identifiant 0000beef/i,
+    });
+    const pressed = (): number =>
+      main.querySelectorAll('.device-story-card__focusable[aria-pressed="true"]')
+        .length;
+
+    fireEvent.click(first);
+    first.focus();
+    // An arrow with nowhere to go: the first story is reached again.
+    fireEvent.keyDown(first, { key: "ArrowLeft" });
+    expect(first).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(first, { key: "Home" });
+    expect(first).toHaveAttribute("aria-pressed", "true");
+    // Away with Ctrl, the selection stays; back with an arrow, it still does.
+    fireEvent.keyDown(first, { key: "ArrowRight", ctrlKey: true });
+    expect(second).toHaveFocus();
+    fireEvent.keyDown(second, { key: "ArrowLeft" });
+    expect(first).toHaveFocus();
+    expect(first).toHaveAttribute("aria-pressed", "true");
+    expect(pressed()).toBe(1);
+    // …so Delete has a story to ask about.
+    fireEvent.keyDown(window, { key: "Delete" });
+    const dialog = await screen.findByRole("dialog", {
+      name: "Supprimer de l'appareil ?",
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Annuler" }));
+
+    // Enter on the only story selected takes the selection back, as a click
+    // does; Enter again selects it.
+    fireEvent.keyDown(first, { key: "Enter" });
+    expect(pressed()).toBe(0);
+    fireEvent.keyDown(first, { key: "Enter" });
+    expect(first).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("does nothing on Delete on a profile that may not delete, and does not offer the key", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({ stories: [] });

@@ -23,8 +23,10 @@ export interface CollectionSelectionOptions {
   /** How many items are selected: Escape has nothing to do without any. */
   selectedCount: number;
   /** One item alone (`replace`), or added to / taken back from the
-   *  selection (`toggle`). Absent: the collection takes no selection
-   *  gesture, and no shortcut is armed. */
+   *  selection (`toggle`). `replace` on the item that is already the only
+   *  one selected must change nothing: an arrow that lands on it asks for
+   *  just that. Absent: the collection takes no selection gesture, and no
+   *  shortcut is armed. */
   onSelectOne?: (id: string, mode: "replace" | "toggle") => void;
   /** Several items at once: `replace` makes them the selection, `add` adds
    *  them to it. Absent: a range falls back to nothing, Ctrl+A is not
