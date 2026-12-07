@@ -633,8 +633,8 @@ export function LibraryRoute(): React.JSX.Element {
       ? effectiveDevice.deviceIdentifier
       : null;
   // The device that may RECEIVE a pack archive (.zip): the DEDICATED
-  // `sendArchive` capability (Lunii V3), independent of `writeStory` —
-  // the authoritative matrix decides, never the cohort name. `null` ⇒
+  // `sendArchive` capability (Lunii V1/V2/V3), independent of `writeStory`
+  // — the authoritative matrix decides, never the cohort name. `null` ⇒
   // the send panel is not rendered.
   const sendableDeviceId =
     effectiveDevice &&
@@ -722,10 +722,13 @@ export function LibraryRoute(): React.JSX.Element {
   // transfer, independent of the selection (an in-flight write / recoverable
   // failure stays consultable via its card badge).
   const storyTransfer = useStoryTransfer();
-  // V3 archive send — the OTHER backend behind the SAME single "Envoyer vers la
-  // Lunii" CTA. Sourced from the story's retained `.zip`; on success the device
-  // inventory re-reads so the new pack appears. RE-DETECT FIRST: appending to
-  // `.pi` changes the content-derived device identifier, and the library hook
+  // Pack-ARCHIVE send — the OTHER backend behind the SAME single "Envoyer
+  // vers la Lunii" CTA (V1/V2/V3; on V1/V2 a device-pack story takes the
+  // round-trip instead, and every other story comes through here). Sourced
+  // from the story's retained `.zip` or synthesized from its structure; on
+  // success the device inventory re-reads so the new pack appears.
+  // RE-DETECT FIRST: appending to `.pi` changes the content-derived device
+  // identifier, and the library hook
   // is keyed on it — the fresh identifier re-reads by itself; the direct
   // refresh below covers the identifier-unchanged case (idempotent re-send).
   // The comparison follows the same two paths: its verdict was composed
@@ -786,11 +789,15 @@ export function LibraryRoute(): React.JSX.Element {
   const selectedStoryTransferable = selectedCard?.transferable ?? false;
   const selectedStorySendable = selectedCard?.sendable ?? false;
   const selectedStorySendBlocker = selectedCard?.sendBlocker;
-  // ONE gesture, TWO backends chosen by the connected device's capability: a
-  // writable V1/V2 uses the round-trip (`storyTransfer`); a send-capable V3 uses
-  // the archive engine (`devicePackSend`). A device has at most one of the two.
-  // Scope the V3 send status to the card it belongs to (like the delete/import
-  // statuses): selecting another card never shows this one's terminal.
+  // ONE gesture, TWO backends chosen by the story on the connected device:
+  // a story that owns a device-format pack on a writable device takes the
+  // round-trip (`storyTransfer`) — the safest write, the byte copy of what
+  // the device held; every other send goes through the archive engine
+  // (`devicePackSend`). V1/V2 open BOTH gates, V3 only the archive one —
+  // the capability matrix decides, never the cohort name.
+  // Scope the archive send status to the card it belongs to (like the
+  // delete/import statuses): selecting another card never shows this one's
+  // terminal.
   // A `sent` terminal is true of ONE device: once the connected device's
   // inventory has been read (and is not being re-read), the terminal stays
   // only while that inventory lists the sent pack — another Lunii plugged in
@@ -807,31 +814,38 @@ export function LibraryRoute(): React.JSX.Element {
       sentPackStillOnDevice(devicePackSend.status.packUuid))
       ? devicePackSend.status
       : { kind: "idle" };
-  const transferView: TransferView =
+  // A round-trip of THIS story in flight (or settled) is shown as such —
+  // even on a device that could also receive a pack archive for it.
+  const storyTransferActive =
+    storyTransfer.state.kind !== "idle" &&
+    storyTransfer.state.storyId === singleSelectedStoryId;
+  // The archive view covers this story when an archive send for it is
+  // alive (in flight or settled) — or when no round-trip of it is alive,
+  // it does not take the round-trip (a transferable story on a writable
+  // device), and the device receives pack archives.
+  const archiveSendView =
     scopedSendStatus.kind !== "idle" ||
-    (sendableDeviceId !== null &&
-      !(
-        storyTransfer.state.kind !== "idle" &&
-        storyTransfer.state.storyId === singleSelectedStoryId
-      ))
-      ? mapArchiveSendToTransferView(
-          scopedSendStatus,
-          singleSelectedStoryId,
-          presentSelectedIds.size,
-          selectedStorySendable,
-          selectedStorySendBlocker,
-          singleSelectedStoryId !== null &&
-            upToDateStoryIds.has(singleSelectedStoryId),
-          deviceFamily,
-        )
-      : mapTransferView(
-          storyTransfer.state,
-          singleSelectedStoryId,
-          presentSelectedIds.size,
-          deviceState,
-          writableDeviceId !== null,
-          selectedStoryTransferable,
-        );
+    (!storyTransferActive &&
+      !(writableDeviceId !== null && selectedStoryTransferable) &&
+      sendableDeviceId !== null);
+  const transferView: TransferView = archiveSendView
+    ? mapArchiveSendToTransferView(
+        scopedSendStatus,
+        singleSelectedStoryId,
+        presentSelectedIds.size,
+        selectedStorySendable,
+        selectedStorySendBlocker,
+        singleSelectedStoryId !== null && upToDateStoryIds.has(singleSelectedStoryId),
+        deviceFamily,
+      )
+    : mapTransferView(
+        storyTransfer.state,
+        singleSelectedStoryId,
+        presentSelectedIds.size,
+        deviceState,
+        writableDeviceId !== null,
+        selectedStoryTransferable,
+      );
   // The details panel shows the SAME gate as the bar: with several stories
   // selected it is the batch's — its send CTA then starts the batch, or
   // carries the batch's reason — never the single send's `sélection
@@ -876,11 +890,18 @@ export function LibraryRoute(): React.JSX.Element {
       return;
     }
     if (!singleSelectedStoryId) return;
-    if (writableDeviceId) {
+    if (writableDeviceId && (selectedStoryTransferable || storyTransferActive)) {
+      // A device-pack story on a writable device (V1/V2): the round-trip —
+      // the byte copy of what the device held, the safest write there is.
+      // `storyTransferActive` covers `Relancer` on this story's remembered
+      // round-trip failure: the terminal names the backend that must be
+      // re-run, whatever the card flags report after a re-hydration.
       storyTransfer.send(singleSelectedStoryId, writableDeviceId);
       showSendProgress(false);
     } else if (sendableDeviceId) {
-      // A settled batch steps aside for the new single send.
+      // Every other send (every story on V3, the non-device-pack stories
+      // on V1/V2) goes through the archive engine. A settled batch steps
+      // aside for the new single send.
       devicePackBulkSend.dismiss();
       void devicePackSend.triggerSend(sendableDeviceId, singleSelectedStoryId);
       showSendProgress(false);

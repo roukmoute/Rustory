@@ -6168,6 +6168,109 @@ describe("<LibraryRoute />", () => {
     expect(mockSendPack).toHaveBeenCalledTimes(1);
   }, 15000);
 
+  // The exact V2 wire since the archive send opened for V1/V2: the
+  // round-trip write AND the pack-archive receipt are both authorized —
+  // the story, not the cohort, decides which one the CTA takes.
+  const sendableV2 = {
+    ...supportedOrigine,
+    firmwareCohort: "midGenV2" as const,
+    metadataFormatVersion: 6,
+    supportedOperations: {
+      ...supportedOrigine.supportedOperations,
+      writeStory: true,
+      sendArchive: true,
+    },
+  };
+
+  it("sends a sendable story to a V1/V2 cohort via the archive engine — the round-trip is the device-pack story's path only", async () => {
+    const user = userEvent.setup();
+    // A NATIVE story (no device pack) on a V2 that is ALSO round-trip
+    // writable: the archive engine composes the pack, the round-trip never
+    // starts. Before the archive send opened for V1/V2, this story sat on
+    // "Envoi indisponible: histoire native non transférable".
+    mockGet.mockResolvedValueOnce({
+      stories: [{ id: "s1", title: "Le soleil", sendable: true }],
+    });
+    mockDevice.mockResolvedValue(sendableV2);
+    const sentPackUuid = "cdcdcdcd-cdcd-cdcd-cdcd-cdcdf00d5e67";
+    // The device inventory BEFORE the send, then the re-read AFTER it, which
+    // lists the sent pack (the device is the truth of the success).
+    const withSentPack = {
+      ...readableTwo,
+      stories: [
+        ...readableTwo.stories,
+        {
+          ...readableTwo.stories[0],
+          uuid: sentPackUuid,
+          shortId: "F00D5E67",
+        },
+      ],
+    };
+    mockDeviceLibrary.mockImplementation(() =>
+      mockSendPack.mock.calls.length > 0
+        ? Promise.resolve(withSentPack)
+        : Promise.resolve(readableTwo),
+    );
+    mockSendPack.mockResolvedValue({
+      packUuid: sentPackUuid,
+      imageCount: 2,
+      audioCount: 3,
+    });
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const panel = openDetails();
+    const send = within(panel).getByRole("button", {
+      name: /envoyer vers la lunii/i,
+    });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+
+    // The ARCHIVE engine ran for the V2 — the round-trip never started.
+    await waitFor(() =>
+      expect(mockSendPack).toHaveBeenCalledWith({
+        deviceIdentifier: sendableV2.deviceIdentifier,
+        storyId: "s1",
+      }),
+    );
+    expect(mockStartTransfer).not.toHaveBeenCalled();
+    expect(
+      await within(panel).findByText("Pack envoyé sur l'appareil."),
+    ).toBeInTheDocument();
+  }, 15000);
+
+  it("keeps the round-trip for a device-pack story on a V1/V2 cohort that also receives pack archives", async () => {
+    const user = userEvent.setup();
+    // A device-pack (transferable) story on a V2: the send takes the
+    // round-trip — the byte copy of what the device held — even though the
+    // archive engine is open on the same device.
+    mockGet.mockResolvedValueOnce({
+      stories: [{ id: "s1", title: "Le soleil", transferable: true }],
+    });
+    mockDevice.mockResolvedValue(sendableV2);
+    mockStoryValidation.mockResolvedValue(presumedTransferableValidation);
+    renderLibrary();
+
+    await user.click(await screen.findByRole("button", { name: /le soleil/i }));
+    const actions = screen.getByRole("region", {
+      name: "Actions pour la sélection",
+    });
+    const send = within(actions).getByRole("button", {
+      name: "Ajouter à la Lunii",
+    });
+    await waitFor(() =>
+      expect(send).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(send);
+    expect(mockStartTransfer).toHaveBeenCalledWith({
+      storyId: "s1",
+      deviceIdentifier: sendableV2.deviceIdentifier,
+    });
+    expect(mockSendPack).not.toHaveBeenCalled();
+  });
+
   it("says a send is being prepared until it writes, and never calls sent a story found on the device", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({
