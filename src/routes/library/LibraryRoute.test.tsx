@@ -2010,6 +2010,110 @@ describe("<LibraryRoute />", () => {
     expect(pressedTitles()).toEqual([]);
   });
 
+  it("moves the selection from card to card with the arrows, and asks before deleting on Delete", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue(FOUR_STORIES);
+    renderLibrary();
+    // Shown by title: La lune, La mer, Le soleil, Le vent.
+    const lune = await screen.findByRole("button", { name: "La lune" });
+    fireEvent.click(lune);
+    lune.focus();
+    fireEvent.keyDown(lune, { key: "ArrowRight" });
+    const mer = screen.getByRole("button", { name: "La mer" });
+    expect(mer).toHaveFocus();
+    expect(pressedTitles()).toEqual(["La mer"]);
+
+    // Delete acts on the card the arrow reached — and only asks.
+    fireEvent.keyDown(window, { key: "Delete" });
+    let dialog = await screen.findByRole("dialog", {
+      name: "Supprimer l'histoire ?",
+    });
+    expect(dialog).toHaveTextContent("« La mer » sera définitivement supprimée");
+    // Under the confirmation the key is that window's: nothing more opens.
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    await user.click(within(dialog).getByRole("button", { name: "Annuler" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mockDeleteStories).not.toHaveBeenCalled();
+    expect(pressedTitles()).toEqual(["La mer"]);
+    // The confirmation left, the card has the focus again: the arrows go on.
+    expect(mer).toHaveFocus();
+
+    // Shift+arrow extends the selection; Delete then asks for both.
+    fireEvent.keyDown(mer, { key: "ArrowRight", shiftKey: true });
+    expect(pressedTitles()).toEqual(["La mer", "Le soleil"]);
+    expect(screen.getByRole("button", { name: "Le soleil" })).toHaveFocus();
+    let settle!: (outcome: unknown) => void;
+    mockDeleteStories.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          settle = resolve;
+        }),
+    );
+    fireEvent.keyDown(window, { key: "Delete" });
+    dialog = await screen.findByRole("dialog", {
+      name: "Supprimer 2 histoires ?",
+    });
+    expect(mockDeleteStories).not.toHaveBeenCalled();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Confirmer la suppression" }),
+    );
+    await waitFor(() =>
+      expect(mockDeleteStories).toHaveBeenCalledWith({ ids: ["s3", "s1"] }),
+    );
+    // While the deletion runs the key is held back, like the bar's button.
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    mockGet.mockResolvedValue({
+      stories: [
+        { id: "s2", title: "La lune" },
+        { id: "s4", title: "Le vent" },
+      ],
+    });
+    await act(async () => {
+      settle({ deletedIds: ["s3", "s1"] });
+    });
+    expect(mockDeleteStories).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "La mer" }),
+      ).not.toBeInTheDocument(),
+    );
+    // The card that had the focus is gone: the one that took its place has
+    // it, selected by nothing — and an arrow goes on from there.
+    const vent = screen.getByRole("button", { name: "Le vent" });
+    expect(vent).toHaveFocus();
+    expect(pressedTitles()).toEqual([]);
+    fireEvent.keyDown(vent, { key: "ArrowLeft" });
+    expect(pressedTitles()).toEqual(["La lune"]);
+  });
+
+  it("does nothing on Delete without a selection, nor while the user types in the search field", async () => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue(FOUR_STORIES);
+    renderLibrary();
+    await screen.findByRole("button", { name: "La lune" });
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "La lune" }));
+    const search = screen.getByRole("searchbox");
+    await user.type(search, "la");
+    fireEvent.keyDown(search, { key: "Delete" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("asks on Delete for the drafts selected, on the drafts' screen", async () => {
+    mockGet.mockResolvedValue(FOUR_STORIES);
+    renderLibrary({ initialScreen: "drafts" });
+    await screen.findByRole("button", { name: "La lune" });
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(
+      await screen.findByRole("dialog", { name: "Supprimer 4 histoires ?" }),
+    ).toBeInTheDocument();
+    expect(mockDeleteStories).not.toHaveBeenCalled();
+  });
+
   it("Ctrl+click on a second card toggles multi-selection and disables Éditer with the canonical reason", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValueOnce({

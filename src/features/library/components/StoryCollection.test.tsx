@@ -25,6 +25,7 @@ interface HarnessProps {
   onSelectStory?: (id: string, mode: "replace" | "toggle") => void;
   onSelectStories?: (ids: readonly string[], mode: "replace" | "add") => void;
   onClearSelection?: () => void;
+  onDeleteSelection?: () => void;
   onOpenStory?: (id: string) => void;
   onCreateStoryRequest?: () => void;
   onImportArtifactRequest?: () => void;
@@ -60,6 +61,7 @@ function Harness(props: HarnessProps) {
       onSelectStory={props.onSelectStory}
       onSelectStories={props.onSelectStories}
       onClearSelection={props.onClearSelection}
+      onDeleteSelection={props.onDeleteSelection}
       onOpenStory={props.onOpenStory}
       onCreateStoryRequest={props.onCreateStoryRequest}
       onImportArtifactRequest={props.onImportArtifactRequest}
@@ -503,6 +505,120 @@ describe("<StoryCollection />", () => {
     );
     expect(help).toHaveTextContent(
       "Ctrl+A pour sélectionner toutes les histoires affichées, Échap pour tout désélectionner.",
+    );
+  });
+
+  it("takes the focus from card to card with the arrows, and selects the card reached", () => {
+    const onSelectStory = vi.fn();
+    render(<Harness onSelectStory={onSelectStory} />);
+    card(/étoile filante/i).focus();
+    fireEvent.keyDown(card(/étoile filante/i), { key: "ArrowRight" });
+    expect(card(/la lune des chats/i)).toHaveFocus();
+    expect(onSelectStory).toHaveBeenLastCalledWith("s2", "replace");
+    fireEvent.keyDown(card(/la lune des chats/i), { key: "End" });
+    expect(card(/le soleil d'éloi/i)).toHaveFocus();
+    expect(onSelectStory).toHaveBeenLastCalledWith("s1", "replace");
+    fireEvent.keyDown(card(/le soleil d'éloi/i), { key: "ArrowLeft" });
+    expect(card(/la lune des chats/i)).toHaveFocus();
+    expect(onSelectStory).toHaveBeenCalledTimes(3);
+  });
+
+  it("extends the selection with Shift and an arrow, moves alone with Ctrl", () => {
+    const onSelectStory = vi.fn();
+    const onSelectStories = vi.fn();
+    render(
+      <Harness onSelectStory={onSelectStory} onSelectStories={onSelectStories} />,
+    );
+    fireEvent.click(card(/étoile filante/i));
+    card(/étoile filante/i).focus();
+    fireEvent.keyDown(card(/étoile filante/i), {
+      key: "ArrowRight",
+      shiftKey: true,
+    });
+    expect(onSelectStories).toHaveBeenLastCalledWith(["s3", "s2"], "replace");
+    fireEvent.keyDown(card(/la lune des chats/i), {
+      key: "ArrowRight",
+      shiftKey: true,
+    });
+    expect(onSelectStories).toHaveBeenLastCalledWith(
+      ["s3", "s2", "s1"],
+      "replace",
+    );
+    fireEvent.keyDown(card(/le soleil d'éloi/i), {
+      key: "Home",
+      ctrlKey: true,
+    });
+    expect(card(/étoile filante/i)).toHaveFocus();
+    // One click, two ranges: the Ctrl move selected nothing.
+    expect(onSelectStory).toHaveBeenCalledTimes(1);
+    expect(onSelectStories).toHaveBeenCalledTimes(2);
+  });
+
+  it("follows with the arrows only what a search still shows", async () => {
+    const user = userEvent.setup();
+    const onSelectStory = vi.fn();
+    render(
+      <Harness
+        stories={[...sampleStories, { id: "s4", title: "La mer des lunes" }]}
+        onSelectStory={onSelectStory}
+      />,
+    );
+    await user.type(screen.getByRole("searchbox"), "lune");
+    // Shown now: La lune des chats, La mer des lunes.
+    card(/la lune des chats/i).focus();
+    fireEvent.keyDown(card(/la lune des chats/i), { key: "End" });
+    expect(card(/la mer des lunes/i)).toHaveFocus();
+    expect(onSelectStory).toHaveBeenLastCalledWith("s4", "replace");
+  });
+
+  it("leaves the arrows of the search field and of the sort to them", async () => {
+    const user = userEvent.setup();
+    const onSelectStory = vi.fn();
+    render(<Harness onSelectStory={onSelectStory} />);
+    const search = screen.getByRole("searchbox");
+    await user.type(search, "e");
+    expect(fireEvent.keyDown(search, { key: "ArrowLeft" })).toBe(true);
+    expect(fireEvent.keyDown(search, { key: "Home" })).toBe(true);
+    expect(search).toHaveFocus();
+    expect(onSelectStory).not.toHaveBeenCalled();
+  });
+
+  it("asks to delete the selection on Delete, and only where there is one", async () => {
+    const user = userEvent.setup();
+    const onDeleteSelection = vi.fn();
+    const { rerender } = render(
+      <Harness onSelectStory={vi.fn()} onDeleteSelection={onDeleteSelection} />,
+    );
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(onDeleteSelection).not.toHaveBeenCalled();
+    rerender(
+      <Harness
+        selectedStoryIds={new Set(["s1", "s2"])}
+        onSelectStory={vi.fn()}
+        onDeleteSelection={onDeleteSelection}
+      />,
+    );
+    // In the search field the key deletes a letter, never a story.
+    const search = screen.getByRole("searchbox");
+    await user.type(search, "lune");
+    fireEvent.keyDown(search, { key: "Delete" });
+    expect(onDeleteSelection).not.toHaveBeenCalled();
+    search.blur();
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(onDeleteSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it("says in its help what the arrows do, and Delete only where it deletes", () => {
+    const { rerender } = render(<Harness />);
+    const help = (): HTMLElement =>
+      screen.getByText("Sélectionner plusieurs histoires").closest("details")!;
+    expect(help()).toHaveTextContent(
+      "Au clavier, les flèches passent d'une histoire à l'autre et la sélectionnent. Maj+flèche étend la sélection, Ctrl+flèche se déplace sans la changer.",
+    );
+    expect(help()).not.toHaveTextContent("Suppr");
+    rerender(<Harness onDeleteSelection={vi.fn()} />);
+    expect(help()).toHaveTextContent(
+      "Suppr supprime la sélection, après confirmation.",
     );
   });
 

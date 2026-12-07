@@ -39,6 +39,9 @@ export interface StoryCollectionProps {
   onSelectStories?: (ids: readonly string[], mode: "replace" | "add") => void;
   /** Empty the selection (Escape). Absent: Escape does nothing. */
   onClearSelection?: () => void;
+  /** Ask to delete the selection (the Delete key) — the parent confirms
+   *  before anything goes. Absent: the key does nothing. */
+  onDeleteSelection?: () => void;
   onOpenStory?: (id: string) => void;
   /** Right-click on a card: the parent opens a context menu at the cursor. */
   onStoryContextMenu?: (id: string, x: number, y: number) => void;
@@ -91,6 +94,7 @@ export function StoryCollection({
   onSelectStory,
   onSelectStories,
   onClearSelection,
+  onDeleteSelection,
   onOpenStory,
   onStoryContextMenu,
   onCreateStoryRequest,
@@ -131,7 +135,8 @@ export function StoryCollection({
   const requestImport = onImportRequest ?? onImportArtifactRequest;
 
   // The gestures of a file manager over the stories SHOWN, in the order
-  // they are shown: a range between two clicks, Ctrl+A, Escape.
+  // they are shown: a range between two clicks, Ctrl+A, Escape, the arrows
+  // from one card to the next, Delete.
   const shownIds = useMemo(
     () => (isLoading ? [] : visible.map((story) => story.id)),
     [isLoading, visible],
@@ -142,6 +147,8 @@ export function StoryCollection({
     onSelectOne: onSelectStory,
     onSelectMany: onSelectStories,
     onClear: onClearSelection,
+    onDelete: onDeleteSelection,
+    itemSelector: ".story-card__focusable",
   });
 
   const handleOpen = (id: string): void => {
@@ -274,6 +281,14 @@ export function StoryCollection({
               pour sélectionner toutes les histoires entre deux clics. Ctrl+A
               pour sélectionner toutes les histoires affichées, Échap pour
               tout désélectionner. Double-clic pour ouvrir l'édition.
+            </p>
+            <p>
+              Au clavier, les flèches passent d'une histoire à l'autre et la
+              sélectionnent. Maj+flèche étend la sélection, Ctrl+flèche se
+              déplace sans la changer.
+              {onDeleteSelection !== undefined
+                ? " Suppr supprime la sélection, après confirmation."
+                : null}
             </p>
           </details>
         ) : null}
@@ -453,6 +468,7 @@ export function StoryCollection({
       {state.kind === "loaded" ? (
         <ul
           className={`story-collection__list${view === "list" ? " story-collection__list--rows" : ""}`}
+          {...selection.listProps}
         >
           {state.visible.map((story) => (
             <li key={story.id} className="story-collection__item">

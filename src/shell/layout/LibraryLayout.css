@@ -36,6 +36,21 @@
   );
 }
 
+/* What the keyboard brings into view — a card reached with an arrow — stops
+   clear of the edges of the page, and clear of the bar that floats over its
+   bottom while there is one. The cards read these as their scroll margins. */
+.library-layout__main {
+  --library-reveal-margin-top: 16px;
+  --library-reveal-margin-bottom: 16px;
+}
+
+.library-layout--bottom-bar .library-layout__main {
+  --library-reveal-margin-bottom: calc(
+    var(--library-bottom-bar-height, 88px) + var(--library-bar-gap) * 2 +
+      env(safe-area-inset-bottom, 0px)
+  );
+}
+
 /* The transparent positioning layer never intercepts collection gestures. */
 .library-layout__bottom-bar {
   position: fixed;

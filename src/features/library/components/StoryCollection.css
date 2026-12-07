@@ -278,6 +278,10 @@
 
 .story-collection__item {
   min-width: 0;
+  /* A card reached with an arrow is shown whole, clear of the bar of
+     actions (see LibraryLayout.css). */
+  scroll-margin-block: var(--library-reveal-margin-top, 16px)
+    var(--library-reveal-margin-bottom, 16px);
 }
 
 .story-collection__pending {

@@ -1928,6 +1928,29 @@ export function LibraryRoute(): React.JSX.Element {
       handleBulkImportDeviceStories(copyableDeviceStories.map((s) => s.uuid));
     else if (selectedDeviceStory) handleImportDeviceStory(selectedDeviceStory);
   };
+  // What "Supprimer" asks for — from the selection bar's button and from
+  // the Delete key alike: the confirmation of the screen shown, never a
+  // deletion by itself. Both are held back together.
+  const deleteSelectionBusy =
+    deviceMutationInFlight || deleteState.kind === "deleting";
+  const deviceSelectionUndeletable =
+    !canDeleteDeviceStory ||
+    (multipleDeviceSelection
+      ? selectedDeviceStories.length === 0
+      : !selectedDeviceStory);
+  const requestDeleteLibrarySelection = (): void => {
+    if (deleteSelectionBusy) return;
+    setConfirmDeleteIds([...presentSelectedIds]);
+  };
+  const requestDeleteDeviceSelection = (): void => {
+    if (deleteSelectionBusy) return;
+    // One confirmation for the whole selection, or the single story's own
+    // — each refused by its own gate when the device cannot delete now.
+    if (multipleDeviceSelection)
+      handleRequestDeleteDeviceStories(selectedDeviceStories);
+    else if (selectedDeviceStory)
+      handleRequestDeleteDeviceStory(selectedDeviceStory);
+  };
   const clearCurrentSelection = (): void => {
     // The bar disappears, so return keyboard focus to the collection itself.
     const main = document.querySelector<HTMLElement>(".library-layout__main");
@@ -2282,6 +2305,7 @@ export function LibraryRoute(): React.JSX.Element {
             () => handleCreateStoryRequest("import"),
             selectStories,
             clearSelection,
+            requestDeleteLibrarySelection,
           ),
           drafts: renderCenter(
             state.kind === "ready"
@@ -2320,6 +2344,7 @@ export function LibraryRoute(): React.JSX.Element {
             () => handleCreateStoryRequest("import"),
             selectStories,
             clearSelection,
+            requestDeleteLibrarySelection,
           ),
           device: (
             <DeviceScreen
@@ -2496,18 +2521,8 @@ export function LibraryRoute(): React.JSX.Element {
                 onDetails={() => setDetailsOpen(true)}
                 onDelete={
                   activeSection === "device"
-                    ? () => {
-                        if (!canDeleteDeviceStory) return;
-                        // One confirmation for the whole selection, or the
-                        // single story's own.
-                        if (multipleDeviceSelection)
-                          handleRequestDeleteDeviceStories(
-                            selectedDeviceStories,
-                          );
-                        else if (selectedDeviceStory)
-                          handleRequestDeleteDeviceStory(selectedDeviceStory);
-                      }
-                    : () => setConfirmDeleteIds([...presentSelectedIds])
+                    ? requestDeleteDeviceSelection
+                    : requestDeleteLibrarySelection
                 }
                 deleteLabel={
                   activeSection === "device"
@@ -2517,16 +2532,11 @@ export function LibraryRoute(): React.JSX.Element {
                     : "Supprimer la sélection"
                 }
                 deleteDisabled={
-                  deviceMutationInFlight ||
-                  deleteState.kind === "deleting" ||
-                  (activeSection === "device" &&
-                    (!canDeleteDeviceStory ||
-                      (multipleDeviceSelection
-                        ? selectedDeviceStories.length === 0
-                        : !selectedDeviceStory)))
+                  deleteSelectionBusy ||
+                  (activeSection === "device" && deviceSelectionUndeletable)
                 }
                 deleteDisabledReason={
-                  deviceMutationInFlight || deleteState.kind === "deleting"
+                  deleteSelectionBusy
                     ? "Opération en cours…"
                     : "Suppression indisponible pour le profil de cet appareil."
                 }
@@ -3548,6 +3558,7 @@ function renderCenter(
   onImportRequest: () => void,
   onSelectStories: (ids: readonly string[], mode: "replace" | "add") => void,
   onClearSelection: () => void,
+  onDeleteSelection: () => void,
 ): React.JSX.Element {
   switch (state.kind) {
     case "error": {
@@ -3581,6 +3592,7 @@ function renderCenter(
           onSelectStory={onSelectStory}
           onSelectStories={onSelectStories}
           onClearSelection={onClearSelection}
+          // No Delete key while the stories are read: none is shown.
           onOpenStory={onOpenStory}
           onStoryContextMenu={onStoryContextMenu}
           onCreateStoryRequest={onCreateStoryRequest}
@@ -3610,6 +3622,7 @@ function renderCenter(
           onSelectStory={onSelectStory}
           onSelectStories={onSelectStories}
           onClearSelection={onClearSelection}
+          onDeleteSelection={onDeleteSelection}
           onOpenStory={onOpenStory}
           onStoryContextMenu={onStoryContextMenu}
           onCreateStoryRequest={onCreateStoryRequest}
