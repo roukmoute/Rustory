@@ -134,8 +134,8 @@ impl TransferFailureCause {
     pub const fn copy(self) -> (&'static str, &'static str) {
         match self {
             Self::WriteNotAuthorized => (
-                "Envoi impossible : ce modèle de Lunii n'accepte pas encore l'envoi d'histoires.",
-                "Branche une Lunii compatible puis relance l'envoi.",
+                "Cet appareil ne prend pas en charge cet envoi.",
+                "Branche un appareil compatible puis relance l'envoi.",
             ),
             Self::NotPrepared => (
                 "Envoi impossible : l'histoire n'est pas encore prête.",
@@ -143,15 +143,15 @@ impl TransferFailureCause {
             ),
             Self::NotTransferable => (
                 "Envoi impossible : cette histoire n'a pas de version compatible avec l'appareil.",
-                "Importe une histoire depuis une Lunii pour pouvoir l'y renvoyer.",
+                "Branche l’appareil d’origine, puis réessaie avec une copie provenant de cet appareil.",
             ),
             Self::DeviceChanged => (
                 "Envoi interrompu : l'appareil connecté a changé.",
-                "Rebranche la Lunii souhaitée puis relance l'envoi.",
+                "Rebranche l'appareil souhaité puis relance l'envoi.",
             ),
             Self::WriteRejected => (
-                "Envoi interrompu : la Lunii a refusé l'enregistrement de l'histoire.",
-                "Vérifie l'espace disponible sur la Lunii puis relance l'envoi.",
+                "L'appareil n'a pas pu enregistrer l'histoire.",
+                "Vérifie l'espace disponible sur l'appareil puis relance l'envoi.",
             ),
             // The honest wording for a PROTECTIVE refusal: Rustory declines to
             // touch an on-device state it cannot vouch for — never "the device
@@ -286,12 +286,12 @@ impl VerifyVerdict {
         match self {
             Self::Verified => None,
             Self::Partial => Some((
-                "Envoi dans un état partiel : certains éléments n'ont pas pu être confirmés sur la Lunii.",
+                "Certains éléments n'ont pas pu être confirmés sur l'appareil.",
                 "Relance l'envoi pour rétablir un état sûr.",
             )),
             Self::Failed => Some((
                 "La vérification de l'envoi n'a pas pu être confirmée.",
-                "Rebranche la Lunii puis relance l'envoi pour vérifier le résultat.",
+                "Rebranche l'appareil puis relance l'envoi pour vérifier le résultat.",
             )),
         }
     }
@@ -404,9 +404,8 @@ pub struct VerifiedSummary {
 /// preflight profile's family (never a cached value) and `write_outcome` the
 /// fact the writer constated. The `changed` line bifurcates: the Lunii wording
 /// is the frozen historical literal for [`WriteOutcome::CreatedNew`] and the
-/// FR23 update/already-up-to-date sentences otherwise; the generic "l'appareil"
-/// variants are declared-without-a-live-emitter until a non-Lunii write exists
-/// (the `formatSendCtaLabel` pattern). The panel renders both strings verbatim.
+/// FR23 update/already-up-to-date sentences otherwise. FLAM restorations use
+/// the generic "l'appareil" variants. The panel renders both strings verbatim.
 pub fn compose_verified_summary(
     story_title: &str,
     unchanged_count: u32,

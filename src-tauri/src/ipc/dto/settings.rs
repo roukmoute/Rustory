@@ -128,7 +128,7 @@ pub fn device_capability_label(
         SupportedOperation::ImportStory => "Copie dans la bibliothèque locale",
         SupportedOperation::WriteStory => match family {
             DeviceFamily::Lunii => "Transfert vers la Lunii",
-            DeviceFamily::Flam => "Transfert vers l'appareil",
+            DeviceFamily::Flam => "Restauration sur le FLAM d’origine",
         },
         SupportedOperation::DeleteStory => "Suppression sur l'appareil",
         SupportedOperation::SendArchive => "Envoi d'un pack (.zip)",

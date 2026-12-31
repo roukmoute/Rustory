@@ -35,7 +35,7 @@
 //! else), but the tables do not forbid it: the membership is their union.
 //!
 //! Read-only by contract: nothing is written, and the send capability stays
-//! governed by the `WriteStory` gate (always `false` in MVP). Stays
+//! governed by the `WriteStory` gate and the live transfer checks. Stays
 //! Tauri-free: tests inject a [`MockDeviceScanner`] + [`MockDeviceLibraryReader`]
 //! and a temp DB.
 
@@ -44,7 +44,7 @@ use std::time::Duration;
 
 use rusqlite::OptionalExtension;
 
-use crate::domain::device::UnsupportedReason;
+use crate::domain::device::{DeviceFamily, UnsupportedReason};
 use crate::domain::shared::AppError;
 use crate::infrastructure::db::DbHandle;
 use crate::infrastructure::device::{DeviceLibraryReader, DeviceScanner};
@@ -75,8 +75,8 @@ pub enum TransferPreviewOutcome {
         /// How many OTHER device stories a send would leave untouched: the
         /// inventory minus every entry that is the selected story's own.
         unchanged_count: u32,
-        /// Whether a transfer is allowed (the `WriteStory` capability).
-        /// Always `false` in MVP Phase 1 — the preview is read-only.
+        /// An absent FLAM backup from this exact device can be restored.
+        /// The Lunii send pipeline uses the capabilities on the story card.
         transferable: bool,
     },
 }
@@ -123,6 +123,7 @@ pub fn read_transfer_preview(
         }
         DeviceLibraryOutcome::Readable {
             device_identifier,
+            family,
             library,
             ..
         } => {
@@ -130,9 +131,20 @@ pub fn read_transfer_preview(
             // (taken here, never held across the scan/read), keyed by the
             // story id. Fail-closed: a local-store read failure surfaces a
             // recoverable error rather than a misleading "nouvelle" verdict.
-            let facts = {
+            let (facts, same_flam) = {
                 let db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                resolve_transfer_local_facts(&db, story_id)?
+                let facts = resolve_transfer_local_facts(&db, story_id)?;
+                let same_flam = family == DeviceFamily::Flam
+                    && db
+                        .conn()
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM story_imports WHERE story_id = ?1 \
+                     AND source_family = 'flam' AND source_device_identifier = ?2)",
+                            rusqlite::params![story_id, device_identifier],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .map_err(|_| local_read_error("select_backup_origin"))?;
+                (facts, same_flam)
             };
 
             // Membership: the inventory entries that are the story's OWN pack
@@ -159,12 +171,7 @@ pub fn read_transfer_preview(
                 story_title: facts.title,
                 on_device,
                 unchanged_count,
-                // Read-only preview: this 3.1 flag stays `false` for every
-                // cohort. The actual send is gated by the `WriteStory`
-                // capability + the prepared-artifact check in the transfer
-                // flow, never by this preview flag. A `Readable` outcome only
-                // ever arises for a supported profile.
-                transferable: false,
+                transferable: same_flam && !on_device,
             })
         }
     }
@@ -689,6 +696,40 @@ mod tests {
             }
             other => panic!("expected Ready, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_a_missing_copy_from_the_same_flam_is_restorable() {
+        let db = fresh_db();
+        insert_story(&db, "story", "Histoire");
+        insert_import(&db, "story", UUID_A);
+        let id = compute_device_identifier(b"MOCK_MDF", Some("FLAM_SERIAL"));
+        let scanner = MockDeviceScanner::new();
+        let reader = MockDeviceLibraryReader::new();
+        let check = |source: &str, present: bool| {
+            db.lock().unwrap().conn().execute(
+                "UPDATE story_imports SET source_device_identifier = ?1, source_family = 'flam'",
+                rusqlite::params![source],
+            ).unwrap();
+            scanner.enqueue_supported_flam();
+            reader.enqueue(Ok(if present {
+                three_pack_inventory()
+            } else {
+                DeviceLibrary::default()
+            }));
+            let preview =
+                read_transfer_preview(&db, &scanner, &reader, "story", &id, budget()).unwrap();
+            matches!(
+                preview,
+                TransferPreviewOutcome::Ready {
+                    transferable: true,
+                    ..
+                }
+            )
+        };
+        assert!(!check("0123456789abcdef0123456789abcdef", false));
+        assert!(!check(&id, true));
+        assert!(check(&id, false));
     }
 
     #[test]

@@ -34,7 +34,7 @@ use rusqlite::OptionalExtension;
 use crate::application::device::{
     check_operation_allowed, resolve_connected_lunii, ConnectedLuniiOutcome,
 };
-use crate::domain::device::SupportedOperation;
+use crate::domain::device::{DeviceProfile, SupportedOperation};
 use crate::domain::shared::AppError;
 use crate::domain::story::{validate_canonical, CanonicalBlocker, CanonicalStoryFacts};
 use crate::domain::transfer::{
@@ -403,7 +403,7 @@ fn run_preflight(
         return Ok(Preflight::NotConfirmed(cause));
     }
 
-    let facts = read_prepare_facts(db, story_id)?;
+    let facts = read_prepare_facts(db, story_id, &profile)?;
     let blockers = validate_canonical(&facts.facts);
 
     // FAMILY-AWARE fail-closed: an imported pack is a device-format pack
@@ -412,13 +412,8 @@ fn run_preflight(
     // target — it assembles like a native story (canonical structure
     // only), so it can never be marked transferable and the write plan
     // keeps refusing it (`NotTransferable`).
-    let target_family_pack = facts
-        .pack_checksum
-        .filter(|_| facts.pack_source_family.as_deref() == Some(profile.family.diagnostic_tag()));
-    let (source, expected_aggregate) = match target_family_pack {
-        // An imported raw pack OF THE TARGET FAMILY: re-checksum the
-        // promoted files, baseline is the pack checksum the import recorded.
-        Some(pack_checksum) => (AssemblySource::ImportedPack, pack_checksum),
+    let (source, expected_aggregate) = match facts.import {
+        Some(pack) => (pack.source, pack.checksum),
         // A native minimal story, or an imported pack of another family:
         // the canonical structure is the artifact, the baseline is its
         // `content_checksum`.
@@ -455,15 +450,14 @@ fn details_source(err: &AppError) -> Option<&str> {
 /// a device copy. Read under a scoped lock taken here, never held across I/O.
 struct PrepareFacts {
     facts: CanonicalStoryFacts,
-    pack_checksum: Option<String>,
-    /// Device family the imported pack bytes came from (`story_imports.
-    /// source_family`), `None` for a native story. The preflight only
-    /// treats the pack as a device-format artifact when it matches the
-    /// TARGET family (fail-closed).
-    pack_source_family: Option<String>,
+    import: Option<super::ImportedPack>,
 }
 
-fn read_prepare_facts(db: &Mutex<DbHandle>, story_id: &str) -> Result<PrepareFacts, AppError> {
+fn read_prepare_facts(
+    db: &Mutex<DbHandle>,
+    story_id: &str,
+    profile: &DeviceProfile,
+) -> Result<PrepareFacts, AppError> {
     let db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let row: Option<(String, u32, String, String)> = db
         .conn()
@@ -479,19 +473,8 @@ fn read_prepare_facts(db: &Mutex<DbHandle>, story_id: &str) -> Result<PrepareFac
         return Err(story_missing_error());
     };
 
-    let import_row: Option<(String, String)> = db
-        .conn()
-        .query_row(
-            "SELECT pack_checksum, source_family FROM story_imports WHERE story_id = ?1",
-            rusqlite::params![story_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
+    let import = super::import_for_target(&db, story_id, profile)
         .map_err(|_| local_read_error("select_import_provenance"))?;
-    let (pack_checksum, pack_source_family) = match import_row {
-        Some((checksum, family)) => (Some(checksum), Some(family)),
-        None => (None, None),
-    };
 
     Ok(PrepareFacts {
         facts: CanonicalStoryFacts {
@@ -500,8 +483,7 @@ fn read_prepare_facts(db: &Mutex<DbHandle>, story_id: &str) -> Result<PrepareFac
             structure_json,
             content_checksum,
         },
-        pack_checksum,
-        pack_source_family,
+        import,
     })
 }
 

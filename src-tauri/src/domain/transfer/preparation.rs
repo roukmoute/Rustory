@@ -163,7 +163,7 @@ impl PreparationFailureCause {
             ),
             Self::DeviceChanged => (
                 "Préparation interrompue : l'appareil connecté a changé.",
-                "Rebranche la Lunii souhaitée puis relance la préparation.",
+                "Rebranche l'appareil souhaité puis relance la préparation.",
             ),
             Self::Interrupted => (
                 "Préparation interrompue avant la fin.",

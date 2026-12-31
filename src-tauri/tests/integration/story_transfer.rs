@@ -1114,10 +1114,7 @@ fn a_relaunch_after_a_swap_interrupted_mid_replacement_converges_to_verified() {
 }
 
 #[test]
-fn flam_gen1_write_stays_refused_end_to_end() {
-    // FR23 re-affirmed lock: the update flow exists family-generically but
-    // NEVER weakens the FLAM write gate — a send toward a recognized FLAM ends
-    // `WriteNotAuthorized` before any device I/O.
+fn flam_never_receives_a_lunii_import() {
     let db_tmp = tempfile::tempdir().expect("db dir");
     let app_data = tempfile::tempdir().expect("app data");
     let db = Mutex::new(open_db(&db_tmp));
@@ -1142,10 +1139,10 @@ fn flam_gen1_write_stays_refused_end_to_end() {
     assert_eq!(
         outcome,
         TransferOutcome::Retryable {
-            cause: TransferFailureCause::WriteNotAuthorized,
+            cause: TransferFailureCause::NotTransferable,
             completeness: TransferCompleteness::Failed,
         },
-        "the FLAM write lock holds through the update flow"
+        "opening the FLAM restore gate must not make a Lunii pack eligible"
     );
     // Not a single Rustory artifact appeared on the FLAM volume.
     assert!(!flam_root.join(".content").exists());
@@ -1156,6 +1153,328 @@ fn flam_gen1_write_stays_refused_end_to_end() {
         .filter(|n| n.starts_with(".rustory-"))
         .collect();
     assert!(residues.is_empty(), "zero write on FLAM: {residues:?}");
+}
+
+mod flam_restore {
+    use super::*;
+    use crate::flam_support::temp_flam_mount_with_entries;
+    use rustory_lib::application::device::delete::{delete_device_story, DeleteDeviceStoryRequest};
+    use rustory_lib::application::transfer::{read_preparation_state, PreparationStateView};
+    use rustory_lib::infrastructure::device::SystemDevicePackDeleter;
+    use std::fs;
+
+    const STORY: &str = "11111111-2222-3333-4444-555555555555";
+    // Same short suffix as STORY. A FLAM uses the full UUID.
+    const OTHER: &str = "aaaaaaaa-bbbb-cccc-dddd-555555555555";
+
+    struct Backup {
+        app: TempDir,
+        mount: TempDir,
+        db: Mutex<DbHandle>,
+        scanner: SystemDeviceScanner,
+        device_id: String,
+        story_id: String,
+    }
+
+    impl Backup {
+        fn new() -> Self {
+            let app = tempfile::tempdir().unwrap();
+            let db = Mutex::new(open_db(&app));
+            let (mount, root, device_id) =
+                temp_flam_mount_with_entries(&[(STORY, false, true), (OTHER, false, true)]);
+            let story = root.join("str").join(STORY);
+            fs::create_dir_all(story.join("img/script")).unwrap();
+            fs::write(story.join("img/script/écran.lif"), [0xff, 0x00, 0x37]).unwrap();
+            let scanner = SystemDeviceScanner::with_explicit_mount_roots(vec![root]);
+            let imported = import_device_story(
+                &db,
+                &scanner,
+                &SystemDeviceLibraryReader,
+                &SystemDevicePackReader,
+                app.path(),
+                &ImportDeviceStoryRequest {
+                    device_identifier: device_id.clone(),
+                    pack_uuid: STORY.into(),
+                },
+                budget(),
+            )
+            .unwrap();
+            assert!(imported.story.transferable);
+            let removed = delete_device_story(
+                &scanner,
+                &SystemDevicePackDeleter,
+                &DeleteDeviceStoryRequest {
+                    device_identifier: device_id.clone(),
+                    pack_uuid: STORY.into(),
+                },
+                budget(),
+            )
+            .unwrap();
+            assert!(removed.was_present);
+            assert!(!story.exists());
+            Self {
+                app,
+                mount,
+                db,
+                scanner,
+                device_id,
+                story_id: imported.story.id,
+            }
+        }
+
+        fn restore(&self) -> TransferOutcome {
+            self.restore_with(&CapturingEmitter::default())
+        }
+
+        fn restore_with(&self, emitter: &dyn PreparationEventEmitter) -> TransferOutcome {
+            transfer_story(
+                &self.db,
+                &self.scanner,
+                &SystemDeviceLibraryReader,
+                &SystemTransferArtifactSource,
+                &SystemDevicePackWriter,
+                self.app.path(),
+                &self.story_id,
+                &self.device_id,
+                budget(),
+                budget(),
+                emitter,
+            )
+        }
+
+        fn preparation(&self) -> PreparationStateView {
+            read_preparation_state(
+                &self.db,
+                &self.scanner,
+                &SystemDeviceLibraryReader,
+                &SystemTransferArtifactSource,
+                self.app.path(),
+                &self.story_id,
+                budget(),
+                budget(),
+            )
+            .unwrap()
+        }
+
+        fn state(&self) -> TransferStateView {
+            read_transfer_state(
+                &self.db,
+                &self.scanner,
+                &SystemDeviceLibraryReader,
+                &SystemTransferArtifactSource,
+                self.app.path(),
+                &self.story_id,
+                &self.device_id,
+                budget(),
+                budget(),
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn import_delete_restore_verify_and_repeat_on_the_original_device() {
+        let b = Backup::new();
+        let root = b.mount.path();
+        let target = root.join("str").join(STORY);
+        assert!(matches!(b.preparation(), PreparationStateView::Prepared {
+            transferable: true, target_cohort, ..
+        } if target_cohort == "flam_gen1"));
+        assert_eq!(b.state(), TransferStateView::Idle);
+        for expected in [WriteOutcome::CreatedNew, WriteOutcome::ReusedIdentical] {
+            let outcome = b.restore();
+            let TransferOutcome::Verified {
+                write_outcome,
+                summary,
+                ..
+            } = outcome
+            else {
+                panic!("unexpected restore outcome: {outcome:?}");
+            };
+            assert_eq!(write_outcome, expected);
+            assert!(!summary.changed.contains("Lunii"));
+            assert!(matches!(b.state(), TransferStateView::Verified { .. }));
+            assert_eq!(
+                fs::read_to_string(root.join("etc/library/list")).unwrap(),
+                format!("{OTHER}\n{STORY}\n")
+            );
+            assert!(!root.join(".pi").exists());
+            assert!(!root.join(".content").exists());
+            assert_eq!(
+                fs::read(root.join("str").join(OTHER).join("00000001")).unwrap(),
+                vec![0x11; 256]
+            );
+            let original = b.app.path().join("imports").join(&b.story_id);
+            for name in [
+                "00000001",
+                "index.bin",
+                "data/chunk",
+                "img/script/écran.lif",
+            ] {
+                assert_eq!(
+                    fs::read(target.join(name)).unwrap(),
+                    fs::read(original.join(name)).unwrap()
+                );
+            }
+        }
+
+        // A crash after promotion but before index publication is recoverable.
+        fs::write(root.join("etc/library/list"), format!("{OTHER}\n")).unwrap();
+        assert!(matches!(
+            b.restore(),
+            TransferOutcome::Verified {
+                write_outcome: WriteOutcome::ReusedIdentical,
+                ..
+            }
+        ));
+        // The same names and sizes, but even a single differing byte blocks
+        // verification and refuses any overwrite of the existing folder.
+        fs::write(target.join("img/script/écran.lif"), [0xff, 0x00, 0x38]).unwrap();
+        assert_eq!(b.state(), TransferStateView::Idle);
+        assert_eq!(
+            b.restore(),
+            TransferOutcome::Retryable {
+                cause: TransferFailureCause::DevicePackUnprovable,
+                completeness: TransferCompleteness::Failed,
+            }
+        );
+        assert_eq!(
+            fs::read(target.join("img/script/écran.lif")).unwrap(),
+            [0xff, 0x00, 0x38]
+        );
+    }
+
+    #[test]
+    fn a_different_flam_at_the_same_mount_cannot_receive_the_backup() {
+        let mut b = Backup::new();
+        let root = b.mount.path();
+        fs::write(root.join(".mdf"), b"SECOND_DEVICE").unwrap();
+        b.device_id = compute_device_identifier(b"SECOND_DEVICE", None);
+        assert!(matches!(
+            b.preparation(),
+            PreparationStateView::Prepared {
+                transferable: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            b.restore(),
+            TransferOutcome::Retryable {
+                cause: TransferFailureCause::NotTransferable,
+                completeness: TransferCompleteness::Failed,
+            }
+        );
+        assert_eq!(b.state(), TransferStateView::Idle);
+        assert!(!root.join("str").join(STORY).exists());
+        assert_eq!(
+            fs::read_to_string(root.join("etc/library/list")).unwrap(),
+            format!("{OTHER}\n")
+        );
+    }
+
+    #[test]
+    fn refuses_hidden_collisions_and_a_damaged_local_copy() {
+        let b = Backup::new();
+        let root = b.mount.path();
+        let hidden = root.join("etc/library/list.hidden");
+        fs::write(&hidden, format!("{STORY}\n")).unwrap();
+        assert!(matches!(
+            b.restore(),
+            TransferOutcome::Retryable {
+                cause: TransferFailureCause::DevicePackUnprovable,
+                ..
+            }
+        ));
+        fs::write(&hidden, b"").unwrap();
+        fs::write(
+            b.app
+                .path()
+                .join("imports")
+                .join(&b.story_id)
+                .join("index.bin"),
+            b"broken",
+        )
+        .unwrap();
+        assert!(matches!(
+            b.restore(),
+            TransferOutcome::Retryable {
+                cause: TransferFailureCause::NotPrepared,
+                ..
+            }
+        ));
+        assert!(!root.join("str").join(STORY).exists());
+        assert_eq!(
+            fs::read_to_string(root.join("etc/library/list")).unwrap(),
+            format!("{OTHER}\n")
+        );
+    }
+
+    struct SwapAfterCopy<'a>(&'a Path);
+
+    impl PreparationEventEmitter for SwapAfterCopy<'_> {
+        fn progress(&self, phase: PreparationPhase, fraction: Option<f32>, _: u64) {
+            if phase == PreparationPhase::Transfer && fraction == Some(0.99) {
+                fs::write(self.0.join(".mdf"), b"REPLACEMENT_DEVICE").unwrap();
+            }
+        }
+
+        fn completed(&self, _: u64) {
+            panic!("a different FLAM cannot accept this restore")
+        }
+
+        fn failed(&self, message: &str, action: &str, _: u64) {
+            assert!(!message.contains("Lunii") && !action.contains("Lunii"));
+        }
+    }
+
+    #[test]
+    fn refuses_a_device_swap_during_staging_before_publication() {
+        let b = Backup::new();
+        let root = b.mount.path();
+        assert_eq!(
+            b.restore_with(&SwapAfterCopy(root)),
+            TransferOutcome::Retryable {
+                cause: TransferFailureCause::DeviceChanged,
+                completeness: TransferCompleteness::Failed,
+            }
+        );
+        assert!(!root.join("str").join(STORY).exists());
+        assert_eq!(
+            fs::read_to_string(root.join("etc/library/list")).unwrap(),
+            format!("{OTHER}\n")
+        );
+        assert!(fs::read_dir(root).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".rustory-")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_linked_visible_and_hidden_targets_without_touching_their_contents() {
+        let b = Backup::new();
+        let root = b.mount.path();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep"), b"original").unwrap();
+        for path in [root.join("str").join(STORY), root.join("str.hidden")] {
+            std::os::unix::fs::symlink(outside.path(), &path).unwrap();
+            assert!(matches!(
+                b.restore(),
+                TransferOutcome::Retryable {
+                    cause: TransferFailureCause::DevicePackUnprovable,
+                    ..
+                }
+            ));
+            assert_eq!(
+                fs::read_to_string(root.join("etc/library/list")).unwrap(),
+                format!("{OTHER}\n")
+            );
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+            assert_eq!(fs::read(outside.path().join("keep")).unwrap(), b"original");
+            fs::remove_file(path).unwrap();
+        }
+    }
 }
 
 /// A writer that promotes content with bytes that DIVERGE from the prepared pack

@@ -267,7 +267,7 @@ pub(crate) fn usb_copy_budget(family: DeviceFamily, limit: Duration) -> Duration
 }
 
 /// The identifier of the device mounted at `mount_path`, now that its pack
-/// index was written. A device's identifier follows that index — a pack
+/// index was written. A Lunii identifier follows that index — a pack
 /// added, removed or MOVED changes it — so a write hands back the identifier
 /// the device answers to afterwards, and the next operation names the same
 /// device without a detection in between.
@@ -330,19 +330,27 @@ pub fn check_operation_allowed(
     if profile.supported_operations.allows(operation) {
         return Ok(());
     }
-    Err(AppError::device_unsupported(
-        "Opération non autorisée pour ce profil d'appareil.",
-        "Consulte le profil de support pour comprendre ce qui est permis.",
+    let (message, action) = match (profile.family, operation) {
+        (DeviceFamily::Flam, SupportedOperation::SendArchive) => (
+            "Le FLAM ne peut pas recevoir d’archive STUdio (.zip) depuis Rustory.",
+            "Dans Ma bibliothèque, sélectionne une histoire copiée depuis ce FLAM pour la restaurer.",
+        ),
+        _ => (
+            "Opération non autorisée pour ce profil d'appareil.",
+            "Consulte le profil de support pour comprendre ce qui est permis.",
+        ),
+    };
+    Err(
+        AppError::device_unsupported(message, action).with_details(serde_json::json!({
+            "source": "capability_gate",
+            "operation": operation.diagnostic_tag(),
+            "family": match profile.family {
+                DeviceFamily::Lunii => "lunii",
+                DeviceFamily::Flam => "flam",
+            },
+            "firmware_cohort": profile.firmware_cohort.diagnostic_tag(),
+        })),
     )
-    .with_details(serde_json::json!({
-        "source": "capability_gate",
-        "operation": operation.diagnostic_tag(),
-        "family": match profile.family {
-            DeviceFamily::Lunii => "lunii",
-            DeviceFamily::Flam => "flam",
-        },
-        "firmware_cohort": profile.firmware_cohort.diagnostic_tag(),
-    })))
 }
 
 #[cfg(test)]
@@ -418,12 +426,10 @@ mod tests {
                 // No version byte is ever invented for `.mdf`.
                 assert_eq!(p.metadata_format_version, None);
                 assert_eq!(p.device_identifier.len(), 32);
-                // The FLAM Gen1 matrix line: read-side capabilities are
-                // activated, the write lock is never weakened.
-                assert!(p.supported_operations.read_library);
-                assert!(p.supported_operations.inspect_story);
-                assert!(p.supported_operations.import_story);
-                assert!(!p.supported_operations.write_story);
+                let ops = p.supported_operations;
+                assert!(ops.read_library && ops.inspect_story && ops.import_story);
+                assert!(ops.write_story && ops.delete_story && ops.reorder_stories);
+                assert!(!ops.send_archive);
             }
             other => panic!("expected Supported, got {other:?}"),
         }
@@ -722,12 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn check_operation_allowed_authorizes_write_story_for_v1_v2_and_blocks_v3_and_flam() {
-        // Epic 3 wires the write gate. Every matrix line is covered so a
-        // silent regression on any cohort fails here (capability-gate
-        // discipline): V1/V2 are writable, V3 stays fail-closed — and the
-        // lock EXTENDS to flam_gen1 (never weakened): write is blocked
-        // everywhere the matrix says ❌.
+    fn check_operation_allowed_authorizes_write_story_for_v1_v2_and_blocks_v3() {
         for (cohort, version) in [
             (LuniiFirmwareCohort::OrigineV1, 3u8),
             (LuniiFirmwareCohort::MidGenV2, 6),
@@ -744,24 +745,8 @@ mod tests {
         assert_eq!(v["code"], "DEVICE_UNSUPPORTED");
         assert_eq!(v["details"]["source"], "capability_gate");
         assert_eq!(v["details"]["operation"], "write_story");
-
-        let flam = build_flam_profile();
-        let err = check_operation_allowed(&flam, SupportedOperation::WriteStory)
-            .expect_err("FLAM Gen1 write must stay blocked");
-        let v = serde_json::to_value(&err).expect("ser");
-        assert_eq!(v["code"], "DEVICE_UNSUPPORTED");
-        assert_eq!(v["details"]["source"], "capability_gate");
-        assert_eq!(v["details"]["operation"], "write_story");
-        assert_eq!(v["details"]["family"], "flam");
-        assert_eq!(v["details"]["firmware_cohort"], "flam_gen1");
     }
 
-    /// One matrix line = one test ×4: FLAM Gen1 now AUTHORIZES its three
-    /// read-side operations through the same gate the call sites consult
-    /// (the matrix line ✅✅✅❌ inherits everywhere by construction),
-    /// while the WRITE lock is never weakened — refused with actionable
-    /// details (`family`/`firmware_cohort` tags, non-empty copy), so the
-    /// transfer/prepare sites keep refusing a FLAM write.
     #[test]
     fn check_operation_allowed_matches_the_flam_gen1_matrix_line() {
         let flam = build_flam_profile();
@@ -769,22 +754,25 @@ mod tests {
             SupportedOperation::ReadLibrary,
             SupportedOperation::InspectStory,
             SupportedOperation::ImportStory,
+            SupportedOperation::WriteStory,
+            SupportedOperation::DeleteStory,
+            SupportedOperation::ReorderStories,
         ] {
             check_operation_allowed(&flam, op)
                 .unwrap_or_else(|e| panic!("{op:?} must be allowed for FLAM Gen1: {e:?}"));
         }
 
-        let err = match check_operation_allowed(&flam, SupportedOperation::WriteStory) {
+        let err = match check_operation_allowed(&flam, SupportedOperation::SendArchive) {
             Err(e) => e,
-            Ok(()) => panic!("WriteStory must stay blocked for FLAM Gen1"),
+            Ok(()) => panic!("SendArchive must stay blocked for FLAM Gen1"),
         };
         let v = serde_json::to_value(&err).expect("ser");
         assert_eq!(v["code"], "DEVICE_UNSUPPORTED");
         assert_eq!(v["details"]["source"], "capability_gate");
-        assert_eq!(v["details"]["operation"], "write_story");
+        assert_eq!(v["details"]["operation"], "send_archive");
         assert_eq!(v["details"]["family"], "flam");
         assert_eq!(v["details"]["firmware_cohort"], "flam_gen1");
-        assert!(!err.message.is_empty(), "refusal needs a cause");
+        assert!(err.message.contains("STUdio"));
         assert!(
             !err.user_action.as_deref().unwrap_or("").is_empty(),
             "refusal needs a next gesture"

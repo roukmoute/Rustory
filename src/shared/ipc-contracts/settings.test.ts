@@ -131,9 +131,8 @@ function officialProfile() {
           },
           {
             operation: "writeStory",
-            label: "Transfert vers l'appareil",
-            available: false,
-            reason: "Écriture non prouvée sur matériel réel",
+            label: "Restauration sur le FLAM d’origine",
+            available: true,
           },
         ],
       },
@@ -475,8 +474,9 @@ describe("isDeviceSupportLine", () => {
     const flam = flamLine();
     flam.capabilities[3] = {
       operation: "writeStory",
-      label: "Transfert vers l'appareil",
-      available: true,
+      label: "Restauration sur le FLAM d’origine",
+      available: false,
+      reason: "Indisponible",
     };
     expect(isDeviceSupportLine(flam)).toBe(false);
   });

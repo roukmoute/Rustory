@@ -53,14 +53,14 @@ pub enum TransferPreviewDto {
     Ready {
         device_identifier: String,
         story: TransferPreviewStoryDto,
-        /// The selected story's pack already lives on the device — a send
-        /// would replace it. `false` ⇒ a send would add it.
+        /// The selected story's pack is already on the device. A FLAM
+        /// restore is only offered for an absent pack.
         on_device: bool,
         /// How many other device stories a send would leave untouched (the
         /// story's own pack is never one of them).
         unchanged_count: u32,
-        /// Whether a transfer is allowed (the `WriteStory` capability). Always
-        /// `false` in MVP Phase 1 — the preview is read-only.
+        /// On FLAM, the selected backup came from this device and is absent.
+        /// Lunii still uses the card and the device capability matrix.
         transferable: bool,
     },
 }

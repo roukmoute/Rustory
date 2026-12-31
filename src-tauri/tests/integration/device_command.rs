@@ -160,13 +160,7 @@ mod flam_fixture {
     }
 }
 
-/// Signature path: a conforming fake FLAM mount, through the REAL
-/// scanner + classifier, resolves to the supported wire —
-/// `family:"flam"`, `firmwareCohort:"flamGen1"`, the read capabilities
-/// (`readLibrary`/`inspectStory`/`importStory`) `true`, `writeStory`
-/// `false`, and the `metadataFormatVersion` key ABSENT. The capability
-/// gate authorizes the three read operations and keeps refusing the
-/// write with actionable details (the lock is never weakened).
+/// Check the capabilities through a real scan of a temporary FLAM volume.
 #[test]
 fn fake_flam_mount_resolves_to_recognized_supported_wire_and_fully_gated_profile() {
     let (_g, root) = flam_fixture::temp_flam_mount();
@@ -178,25 +172,24 @@ fn fake_flam_mount_resolves_to_recognized_supported_wire_and_fully_gated_profile
         other => panic!("expected Supported, got {other:?}"),
     };
 
-    // Gate inheritance by construction: the matrix line ✅✅✅❌ flows
-    // through the same gate the call sites consult — the three read
-    // operations pass, the write keeps refusing with the family/cohort
-    // tags in the details.
     for op in [
         SupportedOperation::ReadLibrary,
         SupportedOperation::InspectStory,
         SupportedOperation::ImportStory,
+        SupportedOperation::WriteStory,
+        SupportedOperation::DeleteStory,
+        SupportedOperation::ReorderStories,
     ] {
         check_operation_allowed(&profile, op)
             .unwrap_or_else(|e| panic!("{op:?} must be allowed for FLAM Gen1: {e:?}"));
     }
-    let err = match check_operation_allowed(&profile, SupportedOperation::WriteStory) {
+    let err = match check_operation_allowed(&profile, SupportedOperation::SendArchive) {
         Err(e) => e,
-        Ok(()) => panic!("WriteStory must stay refused for FLAM Gen1"),
+        Ok(()) => panic!("SendArchive must stay refused for FLAM Gen1"),
     };
     let v = serde_json::to_value(&err).expect("ser");
     assert_eq!(v["details"]["source"], "capability_gate");
-    assert_eq!(v["details"]["operation"], "write_story");
+    assert_eq!(v["details"]["operation"], "send_archive");
     assert_eq!(v["details"]["family"], "flam");
     assert_eq!(v["details"]["firmware_cohort"], "flam_gen1");
 
@@ -208,7 +201,7 @@ fn fake_flam_mount_resolves_to_recognized_supported_wire_and_fully_gated_profile
     assert_eq!(v["supportedOperations"]["readLibrary"], true);
     assert_eq!(v["supportedOperations"]["inspectStory"], true);
     assert_eq!(v["supportedOperations"]["importStory"], true);
-    assert_eq!(v["supportedOperations"]["writeStory"], false);
+    assert_eq!(v["supportedOperations"]["writeStory"], true);
     assert!(
         v.as_object()
             .expect("object")

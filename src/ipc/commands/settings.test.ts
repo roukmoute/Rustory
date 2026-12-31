@@ -90,9 +90,8 @@ function officialProfile() {
           ...readCaps,
           cap(
             "writeStory",
-            "Transfert vers l'appareil",
-            false,
-            "Écriture non prouvée sur matériel réel",
+            "Restauration sur le FLAM d’origine",
+            true,
           ),
         ],
       },
@@ -173,9 +172,7 @@ describe("readSupportProfile", () => {
     expect(invoke).toHaveBeenCalledWith("read_support_profile");
     expect(profile.devices).toHaveLength(4);
     expect(profile.devices[3].cohortLabel).toBe("Gen1");
-    expect(profile.devices[3].capabilities[3].reason).toBe(
-      "Écriture non prouvée sur matériel réel",
-    );
+    expect(profile.devices[3].capabilities[3].available).toBe(true);
     expect(profile.localArtifacts).toHaveLength(3);
     expect(profile.localArtifacts[2]).toEqual({
       kind: "structuredArchive",

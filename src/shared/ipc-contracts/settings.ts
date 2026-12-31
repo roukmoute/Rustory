@@ -176,7 +176,7 @@ const OPERATION_LABELS: Readonly<
  *  every line — the neutralize-vs-bifurcate rule). */
 const WRITE_LABELS: Readonly<Record<SupportedDeviceFamily, string>> = {
   lunii: "Transfert vers la Lunii",
-  flam: "Transfert vers l'appareil",
+  flam: "Restauration sur le FLAM d’origine",
 };
 
 /** The frozen (cohort, operation) → support couples of the OFFICIAL
@@ -210,7 +210,7 @@ const DEVICE_SUPPORT_COUPLES: Readonly<
     readLibrary: null,
     inspectStory: null,
     importStory: null,
-    writeStory: "Écriture non prouvée sur matériel réel",
+    writeStory: null,
   },
 };
 

@@ -30,7 +30,8 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::domain::device::{
-    validate_pack_inventory, PackEntry, PackEntryKind, PackValidationIssue, LUNII_CONTENT_DIR,
+    is_canonical_pack_uuid, pack::validate_opaque_pack_inventory, validate_pack_inventory,
+    DeviceFamily, PackEntry, PackEntryKind, PackValidationIssue, FLAM_STORY_DIR, LUNII_CONTENT_DIR,
     MAX_IMPORT_PACK_FILES, MAX_PACK_ASSET_DEPTH,
 };
 use crate::domain::story::content_checksum;
@@ -61,6 +62,9 @@ pub enum AssemblySource {
     Native { structure_json: String },
     /// An imported raw pack under `{app_data_dir}/imports/<story_id>/`.
     ImportedPack,
+    /// Opaque copy of a story from this particular FLAM. All files,
+    /// including names unknown to Rustory, are part of the proof.
+    FlamBackup,
 }
 
 /// The integrity authority for transfer artifacts. Read-only by contract; MUST
@@ -92,6 +96,17 @@ pub trait TransferArtifactSource: Send + Sync + 'static {
         short_id: &str,
         budget: Duration,
     ) -> Result<String, PreparationFailureCause>;
+
+    /// Re-read the visible FLAM pack using its FULL identifier. Never
+    /// fall back to a Lunii folder or a hidden story.
+    fn reaggregate_flam_pack(
+        &self,
+        _mount_path: &Path,
+        _uuid: &str,
+        _budget: Duration,
+    ) -> Result<String, PreparationFailureCause> {
+        Err(PreparationFailureCause::ArtifactCorrupt)
+    }
 }
 
 /// Production assembler: stdlib filesystem reads + SHA-256.
@@ -107,7 +122,12 @@ impl TransferArtifactSource for SystemTransferArtifactSource {
     ) -> Result<TransferArtifactDescriptor, PreparationFailureCause> {
         match &plan.source {
             AssemblySource::Native { structure_json } => Ok(assemble_native(plan, structure_json)),
-            AssemblySource::ImportedPack => assemble_imported_pack(app_data_dir, plan, budget),
+            AssemblySource::ImportedPack => {
+                assemble_imported_pack(app_data_dir, plan, DeviceFamily::Lunii, budget)
+            }
+            AssemblySource::FlamBackup => {
+                assemble_imported_pack(app_data_dir, plan, DeviceFamily::Flam, budget)
+            }
         }
     }
 
@@ -118,7 +138,23 @@ impl TransferArtifactSource for SystemTransferArtifactSource {
         budget: Duration,
     ) -> Result<String, PreparationFailureCause> {
         let pack_dir = mount_path.join(LUNII_CONTENT_DIR).join(short_id);
-        aggregate_pack_dir(&pack_dir, budget).map(|(aggregate, _)| aggregate)
+        aggregate_pack_dir(&pack_dir, DeviceFamily::Lunii, budget).map(|(aggregate, _)| aggregate)
+    }
+
+    fn reaggregate_flam_pack(
+        &self,
+        mount_path: &Path,
+        uuid: &str,
+        budget: Duration,
+    ) -> Result<String, PreparationFailureCause> {
+        let stories = mount_path.join(FLAM_STORY_DIR);
+        if !is_canonical_pack_uuid(uuid)
+            || !crate::infrastructure::device::flam_index::real_dir(&stories)
+        {
+            return Err(PreparationFailureCause::ArtifactCorrupt);
+        }
+        aggregate_pack_dir(&stories.join(uuid), DeviceFamily::Flam, budget)
+            .map(|(aggregate, _)| aggregate)
     }
 }
 
@@ -150,10 +186,11 @@ fn assemble_native(plan: &AssemblyPlan, structure_json: &str) -> TransferArtifac
 fn assemble_imported_pack(
     app_data_dir: &Path,
     plan: &AssemblyPlan,
+    family: DeviceFamily,
     budget: Duration,
 ) -> Result<TransferArtifactDescriptor, PreparationFailureCause> {
     let pack_dir = resolve_import_story_dir(app_data_dir, &plan.story_id);
-    let (aggregate_checksum, artifacts) = aggregate_pack_dir(&pack_dir, budget)?;
+    let (aggregate_checksum, artifacts) = aggregate_pack_dir(&pack_dir, family, budget)?;
     Ok(TransferArtifactDescriptor {
         story_id: plan.story_id.clone(),
         target_cohort: plan.target_cohort.clone(),
@@ -172,6 +209,7 @@ fn assemble_imported_pack(
 /// per-file artifacts (the device verify ignores the latter).
 fn aggregate_pack_dir(
     pack_dir: &Path,
+    family: DeviceFamily,
     budget: Duration,
 ) -> Result<(String, Vec<PreparedArtifact>), PreparationFailureCause> {
     let started = Instant::now();
@@ -193,7 +231,11 @@ fn aggregate_pack_dir(
     // Reuse the SAME deterministic ordering + structural rules as the import, so
     // the re-hash lines up with the stored checksum and a missing required file
     // is reported honestly rather than producing a different (lower) aggregate.
-    let manifest = validate_pack_inventory(&entries).map_err(|issue| map_issue(&issue))?;
+    let manifest = match family {
+        DeviceFamily::Lunii => validate_pack_inventory(&entries),
+        DeviceFamily::Flam => validate_opaque_pack_inventory(&entries),
+    }
+    .map_err(|issue| map_issue(&issue))?;
 
     let mut aggregate = Sha256::new();
     let mut artifacts = Vec::with_capacity(manifest.files.len());

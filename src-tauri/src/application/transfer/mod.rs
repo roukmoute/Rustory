@@ -21,3 +21,46 @@ pub use prepare::{
     PreparationStateView,
 };
 pub use transfer::{read_transfer_state, transfer_story, TransferOutcome, TransferStateView};
+
+use crate::domain::device::{DeviceFamily, DeviceProfile};
+use crate::infrastructure::db::DbHandle;
+use crate::infrastructure::filesystem::AssemblySource;
+use rusqlite::OptionalExtension;
+
+struct ImportedPack {
+    uuid: String,
+    checksum: String,
+    source: AssemblySource,
+}
+
+/// Preparation, execution and passive verification must agree on which
+/// backup belongs on this device. A FLAM backup is bound to the exact
+/// identifier recorded at import, even within the same firmware cohort.
+fn import_for_target(
+    db: &DbHandle,
+    story_id: &str,
+    target: &DeviceProfile,
+) -> rusqlite::Result<Option<ImportedPack>> {
+    let required_device = match target.family {
+        DeviceFamily::Lunii => None,
+        DeviceFamily::Flam => Some(target.device_identifier.as_str()),
+    };
+    db.conn()
+        .query_row(
+            "SELECT pack_uuid, pack_checksum FROM story_imports \
+             WHERE story_id = ?1 AND source_family = ?2 \
+             AND (?3 IS NULL OR source_device_identifier = ?3)",
+            rusqlite::params![story_id, target.family.diagnostic_tag(), required_device],
+            |row| {
+                Ok(ImportedPack {
+                    uuid: row.get(0)?,
+                    checksum: row.get(1)?,
+                    source: match target.family {
+                        DeviceFamily::Lunii => AssemblySource::ImportedPack,
+                        DeviceFamily::Flam => AssemblySource::FlamBackup,
+                    },
+                })
+            },
+        )
+        .optional()
+}

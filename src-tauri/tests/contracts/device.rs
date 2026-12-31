@@ -27,16 +27,14 @@ fn supported_flam_dto() -> ConnectedDeviceDto {
         firmware_cohort: FirmwareCohortDto::FlamGen1,
         metadata_format_version: None,
         device_identifier: "fedcba9876543210fedcba9876543210".into(),
-        // The FLAM Gen1 matrix line: read capabilities ✅✅✅, write ❌,
-        // delete ❌, archive-send ❌ (unproven on real FLAM hardware).
         supported_operations: SupportedOperationsDto {
             read_library: true,
             inspect_story: true,
             import_story: true,
-            write_story: false,
-            delete_story: false,
+            write_story: true,
+            delete_story: true,
             send_archive: false,
-            reorder_stories: false,
+            reorder_stories: true,
         },
     }
 }
@@ -249,11 +247,6 @@ fn connected_device_supported_lunii_wire_string_is_byte_for_byte_unchanged() {
     );
 }
 
-/// Twin of the invariance test for the FLAM wire (re-scoped with the
-/// activated read capabilities, never deleted): `family`/`firmwareCohort`
-/// discriminate, `readLibrary`/`inspectStory`/`importStory` are `true`,
-/// `writeStory` stays `false`, and the `metadataFormatVersion` key is
-/// ABSENT from the string (never `null`).
 #[test]
 fn connected_device_supported_flam_wire_string_omits_version_key() {
     let s = serde_json::to_string(&supported_flam_dto()).expect("ser");
@@ -262,8 +255,8 @@ fn connected_device_supported_flam_wire_string_omits_version_key() {
         "{\"kind\":\"supported\",\"family\":\"flam\",\"firmwareCohort\":\"flamGen1\",\
          \"deviceIdentifier\":\"fedcba9876543210fedcba9876543210\",\
          \"supportedOperations\":{\"readLibrary\":true,\"inspectStory\":true,\
-         \"importStory\":true,\"writeStory\":false,\"deleteStory\":false,\
-         \"sendArchive\":false,\"reorderStories\":false}}"
+         \"importStory\":true,\"writeStory\":true,\"deleteStory\":true,\
+         \"sendArchive\":false,\"reorderStories\":true}}"
     );
     assert!(!s.contains("metadataFormatVersion"));
     assert!(!s.contains("null"));

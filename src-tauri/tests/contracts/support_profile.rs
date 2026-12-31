@@ -130,7 +130,7 @@ fn device_capability_labels_are_frozen_and_reuse_the_panel_wording() {
     );
     assert_eq!(
         device_capability_label(DeviceFamily::Flam, SupportedOperation::WriteStory),
-        "Transfert vers l'appareil"
+        "Restauration sur le FLAM d’origine"
     );
     // The two device-mutation capabilities added after the documented
     // 4-column matrix are family-invariant.
@@ -166,13 +166,10 @@ fn device_limit_reasons_are_frozen_on_the_official_lines() {
         .iter()
         .find(|line| line.cohort == FirmwareCohort::Flam(FlamFirmwareCohort::Gen1))
         .expect("FLAM line");
-    assert_eq!(
-        flam.support.write_story.reason(),
-        Some("Écriture non prouvée sur matériel réel")
-    );
+    assert_eq!(flam.support.write_story.reason(), None);
     assert_eq!(
         flam.support.send_archive.reason(),
-        Some("Écriture non prouvée sur matériel réel")
+        Some("Le FLAM accepte uniquement ses propres sauvegardes dans Rustory.")
     );
     // The archive-send cells carry NO reason on every Lunii cohort — the
     // dedicated pipeline is open (V1/V2: the shared XXTEA key + the
@@ -301,7 +298,7 @@ fn the_official_device_matrix_serializes_exactly() {
                 { "operation": "readLibrary", "label": "Lecture bibliothèque appareil", "available": true },
                 { "operation": "inspectStory", "label": "Inspection d'histoire", "available": true },
                 { "operation": "importStory", "label": "Copie dans la bibliothèque locale", "available": true },
-                { "operation": "writeStory", "label": "Transfert vers l'appareil", "available": false, "reason": "Écriture non prouvée sur matériel réel" },
+                { "operation": "writeStory", "label": "Restauration sur le FLAM d’origine", "available": true },
             ],
         })
     );

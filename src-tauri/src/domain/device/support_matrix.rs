@@ -113,8 +113,8 @@ pub struct DeviceSupportLine {
 /// both (same rationale as the documented matrix).
 const V3_REVERSE_ENGINEERING_REASON: &str = "Rétro-ingénierie du format en cours";
 
-/// The frozen reason of the FLAM Gen1 write cell.
-const FLAM_WRITE_UNPROVEN_REASON: &str = "Écriture non prouvée sur matériel réel";
+const FLAM_ARCHIVE_REASON: &str =
+    "Le FLAM accepte uniquement ses propres sauvegardes dans Rustory.";
 
 /// THE official device support matrix of this distribution — activated
 /// line by line, never wholesale (every line carries its own
@@ -198,12 +198,8 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
             reorder_stories: OperationSupport::Available,
         },
     },
-    // FLAM Gen1 (no documented metadata version — none is invented)
-    // ✅✅✅❌ — read-side capabilities are activated (library
-    // inventory, story inspection, story import); write_story stays
-    // closed with its frozen reason until the update flow proves a
-    // device write end to end on real hardware (on-device format
-    // decisions required, see the deferred-work ledger).
+    // A FLAM can restore an unchanged backup from this very device.
+    // The local source and device identity are gated in the transfer service.
     DeviceSupportLine {
         family: DeviceFamily::Flam,
         cohort: FirmwareCohort::Flam(FlamFirmwareCohort::Gen1),
@@ -212,14 +208,10 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
             read_library: OperationSupport::Available,
             inspect_story: OperationSupport::Available,
             import_story: OperationSupport::Available,
-            write_story: OperationSupport::NotAvailable {
-                reason: FLAM_WRITE_UNPROVEN_REASON,
-            },
+            write_story: OperationSupport::Available,
             delete_story: OperationSupport::Available,
-            // The archive-send pipeline is Lunii-V3-specific (AES `.md`
-            // key, `.content` layout) — nothing exists for FLAM.
             send_archive: OperationSupport::NotAvailable {
-                reason: FLAM_WRITE_UNPROVEN_REASON,
+                reason: FLAM_ARCHIVE_REASON,
             },
             reorder_stories: OperationSupport::Available,
         },
@@ -343,26 +335,18 @@ mod tests {
     }
 
     #[test]
-    fn official_matrix_flam_gen1_line_blocks_write_only_with_the_frozen_reason() {
+    fn official_matrix_flam_gen1_allows_restore_delete_and_reorder_but_not_studio_archives() {
         let ops = supported_operations_for(FirmwareCohort::Flam(FlamFirmwareCohort::Gen1));
-        assert!(ops.read_library);
-        assert!(ops.inspect_story);
-        assert!(ops.import_story);
-        assert!(ops.delete_story);
-        assert!(ops.reorder_stories);
-        assert!(!ops.write_story);
+        assert!(ops.read_library && ops.inspect_story && ops.import_story);
+        assert!(ops.write_story && ops.delete_story && ops.reorder_stories);
         assert!(!ops.send_archive);
         let line = official_device_support_matrix()
             .iter()
-            .find(|line| line.cohort == FirmwareCohort::Flam(FlamFirmwareCohort::Gen1))
-            .expect("FLAM line");
-        assert_eq!(
-            line.support.write_story.reason(),
-            Some("Écriture non prouvée sur matériel réel")
-        );
+            .find(|line| line.family == DeviceFamily::Flam)
+            .unwrap();
         assert_eq!(
             line.support.send_archive.reason(),
-            Some("Écriture non prouvée sur matériel réel")
+            Some(FLAM_ARCHIVE_REASON)
         );
     }
 

@@ -123,9 +123,8 @@ function officialProfile(): SupportProfile {
           },
           {
             operation: "writeStory",
-            label: "Transfert vers l'appareil",
-            available: false,
-            reason: "Écriture non prouvée sur matériel réel",
+            label: "Restauration sur le FLAM d’origine",
+            available: true,
           },
         ],
       },
@@ -289,21 +288,21 @@ describe("<SupportProfileView />", () => {
       screen.getAllByText("Copie dans la bibliothèque locale"),
     ).toHaveLength(4);
     expect(screen.getAllByText("Transfert vers la Lunii")).toHaveLength(3);
-    expect(screen.getAllByText("Transfert vers l'appareil")).toHaveLength(1);
+    expect(screen.getAllByText("Restauration sur le FLAM d’origine")).toHaveLength(1);
   });
 
   it("renders a non-available capability as a calm neutral chip plus its frozen reason — never a bare ✗", () => {
     renderView();
-    // 13 available capabilities, 3 non-available ones (V3 ×2, FLAM ×1).
-    expect(screen.getAllByText("Disponible")).toHaveLength(13 + 3); // +3 artifacts
+    // 14 available capabilities, 2 non-available ones (V3).
+    expect(screen.getAllByText("Disponible")).toHaveLength(14 + 3); // +3 artifacts
     expect(
       screen.getAllByText("Non disponible dans cette version"),
-    ).toHaveLength(3);
+    ).toHaveLength(2);
     expect(
       screen.getAllByText("Rétro-ingénierie du format en cours"),
     ).toHaveLength(2);
     expect(
-      screen.getByText("Écriture non prouvée sur matériel réel"),
+      screen.getByText("Restauration sur le FLAM d’origine"),
     ).toBeInTheDocument();
     // The fourth vocabulary stays calm: neutral chips, never error /
     // warning tones, never an alert region.

@@ -1,4 +1,6 @@
-//! Writes a prepared pack back to a Lunii volume — the first real device write.
+//! Restore an imported pack to a supported device. FLAM uses a distinct
+//! [restore path](flam) under `str/<uuid>` with a text index and a strict
+//! original-device check. The Lunii layout and its replacement rules follow.
 //!
 //! Runs AFTER the authoritative re-scan + the `WriteStory` capability gate: given
 //! the `mount_path` of the already-classified WRITABLE volume, the local source
@@ -66,6 +68,20 @@ use crate::domain::transfer::{
     append_pack_uuid, pack_uuid_bytes, PackWritePlan, TransferFailureCause, WriteOutcome,
 };
 
+mod flam;
+
+/// The application checks the import provenance before constructing this
+/// request. A FLAM restoration must never fall back to a Lunii writer, even
+/// for an implementation that only supports Lunii.
+pub struct FlamRestore<'a> {
+    pub(crate) mount: &'a Path,
+    pub(crate) source: &'a Path,
+    pub(crate) uuid: &'a str,
+    pub(crate) device_identifier: &'a str,
+    pub(crate) volume_serial: Option<&'a str>,
+    pub(crate) plan: &'a PackWritePlan,
+}
+
 /// Streaming copy buffer — matches the import copier so large packs never hold
 /// more than a fixed slice in memory.
 const COPY_BUF_BYTES: usize = 64 * 1024;
@@ -124,11 +140,20 @@ fn mutated(cause: TransferFailureCause) -> WriteFailure {
     }
 }
 
-/// Writes a prepared pack onto a writable Lunii volume. MUST respect the
+/// Writes a prepared pack onto a writable device. MUST respect the
 /// `budget` wall-clock deadline so a stalled mount cannot keep the
-/// `spawn_blocking` worker alive past the command budget, and MUST update `.pi`
+/// `spawn_blocking` worker alive past the command budget, and MUST update the index
 /// only AFTER the content is safely promoted.
 pub trait DevicePackWriter: Send + Sync + 'static {
+    fn restore_flam_pack(
+        &self,
+        _request: FlamRestore<'_>,
+        _budget: Duration,
+        _progress: &dyn Fn(WriteProgress),
+    ) -> Result<WriteOutcome, WriteFailure> {
+        Err(clean(TransferFailureCause::WriteNotAuthorized))
+    }
+
     /// `source_pack_dir` is the LOCAL `{app_data_dir}/imports/<story_id>/` folder
     /// (read-only source of the opaque bytes); `pack_uuid` is the canonical
     /// lowercase UUID added to `.pi`; `plan` lists the files to reproduce under
@@ -154,6 +179,15 @@ pub trait DevicePackWriter: Send + Sync + 'static {
 pub struct SystemDevicePackWriter;
 
 impl DevicePackWriter for SystemDevicePackWriter {
+    fn restore_flam_pack(
+        &self,
+        request: FlamRestore<'_>,
+        budget: Duration,
+        progress: &dyn Fn(WriteProgress),
+    ) -> Result<WriteOutcome, WriteFailure> {
+        flam::restore(request, budget, progress)
+    }
+
     fn write_pack(
         &self,
         mount_path: &Path,
@@ -254,55 +288,7 @@ impl DevicePackWriter for SystemDevicePackWriter {
             None => false,
         };
 
-        // 1. Stage the opaque bytes in a temp dir ON THE DEVICE VOLUME.
-        let staging = Builder::new()
-            .prefix(DEVICE_STAGING_PREFIX)
-            .tempdir_in(mount_path)
-            .map_err(|_| clean(TransferFailureCause::WriteRejected))?;
-
-        let bytes_total: u64 = plan.files.iter().map(|f| f.byte_len).sum();
-        let mut bytes_done: u64 = 0;
-        for file in &plan.files {
-            if started.elapsed() >= budget {
-                return Err(clean(TransferFailureCause::Interrupted));
-            }
-            let src = safe_rel_join(source_pack_dir, &file.rel_path).map_err(clean)?;
-            let dst = safe_rel_join(staging.path(), &file.rel_path).map_err(clean)?;
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|_| clean(TransferFailureCause::WriteRejected))?;
-            }
-            copy_one_file(&src, &dst, &file.checksum, started, budget).map_err(clean)?;
-            // Honest progress: report ONLY the measurable content copy, monotone
-            // and bounded by the total. All of this is pre-promotion (staging) →
-            // any failure above is `Failed`.
-            bytes_done = bytes_done.saturating_add(file.byte_len);
-            progress(WriteProgress {
-                bytes_done,
-                bytes_total,
-            });
-        }
-
-        // C3 — budget adherence "between steps": the copy loop above may have
-        // exhausted the budget; refuse BEFORE the durability + indexing phase
-        // (fsync → promote → fsync → `.pi`) rather than running it over budget.
-        // Still pre-promotion → `Failed`. This bounds the gap between steps; it
-        // does NOT interrupt an already-blocked syscall.
-        if started.elapsed() >= budget {
-            return Err(clean(TransferFailureCause::Interrupted));
-        }
-
-        // 2. Persist the staged contents' directory entries before promotion.
-        //    For a replacement this completes the F2 promise: the old content is
-        //    only set aside AFTER the full replacement is staged AND durable.
-        fsync_tree(staging.path()).map_err(|_| clean(TransferFailureCause::WriteRejected))?;
-
-        // Budget adherence after the durability sync too: the staging fsync may
-        // have consumed the remaining budget — a mutation NEVER starts over
-        // budget. Still pre-mutation → `Failed`.
-        if started.elapsed() >= budget {
-            return Err(clean(TransferFailureCause::Interrupted));
-        }
+        let staging = stage_pack(mount_path, source_pack_dir, plan, started, budget, progress)?;
 
         // 3. Promote atomically. FILES FIRST: `.pi` is touched only afterwards.
         fs::create_dir_all(&content_dir).map_err(|_| clean(TransferFailureCause::WriteRejected))?;
@@ -402,6 +388,78 @@ impl DevicePackWriter for SystemDevicePackWriter {
     }
 }
 
+/// Both device layouts stage the same opaque manifest, verify every
+/// checksum while copying and make the result durable before publication.
+fn stage_pack(
+    mount_path: &Path,
+    source_pack_dir: &Path,
+    plan: &PackWritePlan,
+    started: Instant,
+    budget: Duration,
+    progress: &dyn Fn(WriteProgress),
+) -> Result<tempfile::TempDir, WriteFailure> {
+    let staging = Builder::new()
+        .prefix(DEVICE_STAGING_PREFIX)
+        .tempdir_in(mount_path)
+        .map_err(|_| clean(TransferFailureCause::WriteRejected))?;
+
+    let mut buffer = vec![0u8; COPY_BUF_BYTES];
+    let bytes_total: u64 = plan.files.iter().map(|f| f.byte_len).sum();
+    let mut bytes_done: u64 = 0;
+    for file in &plan.files {
+        if started.elapsed() >= budget {
+            return Err(clean(TransferFailureCause::Interrupted));
+        }
+        let src = safe_rel_join(source_pack_dir, &file.rel_path).map_err(clean)?;
+        let dst = safe_rel_join(staging.path(), &file.rel_path).map_err(clean)?;
+        // A long copy can outlive the initial enumeration. Do not follow
+        // a directory swapped for a link inside either tree meanwhile.
+        if let Some((parent, _)) = file.rel_path.rsplit_once('/') {
+            let mut from = source_pack_dir.to_owned();
+            let mut to = staging.path().to_owned();
+            for component in parent.split('/') {
+                from.push(component);
+                to.push(component);
+                if !super::flam_index::real_dir(&from)
+                    || (!super::flam_index::real_dir(&to) && fs::create_dir(&to).is_err())
+                {
+                    return Err(clean(TransferFailureCause::WriteRejected));
+                }
+            }
+        }
+        copy_one_file(&src, &dst, &file.checksum, started, budget, &mut buffer).map_err(clean)?;
+        // Honest progress: report ONLY the measurable content copy, monotone
+        // and bounded by the total. All of this is pre-promotion (staging) →
+        // any failure above is `Failed`.
+        bytes_done = bytes_done.saturating_add(file.byte_len);
+        progress(WriteProgress {
+            bytes_done,
+            bytes_total,
+        });
+    }
+    // C3 — budget adherence "between steps": the copy loop above may have
+    // exhausted the budget; refuse BEFORE the durability + indexing phase
+    // (fsync → promote → index) rather than running it over budget.
+    // Still pre-promotion → `Failed`. This bounds the gap between steps; it
+    // does NOT interrupt an already-blocked syscall.
+    if started.elapsed() >= budget {
+        return Err(clean(TransferFailureCause::Interrupted));
+    }
+
+    // Persist the staged contents' directory entries before promotion.
+    // For a replacement the old content is only set aside after this step.
+    fsync_tree(staging.path()).map_err(|_| clean(TransferFailureCause::WriteRejected))?;
+
+    // Budget adherence after the durability sync too: the staging fsync may
+    // have consumed the remaining budget — a mutation NEVER starts over
+    // budget. Still pre-mutation → `Failed`.
+    if started.elapsed() >= budget {
+        return Err(clean(TransferFailureCause::Interrupted));
+    }
+
+    Ok(staging)
+}
+
 /// Best-effort sweep of on-device transfer residues: staging temp dirs / `.pi`
 /// temp files ([`DEVICE_STAGING_PREFIX`]) left by an interrupted write, and
 /// set-aside old packs ([`DEVICE_REPLACED_PREFIX`]) orphaned by a write
@@ -485,6 +543,7 @@ fn copy_one_file(
     expected: &str,
     started: Instant,
     budget: Duration,
+    buf: &mut [u8],
 ) -> Result<(), TransferFailureCause> {
     let expected_meta =
         fs::symlink_metadata(src).map_err(|_| TransferFailureCause::WriteRejected)?;
@@ -510,15 +569,15 @@ fn copy_one_file(
         let _ = expected_meta;
     }
 
-    let mut writer = File::create(dst).map_err(|_| TransferFailureCause::WriteRejected)?;
+    // Never truncate a staged file through a FAT case alias or a symlink.
+    let mut writer = File::create_new(dst).map_err(|_| TransferFailureCause::WriteRejected)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; COPY_BUF_BYTES];
     loop {
         if started.elapsed() >= budget {
             return Err(TransferFailureCause::Interrupted);
         }
         let read = reader
-            .read(&mut buf)
+            .read(buf)
             .map_err(|_| TransferFailureCause::WriteRejected)?;
         if read == 0 {
             break;
@@ -604,9 +663,12 @@ pub(super) fn fsync_dir(path: &Path) -> std::io::Result<()> {
 pub(super) fn fsync_tree(dir: &Path) -> std::io::Result<()> {
     fsync_dir(dir)?;
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            fsync_tree(&path)?;
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_dir() && super::flam_index::real_dir(&entry.path()) {
+            fsync_tree(&entry.path())?;
+        } else if !ty.is_file() {
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
     }
     Ok(())
@@ -1126,6 +1188,34 @@ mod tests {
             .join(&short_id)
             .join("ni")
             .is_file());
+    }
+
+    #[test]
+    fn flam_staging_rejects_late_source_drift_and_cleans_the_whole_batch() {
+        let mount = empty_mount();
+        let source = source_pack();
+        let plan = plan_for(source.path(), "12345678");
+        let last = plan.files.last().unwrap();
+        let path = source.path().join(&last.rel_path);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        let progress = Mutex::new(Vec::new());
+        let failure = stage_pack(
+            mount.path(),
+            source.path(),
+            &plan,
+            Instant::now(),
+            budget(),
+            &|p| progress.lock().unwrap().push(p.bytes_done),
+        )
+        .unwrap_err();
+        assert_eq!(failure.cause, TransferFailureCause::WriteRejected);
+        assert!(!failure.reached_device_mutation);
+        let completed = progress.into_inner().unwrap();
+        assert_eq!(completed.len(), plan.files.len() - 1);
+        assert!(completed.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(fs::read_dir(mount.path()).unwrap().count(), 0);
     }
 
     #[test]

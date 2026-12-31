@@ -32,7 +32,7 @@ use rusqlite::OptionalExtension;
 use crate::application::device::{
     check_operation_allowed, resolve_connected_lunii, ConnectedLuniiOutcome,
 };
-use crate::domain::device::{DeviceFamily, SupportedOperation};
+use crate::domain::device::{DeviceFamily, DeviceProfile, SupportedOperation};
 use crate::domain::shared::AppError;
 use crate::domain::story::{validate_canonical, CanonicalBlocker, CanonicalStoryFacts};
 use crate::domain::transfer::{
@@ -44,7 +44,7 @@ use crate::domain::transfer::{
 };
 use crate::infrastructure::db::DbHandle;
 use crate::infrastructure::device::{
-    DeviceLibraryReader, DevicePackWriter, DeviceScanner, WriteProgress,
+    writer::FlamRestore, DeviceLibraryReader, DevicePackWriter, DeviceScanner, WriteProgress,
 };
 use crate::infrastructure::filesystem::{
     resolve_import_story_dir, AssemblyPlan, AssemblySource, TransferArtifactSource,
@@ -140,6 +140,27 @@ struct ConfirmedTransfer {
     /// touches that content; ALL occurrences, incl. a `.pi`/`.pi.hidden`
     /// duplicate, are excluded from the unchanged count — the 3.1 precedent).
     pack_match_count: usize,
+}
+
+impl ConfirmedTransfer {
+    fn reaggregate(
+        &self,
+        source: &dyn TransferArtifactSource,
+        mount: &Path,
+        short_id: &str,
+        budget: Duration,
+    ) -> Result<String, PreparationFailureCause> {
+        match self.family {
+            DeviceFamily::Lunii => source.reaggregate_device_pack(mount, short_id, budget),
+            DeviceFamily::Flam => {
+                let uuid = self
+                    .pack_uuid
+                    .as_deref()
+                    .ok_or(PreparationFailureCause::ArtifactMissing)?;
+                source.reaggregate_flam_pack(mount, uuid, budget)
+            }
+        }
+    }
 }
 
 /// Outcome of the read-only transfer preflight. `NotConfirmed` carries the HONEST
@@ -279,11 +300,10 @@ pub fn transfer_story(
     // unplugged or swapped at the same mount path since, writing now could hit a
     // DIFFERENT Lunii. Re-scan, refuse `DeviceChanged` before a single byte, and
     // use the FRESHLY confirmed mount path for the write.
-    let mount_path =
-        match revalidate_writable_device(scanner, requested_device_identifier, preflight_budget) {
-            Ok(path) => path,
-            Err(cause) => return fail(emitter, &sequence, cause, TransferCompleteness::Failed),
-        };
+    let mount_path = match revalidate_writable_device(scanner, &confirmed, preflight_budget) {
+        Ok(path) => path,
+        Err(cause) => return fail(emitter, &sequence, cause, TransferCompleteness::Failed),
+    };
 
     // TRANSFER phase: the actual device write begins now, after the local PREPARE
     // assembly and the fresh identity re-validation. Emitting the transition here
@@ -306,14 +326,29 @@ pub fn transfer_story(
             next_sequence(&sequence),
         );
     };
-    match pack_writer.write_pack(
-        &mount_path,
-        &source_pack_dir,
-        &pack_uuid,
-        &plan,
-        write_budget,
-        &report,
-    ) {
+    let write = match confirmed.family {
+        DeviceFamily::Lunii => pack_writer.write_pack(
+            &mount_path,
+            &source_pack_dir,
+            &pack_uuid,
+            &plan,
+            write_budget,
+            &report,
+        ),
+        DeviceFamily::Flam => pack_writer.restore_flam_pack(
+            FlamRestore {
+                mount: &mount_path,
+                device_identifier: &confirmed.device_identifier,
+                volume_serial: confirmed.volume_serial.as_deref(),
+                source: &source_pack_dir,
+                uuid: &pack_uuid,
+                plan: &plan,
+            },
+            write_budget,
+            &report,
+        ),
+    };
+    match write {
         Ok(write_outcome) => {
             // The writer reports success AND the outcome it CONSTATED (first
             // send / reuse / replacement — FR23); PROVE the claim (NFR: "no
@@ -329,9 +364,8 @@ pub fn transfer_story(
                 artifact_source,
                 &pack_uuid,
                 &short_id,
-                &confirmed.expected_aggregate,
+                &confirmed,
                 &mount_path,
-                confirmed.volume_serial.as_deref(),
                 write_budget,
             );
             match classify_verify(
@@ -452,9 +486,8 @@ fn verify_written_pack(
     artifact_source: &dyn TransferArtifactSource,
     pack_uuid: &str,
     short_id: &str,
-    expected_aggregate: &str,
+    confirmed: &ConfirmedTransfer,
     written_mount_path: &Path,
-    expected_serial: Option<&str>,
     budget: Duration,
 ) -> VerifyFacts {
     let unreadable = VerifyFacts {
@@ -484,11 +517,19 @@ fn verify_written_pack(
     // F2 — continuity proof that survives the write's `.pi` mutation: the volume
     // serial (stable) when available, else the written mount path. A swap to a
     // different device (different serial) is NOT the device we wrote to.
-    let bound = match (expected_serial, resolved.supported_volume_serial.as_deref()) {
-        (Some(expected), Some(seen)) => expected == seen,
-        _ => mount_path == written_mount_path,
+    let bound = match confirmed.family {
+        // The FLAM marker, unlike the Lunii index, is stable across a write.
+        // A replacement mounted at the same path must not verify this backup.
+        DeviceFamily::Flam => profile.device_identifier == confirmed.device_identifier,
+        DeviceFamily::Lunii => match (
+            confirmed.volume_serial.as_deref(),
+            resolved.supported_volume_serial.as_deref(),
+        ) {
+            (Some(expected), Some(seen)) => expected == seen,
+            _ => mount_path == written_mount_path,
+        },
     };
-    if !bound {
+    if profile.family != confirmed.family || !bound {
         return unreadable;
     }
     let remaining = budget.saturating_sub(started.elapsed());
@@ -497,7 +538,10 @@ fn verify_written_pack(
         Err(_) => return unreadable,
     };
 
-    let indexed = library.entries.iter().any(|e| e.uuid == pack_uuid);
+    let indexed = library
+        .entries
+        .iter()
+        .any(|e| e.uuid == pack_uuid && (profile.family == DeviceFamily::Lunii || !e.hidden));
     let pack_match_count = library
         .entries
         .iter()
@@ -512,8 +556,10 @@ fn verify_written_pack(
     // the UUID is indexed, so a promoted-but-unindexed pack reads as present.
     let remaining = budget.saturating_sub(started.elapsed());
     let (content_present, checksum) =
-        match artifact_source.reaggregate_device_pack(&mount_path, short_id, remaining) {
-            Ok(aggregate) if aggregate == expected_aggregate => (true, ChecksumProbe::Match),
+        match confirmed.reaggregate(artifact_source, &mount_path, short_id, remaining) {
+            Ok(aggregate) if aggregate == confirmed.expected_aggregate => {
+                (true, ChecksumProbe::Match)
+            }
             Ok(_) => (true, ChecksumProbe::Diverged),
             // The content folder is absent — the write provably did not land here.
             Err(PreparationFailureCause::ArtifactMissing) => (false, ChecksumProbe::Unavailable),
@@ -599,7 +645,8 @@ pub fn read_transfer_state(
     if transferable && confirmed.pack_present {
         let short_id = short_id.expect("a transferable pack has a short id");
         let byte_faithful = matches!(
-            artifact_source.reaggregate_device_pack(
+            confirmed.reaggregate(
+                artifact_source,
                 &confirmed.mount_path,
                 &short_id,
                 assembly_budget,
@@ -734,7 +781,7 @@ fn run_transfer_preflight(
         }
     };
 
-    let facts = read_transfer_facts(db, story_id)?;
+    let facts = read_transfer_facts(db, story_id, &profile)?;
     let blockers = validate_canonical(&facts.facts);
 
     // FAMILY-AWARE fail-closed: an imported pack is a device-format pack
@@ -744,13 +791,10 @@ fn run_transfer_preflight(
     // UUID to target (the early `NotTransferable` refusal fires before
     // any assembly), a Native assembly source, and the canonical
     // checksum as baseline. No byte can ever reach the device.
-    let family_matches =
-        facts.pack_source_family.as_deref() == Some(profile.family.diagnostic_tag());
-    let target_family_pack = facts.pack_checksum.as_ref().filter(|_| family_matches);
-    let target_pack_uuid = facts.pack_uuid.filter(|_| family_matches);
-    let (source, expected_aggregate) = match target_family_pack {
-        Some(pack_checksum) => (AssemblySource::ImportedPack, pack_checksum.clone()),
+    let (target_pack_uuid, source, expected_aggregate) = match facts.import {
+        Some(pack) => (Some(pack.uuid), pack.source, pack.checksum),
         None => (
+            None,
             AssemblySource::Native {
                 structure_json: facts.facts.structure_json.clone(),
             },
@@ -762,10 +806,11 @@ fn run_transfer_preflight(
     let pack_present = target_pack_uuid
         .as_deref()
         .map(|uuid| {
-            library
-                .entries
-                .iter()
-                .any(|entry| entry.uuid == uuid && entry.content_present)
+            library.entries.iter().any(|entry| {
+                entry.uuid == uuid
+                    && entry.content_present
+                    && (profile.family == DeviceFamily::Lunii || !entry.hidden)
+            })
         })
         .unwrap_or(false);
     // Count EVERY entry matching the pack (a `.pi` + `.pi.hidden` duplicate yields
@@ -804,7 +849,7 @@ fn run_transfer_preflight(
 /// (a scan timeout is `Interrupted`) — refused BEFORE a single byte is written.
 fn revalidate_writable_device(
     scanner: &dyn DeviceScanner,
-    requested_device_identifier: &str,
+    confirmed: &ConfirmedTransfer,
     budget: Duration,
 ) -> Result<PathBuf, TransferFailureCause> {
     let resolved = match resolve_connected_lunii(scanner, budget) {
@@ -821,7 +866,9 @@ fn revalidate_writable_device(
         ConnectedLuniiOutcome::Supported(profile) => profile,
         _ => return Err(TransferFailureCause::DeviceChanged),
     };
-    if profile.device_identifier != requested_device_identifier {
+    if profile.family != confirmed.family
+        || profile.device_identifier != confirmed.device_identifier
+    {
         return Err(TransferFailureCause::DeviceChanged);
     }
     if check_operation_allowed(&profile, SupportedOperation::WriteStory).is_err() {
@@ -842,16 +889,14 @@ fn details_source(err: &AppError) -> Option<&str> {
 /// from a device copy. Read under a scoped lock taken here, never held across I/O.
 struct TransferFacts {
     facts: CanonicalStoryFacts,
-    pack_uuid: Option<String>,
-    pack_checksum: Option<String>,
-    /// Device family the imported pack bytes came from (`story_imports.
-    /// source_family`), `None` for a native story. The preflight only
-    /// treats the pack as a device-format artifact when it matches the
-    /// TARGET family (fail-closed).
-    pack_source_family: Option<String>,
+    import: Option<super::ImportedPack>,
 }
 
-fn read_transfer_facts(db: &Mutex<DbHandle>, story_id: &str) -> Result<TransferFacts, AppError> {
+fn read_transfer_facts(
+    db: &Mutex<DbHandle>,
+    story_id: &str,
+    profile: &DeviceProfile,
+) -> Result<TransferFacts, AppError> {
     let db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let row: Option<(String, u32, String, String)> = db
         .conn()
@@ -867,19 +912,8 @@ fn read_transfer_facts(db: &Mutex<DbHandle>, story_id: &str) -> Result<TransferF
         return Err(story_missing_error());
     };
 
-    let import_row: Option<(String, String, String)> = db
-        .conn()
-        .query_row(
-            "SELECT pack_uuid, pack_checksum, source_family FROM story_imports WHERE story_id = ?1",
-            rusqlite::params![story_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
+    let import = super::import_for_target(&db, story_id, profile)
         .map_err(|_| local_read_error("select_pack"))?;
-    let (pack_uuid, pack_checksum, pack_source_family) = match import_row {
-        Some((uuid, checksum, family)) => (Some(uuid), Some(checksum), Some(family)),
-        None => (None, None, None),
-    };
 
     Ok(TransferFacts {
         facts: CanonicalStoryFacts {
@@ -888,9 +922,7 @@ fn read_transfer_facts(db: &Mutex<DbHandle>, story_id: &str) -> Result<TransferF
             structure_json,
             content_checksum,
         },
-        pack_uuid,
-        pack_checksum,
-        pack_source_family,
+        import,
     })
 }
 

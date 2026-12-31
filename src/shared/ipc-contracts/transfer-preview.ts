@@ -35,8 +35,7 @@ export type TransferPreviewDto =
       /** How many other device stories a send would leave untouched (the
        *  story's own pack is never one of them). */
       unchangedCount: number;
-      /** Whether a transfer is allowed (`WriteStory`). Always `false` in MVP
-       *  Phase 1 — the preview is read-only. */
+      /** An absent backup from this same FLAM can be restored. */
       transferable: boolean;
     };
 

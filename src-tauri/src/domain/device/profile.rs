@@ -136,14 +136,8 @@ pub fn classify_lunii(
 /// - `hashed_id`: opaque digest of `.mdf` + volume serial. Never the raw
 ///   payload.
 ///
-/// A conforming FLAM is SUPPORTED with the conservative `Gen1` cohort,
-/// NO metadata version (the `.mdf` structure is not publicly documented
-/// — no version byte is invented) and the READ-side capabilities of the
-/// support matrix activated: library inventory, story inspection and
-/// story import are `true`, while `write_story` stays `false` until the
-/// update flow proves a device write end to end. The capability gate
-/// inherits both the authorizations and the write refusal everywhere by
-/// construction (one matrix line = one gate behavior).
+/// A conforming FLAM is a Gen1 device. Restoring a saved copy requires
+/// a matching source device in the transfer flow. Archive sends stay closed.
 pub fn classify_flam(
     mdf_payload: &[u8],
     has_str_dir: bool,
@@ -170,9 +164,6 @@ pub fn classify_flam(
         firmware_cohort: FirmwareCohort::Flam(FlamFirmwareCohort::Gen1),
         metadata_format_version: None,
         device_identifier: hashed_id.to_string(),
-        // The FLAM Gen1 matrix line (device-support-profile.md): read
-        // capabilities ✅✅✅, write ❌ — activated line by line, never
-        // wholesale, consulted on the enumerable matrix.
         supported_operations: supported_operations_for(FirmwareCohort::Flam(
             FlamFirmwareCohort::Gen1,
         )),
@@ -515,12 +506,13 @@ mod tests {
     }
 
     #[test]
-    fn flam_gen1_profile_denies_write_story() {
-        // The write lock is NEVER weakened: the FLAM write stays ❌
-        // until the update flow proves it end to end.
+    fn flam_gen1_profile_supports_restore_but_not_archive_send() {
         let p = supported_profile(classify_flam(b"MDF", true, true, "id"));
-        assert!(!p
+        assert!(p
             .supported_operations
             .allows(SupportedOperation::WriteStory));
+        assert!(!p
+            .supported_operations
+            .allows(SupportedOperation::SendArchive));
     }
 }

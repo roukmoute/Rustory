@@ -555,9 +555,8 @@ function officialProfile() {
           ...readCaps(),
           cap(
             "writeStory",
-            "Transfert vers l'appareil",
-            false,
-            "Écriture non prouvée sur matériel réel",
+            "Restauration sur le FLAM d’origine",
+            true,
           ),
         ],
       },
