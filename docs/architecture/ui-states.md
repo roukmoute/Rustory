@@ -1,5 +1,14 @@
 # UI States
 
+## FLAM library management
+
+A connected FLAM offers deletion, reordering and restoration of its own saved stories.
+It can have an empty library. A single absent copy from this device offers
+“Restaurer sur le FLAM”. Other sources explain “Seule une histoire copiée depuis
+ce FLAM peut être restaurée.” A slow USB transfer keeps its progress visible.
+The STUdio ZIP action is unavailable on FLAM.
+
+
 ## Purpose
 
 This document defines Rustory's canonical user-visible states and the rules for showing them.
@@ -361,12 +370,9 @@ at least one activated capability: the panel derives
 `hasAnyCapability = readLibrary || inspectStory || importStory || writeStory`
 from the authoritative DTO — never from the family name (no
 `if family === "flam"` in state rendering; any future zero-capability
-profile is honest by construction). A FLAM Gen1 now carries three
-activated read-side capabilities (see the support matrix), so it renders
-`Appareil prêt — FLAM` through this EXISTING rule — no family-conditional
-code; its transfer capability line renders non-activated
-(`— Transfert vers l'appareil`) and the send stays disabled through the
-capability-closed path below.
+profile is honest by construction). FLAM Gen1 supports reading, copying,
+deletion, reordering and same-device restoration. It renders
+`Appareil prêt — FLAM`.
 
 A supported profile whose capabilities are ALL `false` — a DECLARED state
 with **no live emitter** since the FLAM read capabilities activated (kept
@@ -392,13 +398,10 @@ declared-state discipline of this document) — renders:
   EXCLUSIVE to write-planned Lunii cohorts and is never rendered for a
   zero-capability profile.
 
-The send CTA label is family-correct: a Lunii panel keeps
-`Envoyer vers la Lunii` VERBATIM; any other family renders
-`Envoyer vers l'appareil` (Change Control,
-[product-language.md](./product-language.md)). The FLAM send stays
-disabled through the capability-closed reason
-(`Envoi indisponible: profil non supporté`) — `writeStory` is `false`
-on the FLAM Gen1 matrix line.
+The Lunii send CTA reads `Envoyer vers la Lunii`. The FLAM action reads
+`Restaurer sur le FLAM` and requires one original backup, an absent story
+and an affirmative live preview. The Rust service revalidates provenance
+before starting the copy.
 
 The metadata format version NEVER appears in a FLAM rendering — the wire
 omits the `metadataFormatVersion` key entirely for a profile that has no
@@ -499,8 +502,7 @@ are also folded into each card's accessible name.
 The device plays its stories in the order of its visible index (the
 `.pi` order on a Lunii — the order the child scrolls through on the
 wheel). That order is **editable in place** on any supported profile whose
-`reorderStories` capability is `true` (every Lunii cohort; FLAM stays
-`false`, its index write being unproven). A visible entry is then moved by
+`reorderStories` capability is `true` (every Lunii cohort and FLAM Gen1). A visible entry is then moved by
 carrying it to its new place — no per-entry arrow:
 
 - **Pointer.** Press an entry and carry it. Past a 6 px threshold the entry
@@ -1085,10 +1087,8 @@ The transfer state is **composed in Rust** and only **presented** by the panel.
 
 **Gate before mutation, fail-closed (AC2 / FR34).** The `WriteStory` capability is
 checked **before any write I/O**: the send is allowed only on a write-authorized
-cohort. In MVP Phase 1 the matrix wires writes for **Lunii Origine v1** and
-**Mid-Gen v2**; **V3 stays read-only** (active reverse-engineering, same rationale
-as import) and FLAM Gen1 is recognized with zero capability (its write stays ❌
-through the same gate). The `Envoyer vers la Lunii` CTA is therefore
+cohort. The matrix allows round trips on **Lunii Origine v1**,
+**Mid-Gen v2** and the source FLAM. V3 uses the archive path. The `Envoyer vers la Lunii` CTA is therefore
 **activable** — active ONLY on (write-authorized cohort + `Préparée` story + a
 single clear target), disabled everywhere else with a standardized
 `Envoi indisponible: …` reason. **No confirmation modal** is shown when the

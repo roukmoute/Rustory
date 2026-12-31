@@ -30,34 +30,33 @@ behavior is a bug.
 | Lunii | Origine v1 (fw 1.x / 2.x) | v3 | ✅ | ✅ | ✅ | ✅ (round-trip d'une histoire importée) |
 | Lunii | Mid-Gen v2 (fw 3.0 – 3.1) | v6 | ✅ | ✅ | ✅ | ✅ (round-trip d'une histoire importée) |
 | Lunii | V3 (fw 3.2.x +) | v7 | ✅ | ✅ | ❌ (RE actif — corruption risk) | ❌ (RE actif — même rationale que l'import) |
-| FLAM | Gen1 (flam_gen1) | — | ✅ | ✅ | ✅ | ❌ (écriture non prouvée — décisions de format sur matériel réel requises) |
+| FLAM | Gen1 (flam_gen1) | — | ✅ | ✅ | ✅ | ✅ (restauration sur le FLAM d’origine) |
 
-FLAM Gen1 is a **recognized** profile whose READ-side capabilities are
-activated line by line: library inventory, story inspection and story
-import are ✅ (their contract is the "FLAM library inventory & story
-import" section below), while every device WRITE stays ❌. The update
-flow (write semantics on an already-present pack, below) now EXISTS
-without activating FLAM writes: the write column only flips once the
-FLAM on-device format decisions are proven on real hardware (see the
-deferred-work ledger) — a flow existing family-generically never
-weakens the gate. Its metadata format column stays `—`:
-the internal structure of `.mdf` is not publicly documented and Rustory
-refuses to invent a version byte (see the FLAM recognition markers
-below). The general rule stays in force for any FUTURE zero-capability
-profile: recognition proves the device is officially known (the panel
-renders `Appareil reconnu — {famille}`, never a lying `Profil non
-supporté`) while every operation stays ❌ until support activates them
-line by line — recognition and capability are separate facts.
+For a FLAM, the transfer service requires both provenance fields to match.
+The backup must come from the connected FLAM and its bytes must match its
+stored checksum. The device identifier is independent of the story list.
+A transfer writes to a staging directory and publishes the full UUID under
+`str/` before updating `etc/library/list`. There is no Lunii `.pi` file.
+A deletion reverses that order. The last story may be removed.
+A reorder must be an exact permutation of the visible UUIDs. All three
+operations use the same mount lock and refuse ambiguous or malformed lists.
+Rustory invalidates only the derived `usr/0/library.cache` after publication.
 
-Beyond the four MVP columns, three later mutations follow the same
-line-by-line discipline: `deleteStory` (delist + remove a pack), `sendArchive`
-(send a STUdio `.zip` pack) and `reorderStories` (rewrite the visible index
-order — see "Reordering the wheel order" below). All three are open on every
-Lunii cohort and closed on FLAM Gen1.
+On Linux, closing a writable file on the FLAM's FAT volume mounted with
+`flush` took about 100 ms per file in USB tests. Rustory copies files in
+order, checks their contents and calls `sync_all` on each one. Up to eight
+workers close those synchronized files while the next file is copied.
+The writer waits for every close before syncing the staging tree, publishing
+the story or cleaning up a failed copy. The post-transfer verification still
+checks the full story. Lunii and non-Linux writes close files inline.
 
-The write column is wired by the transfer flow: `WriteStory` is `true` for
-**Origine v1** and **Mid-Gen v2**, and stays `false` for **V3** (device-write
-reverse-engineering is still active — same rationale as import) and **FLAM**. The
+The UI keeps the detected family during a refresh to avoid reading the entire
+story again. It waits for the current FLAM background scan to settle or time
+out before polling again. Explicit refreshes stay available.
+
+`deleteStory` and `reorderStories` are available on both families.
+`sendArchive` (STUdio ZIP) is available on Lunii only. On Lunii,
+`WriteStory` is available on Origine v1 and Mid-Gen v2. The
 realistic MVP write is the **round-trip of an imported story** (re-writing the
 opaque pack bytes back to the device, zero decryption); a native story has no
 device-format pack and is not transferable through that path — but it is sent
@@ -68,6 +67,8 @@ the `bt`), on V3 under the device's own content key. The single "Envoyer vers
 la Lunii" gesture picks the path by the story: a transferable story on a
 `WriteStory` device takes the round-trip, every other sendable story takes
 the pack engine.
+
+The command layer allows 20 seconds for a cold inventory read and up to four hours per FLAM USB copy or verification. The Lunii copy limit remains five minutes.
 
 The writer reports **progress** (bytes / files copied) during the measurable
 content-copy step so the UI can show an honest fraction — a named phase otherwise,
@@ -262,11 +263,10 @@ deferred until the format is confirmed on physical hardware; the single
 conservative `Gen1` cohort (`flam_gen1`) covers every recognized FLAM
 until then.
 
-Auto-mount note: the udisks2 auto-mount filter (stage 1 above) stays
-Lunii-only (the "STM" drive signature). A FLAM volume relies on the
-desktop session's own auto-mount, a manual mount, or
-`RUSTORY_DEVICE_MOUNT_ROOTS` — an assumed, documented limit until the
-FLAM USB bridge signature is confirmed on real hardware.
+Linux auto-mount also recognizes an unmounted VFAT filesystem on
+the FLAM USB bridge (`303a:819e` in sysfs). Rustory checks the FLAM
+markers after mounting. Manual mounts and `RUSTORY_DEVICE_MOUNT_ROOTS`
+remain supported.
 
 ## Library Inventory
 
@@ -481,8 +481,7 @@ observations in the `o-daneel/Lunii.QT` project (`pkg/api/device_flam.py`:
 `str/` and `str.hidden/` story base dirs, `etc/library/` holding the text
 index files `list` and `list.hidden`, story folders named by full
 lowercase UUID, ciphered content) — the same OSS reference as the FLAM
-recognition markers, and like them NOT yet confirmed on physical
-hardware. Every behavior below is therefore fail-closed: if real
+recognition markers, with the visible layout confirmed on a physical FLAM running 2.4.2. Every behavior below is therefore fail-closed: if real
 hardware diverges, the worst outcome is an EMPTY inventory or an
 explicit typed refusal (`pack_missing` / `pack_invalid`) — never a
 corruption, never a mount write, never a lying success.
@@ -508,7 +507,7 @@ the device library contains.
 | Index entry without its folder | surfaced as `Contenu incomplet` (visible, not importable) — the index stays authoritative |
 | Folder without an index entry | INVISIBLE (never invented into the inventory — symmetric with the Lunii orphan rule) |
 | Order | the index order is preserved, visible entries first |
-| Budget | the shared 5 s read budget, checked between entries |
+| Budget | the shared 20 s read budget, checked between entries |
 
 ### Story import (raw & OPAQUE — structural validation only)
 
@@ -598,7 +597,7 @@ verdict on an unconfirmed device. The `deviceProfile` axis and its
 (ready for a future device-format validation) but have no live emitter in MVP
 Phase 1 — exactly like the `media` / `filesystem` axes. The validation verdict
 NEVER consults `WriteStory` — transfer activation stays governed by that gate
-(write-authorized for V1/V2, `false` for V3/FLAM in MVP Phase 1) and is orthogonal
+(authorized for V1/V2 and same-device FLAM restores, closed on V3) and is orthogonal
 to the verdict: a `présumée transférable` verdict never enables the send by itself
 (preparation + the write gate do).
 
@@ -624,7 +623,7 @@ Read vs. write coherence (story transfer): the transfer step
 transfer would need; the transfer writes it to the device. The `WriteStory`
 capability is checked **before any write I/O** (fail-closed): a re-scan + identity
 guard confirm the requested device, then `check_operation_allowed(profile,
-WriteStory)` must pass — `true` only for Origine v1 / Mid-Gen v2, never V3 / FLAM.
+WriteStory)` must pass. It covers Origine v1, Mid-Gen v2 and same-device FLAM restores.
 
 The writer reuses the safe-write pattern from import: stage on the device volume
 (`tempdir_in` at the mount root, never `app_data_dir`) → copy the opaque pack bytes
@@ -724,7 +723,7 @@ panel re-offer `Relancer` after an app restart (see
 [ui-states.md#Transfer Resume Contract](./ui-states.md)) introduces **no new
 `SupportedOperation`**. A `Relancer` re-runs the WHOLE transfer cycle through the
 same `start_transfer_story` path, so it reuses the `WriteStory` gate unchanged
-(write-authorized for Origine v1 / Mid-Gen v2, refused for V3 / FLAM) with a FRESH
+(Origine v1, Mid-Gen v2 and same-device FLAM restores) with a FRESH
 device identity re-validated before any write — never the stored, now-stale
 `device_identifier`. Reading / writing / purging the memory is a local SQLite
 operation, gated by nothing device-side.
@@ -783,7 +782,7 @@ that the gate behavior matches the published policy.
 
 `DeleteStory` authorizes ONE kind of device mutation: delisting a pack from
 the device's index and removing its content folder. It is `true` for every
-Lunii cohort and `false` for FLAM Gen1. One story (`delete_device_story`) and
+Lunii cohort and FLAM Gen1. One story (`delete_device_story`) and
 several in one gesture (`delete_device_stories`) follow the same contract
 (`application::device::delete`):
 
@@ -972,7 +971,7 @@ authorizes ONE device mutation — rewriting the visible pack index (`.pi`
 on a Lunii) in a new order, the order the device plays / the child scrolls
 through. It is `true` for every Lunii cohort (Origine v1, Mid-Gen v2, V3 —
 the index rewrite is the exact write already proven by the delete and send
-flows) and `false` for FLAM Gen1 (its text index write is unproven).
+flows) and for FLAM Gen1, which uses `etc/library/list`.
 
 Contract of `reorder_device_stories` (`application::device::reorder_device_stories`):
 
@@ -1284,7 +1283,7 @@ Provenance: acceptance records a `story_local_imports` row with
 requirement — never an absolute path), `artifact_checksum` = SHA-256 of the
 manifest bytes, the derived import state and its findings summary. A folder
 whose NAME cannot be carried as a sober provenance source (no real UTF-8
-basename, a name over the length bound or containing `/` `\` `:` / control
+basename, a name over the length bound or containing `/` `` `:` / control
 characters / only blanks) is refused as an honest TRANSPORT error
 (`file_read` / `folder_name`) BEFORE any read — never disguised as a manifest
 problem: the `Envelope × Blocking` cell of the matrix keeps meaning exactly
