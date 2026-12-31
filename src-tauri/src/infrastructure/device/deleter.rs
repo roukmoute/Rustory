@@ -1,7 +1,8 @@
-//! Deletes a story already present on a Lunii volume — the inverse of the
+//! Deletes a story already present on a supported volume — the inverse of the
 //! [`writer`](super::writer). No decryption, no format knowledge: deleting only
-//! removes opaque bytes the device already held, so it is cohort-agnostic (it
-//! works on V3 exactly like V1/V2).
+//! removes opaque bytes the device already held. The Lunii sequence below works
+//! on V3 exactly like V1/V2; [`flam`] handles FLAM text indexes and full UUID
+//! directories, including deletion of the last visible story.
 //!
 //! Safety contract — the MIRROR of the writer's "files first, index second":
 //!   1. acquire the per-mount write lock (shared with the writer, so a delete
@@ -32,13 +33,17 @@ use std::fs;
 use std::path::Path;
 
 use crate::domain::device::{
-    parse_pack_index, LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER, LUNII_HIDDEN_INDEX_MARKER,
+    parse_pack_index, DeviceFamily, LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER,
+    LUNII_HIDDEN_INDEX_MARKER,
 };
 use crate::domain::transfer::{
     pack_uuid_bytes, remove_pack_uuid, short_id_from_pack_uuid, TransferFailureCause,
 };
 
 use super::writer::{fsync_dir, mount_write_lock, read_pi, write_pi_atomically};
+
+#[path = "flam_deleter.rs"]
+mod flam;
 
 /// What a delete CONSTATED. After `Deleted` and `NotPresent` the story is not
 /// on the device's list; after `LastPackKept` it still is, untouched.
@@ -50,7 +55,7 @@ pub enum DeleteOutcome {
     /// The UUID was not in the index — nothing to delete (a re-issued delete, or
     /// a stale selection after a concurrent re-read).
     NotPresent,
-    /// The UUID is the ONLY pack the index lists: nothing was written. An
+    /// The UUID is the ONLY pack a Lunii visible index lists: nothing was written. An
     /// emptied `.pi` reads as a volume whose device markers are incomplete —
     /// the device could no longer be identified, added to or deleted from.
     LastPackKept,
@@ -81,6 +86,20 @@ pub trait DevicePackDeleter: Send + Sync + 'static {
         mount_path: &Path,
         pack_uuid: &str,
     ) -> Result<DeleteOutcome, DeleteFailure>;
+
+    /// Dispatch using the freshly scanned family. Legacy implementations only
+    /// know the Lunii layout and must never apply it to another family.
+    fn delete_pack_for_family(
+        &self,
+        mount_path: &Path,
+        pack_uuid: &str,
+        family: DeviceFamily,
+    ) -> Result<DeleteOutcome, DeleteFailure> {
+        match family {
+            DeviceFamily::Lunii => self.delete_pack(mount_path, pack_uuid),
+            DeviceFamily::Flam => Err(clean(TransferFailureCause::WriteRejected)),
+        }
+    }
 }
 
 /// Production deleter: atomic `.pi` rewrite + no-follow content removal + fsync.
@@ -88,6 +107,18 @@ pub trait DevicePackDeleter: Send + Sync + 'static {
 pub struct SystemDevicePackDeleter;
 
 impl DevicePackDeleter for SystemDevicePackDeleter {
+    fn delete_pack_for_family(
+        &self,
+        mount_path: &Path,
+        pack_uuid: &str,
+        family: DeviceFamily,
+    ) -> Result<DeleteOutcome, DeleteFailure> {
+        match family {
+            DeviceFamily::Lunii => self.delete_pack(mount_path, pack_uuid),
+            DeviceFamily::Flam => flam::delete_pack(mount_path, pack_uuid),
+        }
+    }
+
     fn delete_pack(
         &self,
         mount_path: &Path,

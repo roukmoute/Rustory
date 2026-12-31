@@ -16,6 +16,7 @@ pub mod catalog_source;
 pub mod cipher;
 pub mod cipher_v1v2;
 pub mod deleter;
+pub(crate) mod flam_index;
 pub mod library_reader;
 pub mod pack_assembly;
 pub mod pack_reader;

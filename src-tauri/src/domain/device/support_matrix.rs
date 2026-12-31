@@ -215,12 +215,7 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
             write_story: OperationSupport::NotAvailable {
                 reason: FLAM_WRITE_UNPROVEN_REASON,
             },
-            // Deletion on a real FLAM is unproven (different mount/index
-            // specifics than Lunii) — kept closed with the same frozen reason
-            // until validated on hardware.
-            delete_story: OperationSupport::NotAvailable {
-                reason: FLAM_WRITE_UNPROVEN_REASON,
-            },
+            delete_story: OperationSupport::Available,
             // The archive-send pipeline is Lunii-V3-specific (AES `.md`
             // key, `.content` layout) — nothing exists for FLAM.
             send_archive: OperationSupport::NotAvailable {
@@ -355,6 +350,7 @@ mod tests {
         assert!(ops.read_library);
         assert!(ops.inspect_story);
         assert!(ops.import_story);
+        assert!(ops.delete_story);
         assert!(!ops.write_story);
         assert!(!ops.send_archive);
         let line = official_device_support_matrix()

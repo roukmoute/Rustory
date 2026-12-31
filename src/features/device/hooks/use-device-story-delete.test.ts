@@ -59,6 +59,22 @@ describe("useDeviceStoryDelete", () => {
     expect(onDeleted).not.toHaveBeenCalled();
   });
 
+  it("refreshes a changed index when removing the folder failed", async () => {
+    vi.mocked(deleteDeviceStory).mockRejectedValueOnce({
+      ...RUST_ERROR,
+      details: { source: "delete_rejected", cause: "cleanup_incomplete" },
+    });
+    const onDeleted = vi.fn();
+    const onIncomplete = vi.fn();
+    const { result } = renderHook(() => useDeviceStoryDelete({ onDeleted, onIncomplete }));
+    await act(async () => {
+      await result.current.triggerDelete(DEVICE_ID, PACK_UUID);
+    });
+    expect(result.current.status.kind).toBe("failed");
+    expect(onDeleted).not.toHaveBeenCalled();
+    expect(onIncomplete).toHaveBeenCalledTimes(1);
+  });
+
   it("swallows a re-entrant trigger while a delete is in flight", async () => {
     let release: (() => void) | null = null;
     vi.mocked(deleteDeviceStory).mockImplementation(

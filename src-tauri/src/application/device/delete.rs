@@ -5,7 +5,7 @@
 //!
 //! 1. authoritative re-scan at engagement time (identity + capability gate —
 //!    the inspection snapshot is never trusted),
-//! 2. delist the pack from `.pi` then remove its content folder, via the
+//! 2. delist the pack from its family's index then remove its content folder, via the
 //!    [`DevicePackDeleter`] (INDEX FIRST, CONTENT SECOND).
 //!
 //! A batch is ONE engagement: the device is re-scanned and gated once, then
@@ -26,7 +26,9 @@ use std::path::PathBuf;
 use crate::domain::device::{DeviceFamily, DeviceProfile, FirmwareCohort, SupportedOperation};
 use crate::domain::shared::AppError;
 use crate::domain::transfer::TransferFailureCause;
-use crate::infrastructure::device::{DeleteOutcome, DevicePackDeleter, DeviceScanner};
+use crate::infrastructure::device::{
+    DeleteFailure, DeleteOutcome, DevicePackDeleter, DeviceScanner,
+};
 
 use super::{check_operation_allowed, resolve_connected_lunii, ConnectedLuniiOutcome};
 
@@ -40,8 +42,9 @@ pub struct DeleteDeviceStoryRequest {
 
 /// Result of a settled delete, echoed to the UI. `was_present` is `false` when
 /// the pack was already absent (a re-issued delete, or a stale selection) — an
-/// idempotent no-op success, not an error. The ONLY story a device lists is
-/// never deleted: that is a refusal ([`last_story_kept_error`]), not a result. `family` / `firmware_cohort` come
+/// idempotent no-op success, not an error. The ONLY story a Lunii lists is
+/// never deleted: that is a refusal ([`last_story_kept_error`]), not a result.
+/// A FLAM may keep an empty library. `family` / `firmware_cohort` come
 /// from the re-scanned profile and feed the diagnostic event only (they never
 /// cross the wire — the outcome DTO stays family-neutral).
 #[derive(Debug, Clone)]
@@ -64,7 +67,7 @@ pub struct DeleteDeviceStoriesRequest {
 /// What became of one pack of a batch delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceStoryDeletion {
-    /// Delisted from `.pi`, its content folder removed.
+    /// Delisted from the device's index, its content folder removed.
     Deleted,
     /// Already absent from the device: an idempotent no-op, not an error.
     NotPresent,
@@ -111,7 +114,7 @@ pub fn delete_device_story(
 
     // 3. Delist + remove content (INDEX FIRST). Idempotent: an unlisted UUID is
     //    a no-op success (`was_present = false`).
-    match deleter.delete_pack(&mount_path, &request.pack_uuid) {
+    match deleter.delete_pack_for_family(&mount_path, &request.pack_uuid, profile.family) {
         Ok(DeleteOutcome::LastPackKept) => Err(last_story_kept_error()),
         Ok(outcome) => Ok(DeletedDeviceStory {
             pack_uuid: request.pack_uuid.clone(),
@@ -119,7 +122,7 @@ pub fn delete_device_story(
             family: profile.family,
             firmware_cohort: profile.firmware_cohort,
         }),
-        Err(failure) => Err(delete_rejected_error(failure.cause)),
+        Err(failure) => Err(delete_rejected_error(failure)),
     }
 }
 
@@ -154,7 +157,8 @@ pub fn delete_device_stories(
         }
         // Each deletion is the single delete's own atomic sequence: INDEX
         // FIRST, CONTENT SECOND, under the mount's write lock.
-        let deletion = match deleter.delete_pack(&mount_path, pack_uuid) {
+        let deletion = match deleter.delete_pack_for_family(&mount_path, pack_uuid, profile.family)
+        {
             Ok(DeleteOutcome::Deleted) => DeviceStoryDeletion::Deleted,
             Ok(DeleteOutcome::NotPresent) => DeviceStoryDeletion::NotPresent,
             Ok(DeleteOutcome::LastPackKept) => {
@@ -162,7 +166,7 @@ pub fn delete_device_stories(
                 DeviceStoryDeletion::Failed
             }
             Err(rejected) => {
-                failure = Some(delete_rejected_error(rejected.cause));
+                failure = Some(delete_rejected_error(rejected));
                 DeviceStoryDeletion::Failed
             }
         };
@@ -210,7 +214,7 @@ fn resolve_deletable_device(
     };
 
     // 2. Fail-closed gate BEFORE any device mutation. A profile that may not
-    //    delete (e.g. FLAM) refuses here with DEVICE_UNSUPPORTED / capability_gate.
+    //    delete refuses here with DEVICE_UNSUPPORTED / capability_gate.
     check_operation_allowed(&profile, SupportedOperation::DeleteStory)?;
 
     Ok((profile, mount_path))
@@ -239,9 +243,19 @@ fn last_story_kept_error() -> AppError {
     }))
 }
 
-fn delete_rejected_error(cause: TransferFailureCause) -> AppError {
+fn delete_rejected_error(failure: DeleteFailure) -> AppError {
+    if failure.reached_device_mutation {
+        return AppError::device_delete_failed(
+            "L’histoire a été retirée de la liste, mais certains fichiers peuvent encore occuper de la place.",
+            "Vérifie l’espace libre après avoir reconnecté l’appareil.",
+        )
+        .with_details(serde_json::json!({
+            "source": "delete_rejected",
+            "cause": "cleanup_incomplete",
+        }));
+    }
     // Coarse, PII-free cause tag (no path, no raw OS message).
-    let cause_tag = match cause {
+    let cause_tag = match failure.cause {
         TransferFailureCause::WriteRejected => "write_rejected",
         TransferFailureCause::Interrupted => "interrupted",
         _ => "other",
@@ -260,7 +274,8 @@ fn delete_rejected_error(cause: TransferFailureCause) -> AppError {
 mod tests {
     use super::*;
     use crate::infrastructure::device::{
-        compute_device_identifier, DeleteOutcome, MockDevicePackDeleter, MockDeviceScanner,
+        compute_device_identifier, CandidateFacts, DeleteOutcome, DeviceCandidate,
+        DeviceScanReport, MockDevicePackDeleter, MockDeviceScanner, SystemDevicePackDeleter,
     };
 
     /// Metadata version 7 classifies as Lunii V3 — the cohort whose matrix line
@@ -505,33 +520,205 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_refuses_before_any_write_on_a_profile_that_may_not_delete() {
-        // A FLAM is recognized, but its matrix closes `delete_story`. Its
-        // identifier is read the way the application does, so the refusal
-        // below is the gate's and not an identity mismatch.
-        let probe = MockDeviceScanner::new();
-        probe.enqueue_supported_flam();
-        let device_identifier = match resolve_connected_lunii(&probe, budget())
-            .expect("scan")
-            .outcome
-        {
-            ConnectedLuniiOutcome::Supported(profile) => profile.device_identifier,
-            _ => panic!("a conforming FLAM classifies as supported"),
-        };
+    fn a_batch_refuses_before_any_write_on_an_unsupported_device() {
         let scanner = MockDeviceScanner::new();
-        scanner.enqueue_supported_flam();
+        scanner.enqueue_unsupported_metadata(255);
         let deleter = MockDevicePackDeleter::new();
-        let request = DeleteDeviceStoriesRequest {
-            device_identifier,
-            pack_uuids: vec![PACK_UUID.to_string()],
-        };
 
-        let err = delete_device_stories(&scanner, &deleter, &request, budget(), &mut |_| {})
-            .expect_err("the capability gate refuses");
+        let err =
+            delete_device_stories(&scanner, &deleter, &batch_request(), budget(), &mut |_| {})
+                .expect_err("an unsupported device cannot be mutated");
         assert_eq!(
-            serde_json::to_value(&err).unwrap()["code"],
-            "DEVICE_UNSUPPORTED"
+            serde_json::to_value(&err).unwrap()["details"]["cause"],
+            "device_unsupported"
         );
         assert_eq!(deleter.call_count(), 0);
+    }
+
+    #[test]
+    fn incomplete_removal_reports_the_index_change_without_claiming_reclaimed_space() {
+        let err = delete_rejected_error(DeleteFailure {
+            cause: TransferFailureCause::WriteRejected,
+            reached_device_mutation: true,
+        });
+        assert!(err.message.contains("retirée de la liste"));
+        assert_eq!(err.details.unwrap()["cause"], "cleanup_incomplete");
+    }
+
+    fn flam_fixture(visible: &[&str], hidden: &[&str]) -> tempfile::TempDir {
+        use crate::domain::device::{FLAM_HIDDEN_LIBRARY_INDEX_REL, FLAM_LIBRARY_INDEX_REL};
+        let directory = tempfile::tempdir().unwrap();
+        let mount = directory.path();
+        std::fs::create_dir_all(mount.join("etc/library")).unwrap();
+        std::fs::create_dir(mount.join("str")).unwrap();
+        std::fs::write(mount.join(".mdf"), b"MOCK_MDF").unwrap();
+        for (uuids, index, parent) in [
+            (visible, FLAM_LIBRARY_INDEX_REL, "str"),
+            (hidden, FLAM_HIDDEN_LIBRARY_INDEX_REL, "str.hidden"),
+        ] {
+            let contents: String = uuids.iter().map(|uuid| format!("{uuid}\n")).collect();
+            std::fs::write(mount.join(index), contents).unwrap();
+            for uuid in uuids {
+                let target = mount.join(parent).join(uuid);
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("payload"), b"opaque-story").unwrap();
+            }
+        }
+        directory
+    }
+
+    fn flam_scanner(mount: &std::path::Path) -> (MockDeviceScanner, String) {
+        let scanner = MockDeviceScanner::new();
+        scanner.enqueue(Ok(DeviceScanReport {
+            candidates: vec![DeviceCandidate {
+                mount_path: mount.to_path_buf(),
+                volume_serial: Some("FLAM_SERIAL".into()),
+                facts: CandidateFacts::Flam {
+                    mdf_payload: b"MOCK_MDF".to_vec(),
+                    has_str_dir: true,
+                    has_etc_dir: true,
+                },
+            }],
+            elapsed: Duration::from_millis(1),
+            truncated_due_to_timeout: false,
+        }));
+        let identifier = compute_device_identifier(b"MOCK_MDF", Some("FLAM_SERIAL"));
+        (scanner, identifier)
+    }
+
+    #[test]
+    fn the_real_deleter_removes_the_last_flam_story_after_the_authoritative_scan() {
+        let directory = flam_fixture(&[PACK_UUID], &[]);
+        let (scanner, device_identifier) = flam_scanner(directory.path());
+        let request = DeleteDeviceStoryRequest {
+            device_identifier,
+            pack_uuid: PACK_UUID.into(),
+        };
+
+        let result =
+            delete_device_story(&scanner, &SystemDevicePackDeleter, &request, budget()).unwrap();
+
+        assert!(result.was_present);
+        assert_eq!(result.family, DeviceFamily::Flam);
+        assert!(std::fs::read(directory.path().join("etc/library/list"))
+            .unwrap()
+            .is_empty());
+        assert!(!directory.path().join("str").join(PACK_UUID).exists());
+        assert!(directory.path().join("str").is_dir());
+
+        let (scanner, _) = flam_scanner(directory.path());
+        let repeated =
+            delete_device_story(&scanner, &SystemDevicePackDeleter, &request, budget()).unwrap();
+        assert!(!repeated.was_present);
+    }
+
+    #[test]
+    fn a_flam_batch_dispatches_visible_and_hidden_deletes_and_can_empty_both_lists() {
+        let directory = flam_fixture(&[PACK_UUID, SECOND_PACK], &[THIRD_PACK]);
+        let (scanner, device_identifier) = flam_scanner(directory.path());
+        let request = DeleteDeviceStoriesRequest {
+            device_identifier,
+            pack_uuids: vec![PACK_UUID.into(), THIRD_PACK.into(), SECOND_PACK.into()],
+        };
+        let mut settled = Vec::new();
+
+        let result = delete_device_stories(
+            &scanner,
+            &SystemDevicePackDeleter,
+            &request,
+            budget(),
+            &mut |count| settled.push(count),
+        )
+        .unwrap();
+
+        assert!(result.failure.is_none());
+        assert_eq!(result.family, DeviceFamily::Flam);
+        assert_eq!(result.count(DeviceStoryDeletion::Deleted), 3);
+        assert_eq!(settled, vec![1, 2, 3]);
+        for index in ["etc/library/list", "etc/library/list.hidden"] {
+            assert!(std::fs::read(directory.path().join(index))
+                .unwrap()
+                .is_empty());
+        }
+        for parent in ["str", "str.hidden"] {
+            assert_eq!(
+                std::fs::read_dir(directory.path().join(parent))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn a_flam_batch_reports_a_path_refusal_after_prior_deletes_without_attempting_later_stories() {
+        let directory = flam_fixture(&[PACK_UUID, SECOND_PACK, THIRD_PACK], &[]);
+        let invalid = directory.path().join("str").join(SECOND_PACK);
+        std::fs::remove_dir_all(&invalid).unwrap();
+        std::fs::write(&invalid, b"unrelated-file").unwrap();
+        let (scanner, device_identifier) = flam_scanner(directory.path());
+        let request = DeleteDeviceStoriesRequest {
+            device_identifier,
+            pack_uuids: vec![PACK_UUID.into(), SECOND_PACK.into(), THIRD_PACK.into()],
+        };
+        let mut settled = Vec::new();
+
+        let result = delete_device_stories(
+            &scanner,
+            &SystemDevicePackDeleter,
+            &request,
+            budget(),
+            &mut |count| settled.push(count),
+        )
+        .unwrap();
+
+        assert_eq!(
+            deletions(&result),
+            vec![
+                (PACK_UUID, DeviceStoryDeletion::Deleted),
+                (SECOND_PACK, DeviceStoryDeletion::Failed),
+                (THIRD_PACK, DeviceStoryDeletion::NotAttempted),
+            ]
+        );
+        assert_eq!(settled, vec![1, 2]);
+        assert_eq!(
+            serde_json::to_value(result.failure.unwrap()).unwrap()["details"]["cause"],
+            "write_rejected"
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("etc/library/list")).unwrap(),
+            format!("{SECOND_PACK}\n{THIRD_PACK}\n").as_bytes()
+        );
+        assert_eq!(std::fs::read(invalid).unwrap(), b"unrelated-file");
+        assert_eq!(
+            std::fs::read(
+                directory
+                    .path()
+                    .join("str")
+                    .join(THIRD_PACK)
+                    .join("payload")
+            )
+            .unwrap(),
+            b"opaque-story"
+        );
+    }
+
+    #[test]
+    fn a_changed_flam_identity_is_refused_before_any_file_is_removed() {
+        let directory = flam_fixture(&[PACK_UUID], &[]);
+        let (scanner, _) = flam_scanner(directory.path());
+
+        let error = delete_device_story(&scanner, &SystemDevicePackDeleter, &request(), budget())
+            .unwrap_err();
+
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["details"]["cause"],
+            "identifier_mismatch"
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("etc/library/list")).unwrap(),
+            format!("{PACK_UUID}\n").as_bytes()
+        );
+        assert!(directory.path().join("str").join(PACK_UUID).is_dir());
     }
 }

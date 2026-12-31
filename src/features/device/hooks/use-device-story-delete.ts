@@ -28,6 +28,8 @@ export interface UseDeviceStoryDeleteOptions {
    *  the hook is still mounted. The route uses it to re-read the device
    *  inventory so the deleted entry disappears. */
   onDeleted?: (outcome: DeleteDeviceStoryOutcome) => void;
+  /** Refresh the inventory when delisting succeeded but cleanup failed. */
+  onIncomplete?: () => void;
 }
 
 /**
@@ -49,6 +51,8 @@ export function useDeviceStoryDelete(
     options?.onDeleted,
   );
   onDeletedRef.current = options?.onDeleted;
+  const onIncompleteRef = useRef(options?.onIncomplete);
+  onIncompleteRef.current = options?.onIncomplete;
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -74,7 +78,13 @@ export function useDeviceStoryDelete(
           outcome = await deleteDeviceStory({ deviceIdentifier, packUuid });
         } catch (err) {
           if (!mountedRef.current) return;
-          setStatus({ kind: "failed", error: toAppError(err) });
+          const error = toAppError(err);
+          setStatus({ kind: "failed", error });
+          const details = error.details;
+          if (details && typeof details === "object" && "cause" in details &&
+            details.cause === "cleanup_incomplete") {
+            onIncompleteRef.current?.();
+          }
           return;
         }
         if (!mountedRef.current) return;
