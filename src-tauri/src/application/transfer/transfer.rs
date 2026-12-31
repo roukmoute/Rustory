@@ -223,6 +223,7 @@ pub fn transfer_story(
 
     // A native story (no imported pack) has no device-format artifacts to write
     // back in MVP — refused BEFORE entering the transfer phase, no false start.
+    let write_budget = crate::application::device::usb_copy_budget(confirmed.family, write_budget);
     let Some(pack_uuid) = confirmed.pack_uuid.clone() else {
         return fail(
             emitter,
@@ -565,6 +566,8 @@ pub fn read_transfer_state(
         TransferPreflight::NotConfirmed(_) => return Ok(TransferStateView::Idle),
     };
 
+    let assembly_budget =
+        crate::application::device::usb_copy_budget(confirmed.family, assembly_budget);
     // The story must have passed validation, assemble cleanly and be a
     // transferable imported pack for a `Transferred` claim to be meaningful.
     if gate_prepare(&confirmed.blockers).is_err() {

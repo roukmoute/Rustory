@@ -6,12 +6,12 @@ import {
 } from "../../shared/ipc-contracts/device-library";
 
 /**
- * Upper bound for a device-library read. Sized to the Rust budget (5 s,
+ * Upper bound for a device-library read. Sized to the Rust budget (20 s,
  * which itself covers the authoritative re-scan plus the inventory read)
  * plus a 500 ms safety margin so the timer never fires before the Rust
  * side has had a chance to return.
  */
-export const READ_DEVICE_LIBRARY_TIMEOUT_MS = 5500;
+export const READ_DEVICE_LIBRARY_TIMEOUT_MS = 20_500;
 
 /** Discriminant emitted when {@link readDeviceLibrary} trips its timeout.
  *  Device-generic copy: the read path serves every readable family

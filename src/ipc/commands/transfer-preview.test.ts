@@ -110,6 +110,6 @@ describe("readTransferPreview", () => {
   });
 
   it("exposes a documented timeout default above the Rust budget", () => {
-    expect(READ_TRANSFER_PREVIEW_TIMEOUT_MS).toBe(5500);
+    expect(READ_TRANSFER_PREVIEW_TIMEOUT_MS).toBe(20_500);
   });
 });

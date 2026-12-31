@@ -44,17 +44,19 @@ pub const DEVICE_SCAN_BUDGET: Duration = Duration::from_millis(4000);
 
 /// Wall-clock budget for the device-library read. Covers the
 /// authoritative re-scan (auto-mount + sysinfo) AND the inventory read
-/// of `.pi` / `.pi.hidden` / `.content` at the mount path. Sized with a
+/// on the mount. A cold read on FLAM can take over 5 s. Sized with a
 /// margin under the front-end timer so the two cooperate without
 /// flapping.
-pub const DEVICE_LIBRARY_READ_BUDGET: Duration = Duration::from_millis(5000);
+pub const DEVICE_LIBRARY_READ_BUDGET: Duration = Duration::from_secs(20);
 
 /// Wall-clock budget for a device-story import. A pack can weigh
 /// hundreds of MB on a slow USB bus, so this budget is deliberately
 /// orders of magnitude above the read budgets. The frontend sets NO
 /// timer of its own (Rust owns the bound, like the export flow); the
 /// deadline is re-checked between files and between copy chunks.
-pub const IMPORT_DEVICE_STORY_BUDGET: Duration = Duration::from_secs(300);
+/// Only FLAM uses the full allowance. The transfer and import services
+/// cap Lunii copies at five minutes after the scanner identifies the family.
+pub const IMPORT_DEVICE_STORY_BUDGET: Duration = Duration::from_secs(4 * 3600);
 
 /// Wall-clock budget for a device-story delete. A delete is a small `.pi`
 /// rewrite plus a content-folder removal (no bulk copy), so a tighter bound
@@ -73,8 +75,7 @@ const MAX_REORDER_PACKS: usize = 4096;
 
 /// Wall-clock budget for a pack-archive send. A pack can weigh hundreds of
 /// MB and the whole pipeline (archive read, transcode, cipher, staged copy
-/// to a slow USB bus, fsync, promotion) runs inside it — same order of
-/// magnitude as the import budget, and Rust owns the bound (the frontend
+/// to a slow USB bus, fsync, promotion) runs inside it. Rust owns the bound (the frontend
 /// sets no timer of its own).
 pub const SEND_PACK_TO_DEVICE_BUDGET: Duration = Duration::from_secs(300);
 

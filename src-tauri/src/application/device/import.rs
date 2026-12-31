@@ -94,7 +94,8 @@ pub fn import_device_story(
     // 2. Authoritative re-scan at engagement time. The UI snapshot the
     //    user inspected is NOT trusted: identity and capability are
     //    re-proven against the live device.
-    let resolved = resolve_connected_lunii(scanner, remaining(started))?;
+    let resolved =
+        resolve_connected_lunii(scanner, remaining(started).min(Duration::from_secs(20)))?;
     let (profile, mount_path) = match resolved.outcome {
         ConnectedLuniiOutcome::Supported(profile) => {
             if profile.device_identifier != request.device_identifier {
@@ -154,7 +155,7 @@ pub fn import_device_story(
         &pack_ref,
         entry_hidden,
         staging.path(),
-        remaining(started),
+        super::usb_copy_budget(profile.family, budget).saturating_sub(started.elapsed()),
     )?;
 
     // 5. Atomic promotion. `imports/.staging` lives inside `imports/`,

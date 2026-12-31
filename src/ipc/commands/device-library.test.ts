@@ -110,6 +110,6 @@ describe("readDeviceLibrary", () => {
   });
 
   it("exposes a documented timeout default above the Rust budget", () => {
-    expect(READ_DEVICE_LIBRARY_TIMEOUT_MS).toBe(5500);
+    expect(READ_DEVICE_LIBRARY_TIMEOUT_MS).toBe(20_500);
   });
 });

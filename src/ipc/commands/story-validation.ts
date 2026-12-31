@@ -16,11 +16,11 @@ export interface ReadStoryValidationInput {
 }
 
 /**
- * Upper bound for a story-validation read. Sized to the Rust budget (5 s, which
+ * Upper bound for a story-validation read. Sized to the Rust budget (20 s, which
  * itself covers the authoritative re-scan plus the inventory read) plus a 500 ms
  * safety margin so the timer never fires before Rust has had a chance to return.
  */
-export const READ_STORY_VALIDATION_TIMEOUT_MS = 5500;
+export const READ_STORY_VALIDATION_TIMEOUT_MS = 20_500;
 
 /** Discriminant emitted when {@link readStoryValidation} trips its timeout.
  *  Family-correct: a Lunii keeps the historical next gesture VERBATIM,

@@ -306,7 +306,7 @@ pub async fn start_prepare_story(
                 &worker_story_id,
                 &requested,
                 DEVICE_LIBRARY_READ_BUDGET,
-                IMPORT_DEVICE_STORY_BUDGET,
+                std::time::Duration::from_secs(300),
                 &emitter,
             )
         })
@@ -393,7 +393,7 @@ pub async fn read_preparation_state(
             &app_data_dir,
             &story_id,
             DEVICE_LIBRARY_READ_BUDGET,
-            IMPORT_DEVICE_STORY_BUDGET,
+            std::time::Duration::from_secs(300),
         )
     })
     .await

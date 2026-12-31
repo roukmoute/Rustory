@@ -116,6 +116,6 @@ describe("readStoryValidation", () => {
   });
 
   it("exposes a documented timeout default above the Rust budget", () => {
-    expect(READ_STORY_VALIDATION_TIMEOUT_MS).toBe(5500);
+    expect(READ_STORY_VALIDATION_TIMEOUT_MS).toBe(20_500);
   });
 });

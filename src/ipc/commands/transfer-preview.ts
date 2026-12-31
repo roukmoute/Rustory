@@ -16,12 +16,12 @@ export interface ReadTransferPreviewInput {
 }
 
 /**
- * Upper bound for a transfer-preview read. Sized to the Rust budget (5 s,
+ * Upper bound for a transfer-preview read. Sized to the Rust budget (20 s,
  * which itself covers the authoritative re-scan plus the inventory read) plus
  * a 500 ms safety margin so the timer never fires before Rust has had a
  * chance to return.
  */
-export const READ_TRANSFER_PREVIEW_TIMEOUT_MS = 5500;
+export const READ_TRANSFER_PREVIEW_TIMEOUT_MS = 20_500;
 
 /** Discriminant emitted when {@link readTransferPreview} trips its timeout.
  *  Family-correct: a Lunii keeps the historical next gesture VERBATIM,

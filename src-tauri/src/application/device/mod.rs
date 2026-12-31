@@ -256,6 +256,16 @@ pub(crate) fn resolve_connected_lunii(
 /// (which the write may have consumed).
 const AFTER_WRITE_RESCAN_BUDGET: Duration = Duration::from_secs(15);
 
+/// Maximum duration of one copy or verification on a slow USB volume.
+/// The FLAM can take hours to copy a large native story. Keep the Lunii
+/// limit and any shorter deadline explicitly supplied by a caller.
+pub(crate) fn usb_copy_budget(family: DeviceFamily, limit: Duration) -> Duration {
+    match family {
+        DeviceFamily::Lunii => limit.min(Duration::from_secs(300)),
+        DeviceFamily::Flam => limit,
+    }
+}
+
 /// The identifier of the device mounted at `mount_path`, now that its pack
 /// index was written. A device's identifier follows that index — a pack
 /// added, removed or MOVED changes it — so a write hands back the identifier
