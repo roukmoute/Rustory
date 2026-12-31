@@ -61,13 +61,14 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 use crate::domain::device::{
-    pack_short_id, parse_pack_index, LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER,
+    pack_short_id, parse_pack_index, DeviceFamily, LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER,
     LUNII_PACK_UUID_BYTES, MAX_PACK_INDEX_BYTES,
 };
 use crate::domain::transfer::{
     append_pack_uuid, pack_uuid_bytes, PackWritePlan, TransferFailureCause, WriteOutcome,
 };
 
+mod close;
 mod flam;
 
 /// The application checks the import provenance before constructing this
@@ -288,7 +289,15 @@ impl DevicePackWriter for SystemDevicePackWriter {
             None => false,
         };
 
-        let staging = stage_pack(mount_path, source_pack_dir, plan, started, budget, progress)?;
+        let staging = stage_pack(
+            DeviceFamily::Lunii,
+            mount_path,
+            source_pack_dir,
+            plan,
+            started,
+            budget,
+            progress,
+        )?;
 
         // 3. Promote atomically. FILES FIRST: `.pi` is touched only afterwards.
         fs::create_dir_all(&content_dir).map_err(|_| clean(TransferFailureCause::WriteRejected))?;
@@ -391,6 +400,7 @@ impl DevicePackWriter for SystemDevicePackWriter {
 /// Both device layouts stage the same opaque manifest, verify every
 /// checksum while copying and make the result durable before publication.
 fn stage_pack(
+    family: DeviceFamily,
     mount_path: &Path,
     source_pack_dir: &Path,
     plan: &PackWritePlan,
@@ -403,40 +413,52 @@ fn stage_pack(
         .tempdir_in(mount_path)
         .map_err(|_| clean(TransferFailureCause::WriteRejected))?;
 
-    let mut buffer = vec![0u8; COPY_BUF_BYTES];
-    let bytes_total: u64 = plan.files.iter().map(|f| f.byte_len).sum();
-    let mut bytes_done: u64 = 0;
-    for file in &plan.files {
-        if started.elapsed() >= budget {
-            return Err(clean(TransferFailureCause::Interrupted));
-        }
-        let src = safe_rel_join(source_pack_dir, &file.rel_path).map_err(clean)?;
-        let dst = safe_rel_join(staging.path(), &file.rel_path).map_err(clean)?;
-        // A long copy can outlive the initial enumeration. Do not follow
-        // a directory swapped for a link inside either tree meanwhile.
-        if let Some((parent, _)) = file.rel_path.rsplit_once('/') {
-            let mut from = source_pack_dir.to_owned();
-            let mut to = staging.path().to_owned();
-            for component in parent.split('/') {
-                from.push(component);
-                to.push(component);
-                if !super::flam_index::real_dir(&from)
-                    || (!super::flam_index::real_dir(&to) && fs::create_dir(&to).is_err())
-                {
-                    return Err(clean(TransferFailureCause::WriteRejected));
+    let copy = |close: &mut dyn FnMut(File)| -> Result<(), WriteFailure> {
+        let mut buffer = vec![0u8; COPY_BUF_BYTES];
+        let bytes_total: u64 = plan.files.iter().map(|f| f.byte_len).sum();
+        let mut bytes_done: u64 = 0;
+        for file in &plan.files {
+            if started.elapsed() >= budget {
+                return Err(clean(TransferFailureCause::Interrupted));
+            }
+            let src = safe_rel_join(source_pack_dir, &file.rel_path).map_err(clean)?;
+            let dst = safe_rel_join(staging.path(), &file.rel_path).map_err(clean)?;
+            // A long copy can outlive the initial enumeration. Do not follow
+            // a directory swapped for a link inside either tree meanwhile.
+            if let Some((parent, _)) = file.rel_path.rsplit_once('/') {
+                let mut from = source_pack_dir.to_owned();
+                let mut to = staging.path().to_owned();
+                for component in parent.split('/') {
+                    from.push(component);
+                    to.push(component);
+                    if !super::flam_index::real_dir(&from)
+                        || (!super::flam_index::real_dir(&to) && fs::create_dir(&to).is_err())
+                    {
+                        return Err(clean(TransferFailureCause::WriteRejected));
+                    }
                 }
             }
+            let durable = copy_one_file(&src, &dst, &file.checksum, started, budget, &mut buffer)
+                .map_err(clean)?;
+            close(durable);
+            // Honest progress: report ONLY the measurable content copy, monotone
+            // and bounded by the total. All of this is pre-promotion (staging) →
+            // any failure above is `Failed`.
+            bytes_done = bytes_done.saturating_add(file.byte_len);
+            progress(WriteProgress {
+                bytes_done,
+                bytes_total,
+            });
         }
-        copy_one_file(&src, &dst, &file.checksum, started, budget, &mut buffer).map_err(clean)?;
-        // Honest progress: report ONLY the measurable content copy, monotone
-        // and bounded by the total. All of this is pre-promotion (staging) →
-        // any failure above is `Failed`.
-        bytes_done = bytes_done.saturating_add(file.byte_len);
-        progress(WriteProgress {
-            bytes_done,
-            bytes_total,
-        });
+
+        Ok(())
+    };
+    if cfg!(target_os = "linux") && family == DeviceFamily::Flam && plan.files.len() > 1 {
+        close::with_closers(plan.files.len(), copy)?;
+    } else {
+        copy(&mut drop)?;
     }
+
     // C3 — budget adherence "between steps": the copy loop above may have
     // exhausted the budget; refuse BEFORE the durability + indexing phase
     // (fsync → promote → index) rather than running it over budget.
@@ -544,7 +566,7 @@ fn copy_one_file(
     started: Instant,
     budget: Duration,
     buf: &mut [u8],
-) -> Result<(), TransferFailureCause> {
+) -> Result<File, TransferFailureCause> {
     let expected_meta =
         fs::symlink_metadata(src).map_err(|_| TransferFailureCause::WriteRejected)?;
     if !expected_meta.is_file() {
@@ -600,7 +622,7 @@ fn copy_one_file(
     if format!("{:x}", hasher.finalize()) != expected {
         return Err(TransferFailureCause::WriteRejected);
     }
-    Ok(())
+    Ok(writer)
 }
 
 /// Atomically write `bytes` to `.pi`: a temp file ON THE DEVICE VOLUME, fsynced,
@@ -1202,6 +1224,7 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         let progress = Mutex::new(Vec::new());
         let failure = stage_pack(
+            DeviceFamily::Flam,
             mount.path(),
             source.path(),
             &plan,

@@ -10,8 +10,8 @@ use super::{
     validate_rel_path, ExistingPackState, FlamRestore, WriteFailure, WriteOutcome, WriteProgress,
 };
 use crate::domain::device::{
-    is_canonical_pack_uuid, FLAM_HIDDEN_STORY_DIR, FLAM_PRIMARY_MARKER, FLAM_STORY_DIR,
-    MAX_METADATA_FILE_BYTES,
+    is_canonical_pack_uuid, DeviceFamily, FLAM_HIDDEN_STORY_DIR, FLAM_PRIMARY_MARKER,
+    FLAM_STORY_DIR, MAX_METADATA_FILE_BYTES,
 };
 use crate::domain::transfer::TransferFailureCause::{
     self, DeviceChanged, DevicePackUnprovable, Interrupted, WriteRejected,
@@ -104,7 +104,15 @@ pub(super) fn restore(
     // Check capacity before the copy. Re-read and merge any changes made
     // by the device during the copy before actually publishing the UUID.
     visible.append(uuid).map_err(clean)?;
-    let staging = stage_pack(mount, source, plan, started, budget, progress)?;
+    let staging = stage_pack(
+        DeviceFamily::Flam,
+        mount,
+        source,
+        plan,
+        started,
+        budget,
+        progress,
+    )?;
     let mut next = request.visible_index().map_err(clean)?;
     if next.contains(uuid) {
         return Err(clean(DevicePackUnprovable));
