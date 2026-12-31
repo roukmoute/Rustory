@@ -1,20 +1,30 @@
-//! Writes an assembled V3 pack (from [`assemble_v3_pack`]) onto a device
-//! volume — the LAST step of a V3 send.
+//! Writes an assembled pack (from [`assemble_v3_pack`]) onto a device
+//! volume — the LAST step of a send.
 //!
-//! Same atomic discipline as the round-trip [`writer`](super::writer), and the
-//! same shared per-mount lock (a send and a delete never race the `.pi`):
+//! The writer branches on the MOUNT: a FLAM volume (a `.mdf` marker) keeps
+//! its stories under `str/<FULL-UUID>/` and lists them in the text index
+//! `etc/library/list`; every other volume rides the V3 layout
+//! `.content/<SHORT_ID>` + the binary `.pi`. Same atomic discipline on both,
+//! and the same shared per-mount lock (a send and a delete never race the
+//! index):
 //!   1. stage every file under a temp dir ON the volume (so the promote
 //!      `rename` is same-filesystem/atomic), creating `rf/000` / `sf/000`.
 //!      Each file is created EXCLUSIVELY: one file of a pack never replaces
 //!      another, whatever names the volume holds for one;
 //!   2. fsync the staged tree;
-//!   3. if `.content/<SHORTID>` already exists, `rename` it aside (FR23-style),
-//!      then promote the staging by `rename`, fsync `.content`, remove the old;
-//!   4. **FILES FIRST, INDEX SECOND** — only then append the pack UUID to `.pi`.
+//!   3. if the pack folder already exists, `rename` it aside (FR23-style),
+//!      then promote the staging by `rename`, fsync the parent, remove the old;
+//!   4. **FILES FIRST, INDEX SECOND** — only then publish the pack UUID:
+//!      appended to `.pi` on a V3 volume, or persisted in the FLAM text
+//!      index (re-read fresh AFTER the promotion, on the current index,
+//!      exactly as the FLAM restore path does).
 //!
-//! An interruption leaves a swept-later staging/replaced residue and the `.pi`
-//! unchanged (the pack simply isn't listed) — never a `.pi` entry pointing at
-//! absent content.
+//! An interruption leaves a swept-later staging/replaced residue and the
+//! index unchanged (the pack simply isn't listed) — never an index entry
+//! pointing at absent content. On a FLAM volume a story already listed
+//! VISIBLE is replaced in place (the entry stays one, like the V3 replace);
+//! a story listed HIDDEN is refused — publishing a visible copy would show
+//! the story twice, and a send never repairs that ambiguity.
 //!
 //! [`assemble_v3_pack`]: super::pack_assembly::assemble_v3_pack
 
@@ -25,21 +35,36 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
-use crate::domain::device::{parse_pack_index, LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER};
+use crate::domain::device::{
+    is_canonical_pack_uuid, parse_pack_index, FLAM_PRIMARY_MARKER, FLAM_STORY_DIR,
+    LUNII_CONTENT_DIR, LUNII_DEVICE_ID_MARKER,
+};
 use crate::domain::transfer::{
     append_pack_uuid, pack_uuid_bytes, short_id_from_pack_uuid, TransferFailureCause,
 };
 
+use super::flam_index::read_indexes;
 use super::pack_assembly::AssembledFile;
 use super::writer::{
     fsync_dir, fsync_tree, mount_write_lock, promote, read_pi, safe_rel_join, write_pi_atomically,
     WriteProgress, DEVICE_REPLACED_PREFIX, DEVICE_STAGING_PREFIX,
 };
 
+/// Whether `mount_path` is a FLAM volume: a `.mdf` marker as a REGULAR file
+/// (no follow — a link is a mount the probe does not name). The V3 markers
+/// are never named `.mdf` and the FLAM's never `.md`, so the two families
+/// are told apart by the marker alone; a volume that is neither is not
+/// handed to this writer.
+fn is_flam_mount(mount_path: &Path) -> bool {
+    fs::symlink_metadata(mount_path.join(FLAM_PRIMARY_MARKER)).is_ok_and(|meta| meta.is_file())
+}
+
 /// Writes an assembled pack to a device. A trait keeps the application layer
 /// testable without a real volume.
 pub trait DeviceV3PackWriter: Send + Sync + 'static {
-    /// Writes `files` under `.content/<short_id>` and indexes the UUID. `progress`
+    /// Writes `files` in the layout the mount family uses — `.content/<short_id>`
+    /// on a V3 volume, `str/<pack-uuid>` on a FLAM — and publishes the UUID
+    /// in the family's index. `progress`
     /// is called during the measurable staging copy with a monotone
     /// [`WriteProgress`] (bounded by the file bytes total) — the honest signal a
     /// big-pack send needs so it never looks frozen.
@@ -263,6 +288,14 @@ impl DeviceV3PackWriter for SystemDeviceV3PackWriter {
     }
 
     fn pack_files(&self, mount_path: &Path, pack_uuid: &str) -> Option<Vec<(String, u64)>> {
+        // A FLAM lists its story by FULL UUID and keeps it in `str/`.
+        if is_flam_mount(mount_path) {
+            let (visible, _hidden) = read_indexes(mount_path).ok()?;
+            if !visible.contains(pack_uuid) {
+                return None;
+            }
+            return list_pack_files(&mount_path.join(FLAM_STORY_DIR).join(pack_uuid));
+        }
         let uuid_bytes = pack_uuid_bytes(pack_uuid)?;
         let short_id = short_id_from_pack_uuid(pack_uuid)?;
         // Listed on the wheel: a pack the index no longer names is gone for
@@ -285,10 +318,19 @@ impl DeviceV3PackWriter for SystemDeviceV3PackWriter {
         rel_path: &str,
         expected: &[u8],
     ) -> bool {
-        let Some(short_id) = short_id_from_pack_uuid(pack_uuid) else {
-            return false;
+        // The FLAM keeps the pack under its full canonical UUID; every
+        // other volume under the V3 SHORT_ID.
+        let root = if is_flam_mount(mount_path) {
+            if !is_canonical_pack_uuid(pack_uuid) {
+                return false;
+            }
+            mount_path.join(FLAM_STORY_DIR).join(pack_uuid)
+        } else {
+            let Some(short_id) = short_id_from_pack_uuid(pack_uuid) else {
+                return false;
+            };
+            mount_path.join(LUNII_CONTENT_DIR).join(short_id)
         };
-        let root = mount_path.join(LUNII_CONTENT_DIR).join(short_id);
         safe_rel_join(&root, rel_path)
             .ok()
             .is_some_and(|path| file_holds(&path, expected).unwrap_or(false))
@@ -302,12 +344,42 @@ impl DeviceV3PackWriter for SystemDeviceV3PackWriter {
         progress: &dyn Fn(WriteProgress),
     ) -> Result<(), TransferFailureCause> {
         let uuid_bytes = pack_uuid_bytes(pack_uuid).ok_or(TransferFailureCause::WriteRejected)?;
-        let short_id =
-            short_id_from_pack_uuid(pack_uuid).ok_or(TransferFailureCause::WriteRejected)?;
+        // A FLAM volume carries the pack under its FULL canonical UUID in
+        // `str/`; every other volume rides the V3 `.content/<SHORT_ID>`.
+        let flam = is_flam_mount(mount_path);
+        if flam && !is_canonical_pack_uuid(pack_uuid) {
+            return Err(TransferFailureCause::WriteRejected);
+        }
+        let short_id = if flam {
+            None
+        } else {
+            Some(short_id_from_pack_uuid(pack_uuid).ok_or(TransferFailureCause::WriteRejected)?)
+        };
 
         // Serialize against other writes/deletes on this mount (shared lock).
         let lock = mount_write_lock(mount_path);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        // A FLAM write validates the library layout and the CURRENT index
+        // before the copy — the text index is what the device shows. A
+        // story already listed HIDDEN is refused: publishing a visible copy
+        // would show it twice, and a send never repairs that ambiguity. A
+        // story already listed VISIBLE is replaced in place, exactly as the
+        // V3 path replaces its `.content/<short>` folder — the index append
+        // is idempotent, the entry stays one. The append here is the
+        // capacity check; the PUBLISH happens after the promotion.
+        if flam {
+            let stories = mount_path.join(FLAM_STORY_DIR);
+            fs::create_dir_all(&stories).map_err(|_| TransferFailureCause::WriteRejected)?;
+            let (mut visible, hidden) =
+                read_indexes(mount_path).map_err(|_| TransferFailureCause::WriteRejected)?;
+            if hidden.contains(pack_uuid) {
+                return Err(TransferFailureCause::WriteRejected);
+            }
+            visible
+                .append(pack_uuid)
+                .map_err(|_| TransferFailureCause::WriteRejected)?;
+        }
 
         // 1. Stage every file under a temp dir on the volume.
         let staging = Builder::new()
@@ -343,16 +415,23 @@ impl DeviceV3PackWriter for SystemDeviceV3PackWriter {
         // 2. Durability of the staged tree before any promotion.
         fsync_tree(staging.path()).map_err(|_| TransferFailureCause::WriteRejected)?;
 
-        let content_parent = mount_path.join(LUNII_CONTENT_DIR);
+        let content_parent = mount_path.join(if flam {
+            FLAM_STORY_DIR
+        } else {
+            LUNII_CONTENT_DIR
+        });
         fs::create_dir_all(&content_parent).map_err(|_| TransferFailureCause::WriteRejected)?;
-        let target = content_parent.join(&short_id);
+        // The V3 folder is the SHORT_ID; the FLAM folder is the pack's full
+        // canonical UUID — the very string the index lists.
+        let folder_name = short_id.as_deref().unwrap_or(pack_uuid);
+        let target = content_parent.join(folder_name);
 
-        // 3. If a pack already occupies the SHORT_ID, set it aside so the
+        // 3. If a pack already occupies the folder name, set it aside so the
         //    promote `rename` lands on a free name; remove it only AFTER the new
         //    content is promoted and durable.
         let set_aside = match fs::symlink_metadata(&target) {
             Ok(_) => {
-                let aside = content_parent.join(format!("{DEVICE_REPLACED_PREFIX}{short_id}"));
+                let aside = content_parent.join(format!("{DEVICE_REPLACED_PREFIX}{folder_name}"));
                 let _ = fs::remove_dir_all(&aside); // clear a prior residue
                 fs::rename(&target, &aside).map_err(|_| TransferFailureCause::WriteRejected)?;
                 Some(aside)
@@ -373,12 +452,35 @@ impl DeviceV3PackWriter for SystemDeviceV3PackWriter {
             let _ = fs::remove_dir_all(&aside);
         }
 
-        // 4. FILES FIRST, INDEX SECOND: append the UUID to `.pi` (idempotent).
-        let pi_path = mount_path.join(LUNII_DEVICE_ID_MARKER);
-        let current = read_pi(&pi_path)?;
-        let updated = append_pack_uuid(&current, &uuid_bytes);
-        if updated != current {
-            write_pi_atomically(mount_path, &pi_path, &updated)?;
+        // 4. FILES FIRST, INDEX SECOND: publish the pack UUID only after the
+        //    promotion is durable.
+        if flam {
+            // The FLAM persists the UUID on a FRESH read of the index, after
+            // the rename: the device may have touched the index during the
+            // copy, and a stale append would overwrite it. The re-read also
+            // re-validates the layout and re-refuses a story that has since
+            // been hidden. A VISIBLE listing is the in-place replace: the
+            // append below stays idempotent, the entry stays one.
+            let (visible, hidden) =
+                read_indexes(mount_path).map_err(|_| TransferFailureCause::WriteRejected)?;
+            if hidden.contains(pack_uuid) {
+                return Err(TransferFailureCause::WriteRejected);
+            }
+            let mut visible = visible;
+            visible
+                .append(pack_uuid)
+                .map_err(|_| TransferFailureCause::WriteRejected)?;
+            visible
+                .persist(mount_path)
+                .map_err(|_| TransferFailureCause::WriteRejected)?;
+        } else {
+            // Append the UUID to `.pi` (idempotent).
+            let pi_path = mount_path.join(LUNII_DEVICE_ID_MARKER);
+            let current = read_pi(&pi_path)?;
+            let updated = append_pack_uuid(&current, &uuid_bytes);
+            if updated != current {
+                write_pi_atomically(mount_path, &pi_path, &updated)?;
+            }
         }
         Ok(())
     }
@@ -387,7 +489,10 @@ impl DeviceV3PackWriter for SystemDeviceV3PackWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::device::parse_pack_index;
+    use crate::domain::device::{
+        parse_pack_index, FLAM_HIDDEN_LIBRARY_INDEX_REL, FLAM_LIBRARY_INDEX_REL, FLAM_STORY_DIR,
+    };
+    use crate::infrastructure::device::fixtures::temp_flam_mount;
     use tempfile::tempdir;
 
     const UUID: &str = "93ff05bf-2c00-4bca-bef0-2b779838693b";
@@ -872,5 +977,164 @@ mod tests {
             })
             .collect();
         assert!(residue.is_empty(), "the set-aside old pack was removed");
+    }
+
+    // ===== FLAM volume (a .mdf marker: the pack goes in str/<full uuid>
+    // and the index is the etc/library/list text file) =====
+
+    /// A FLAM volume holding the pack `UUID` as `files()` wrote it.
+    fn written_flam_volume() -> (tempfile::TempDir, std::path::PathBuf) {
+        let (dir, root) = temp_flam_mount();
+        SystemDeviceV3PackWriter
+            .write_pack(&root, UUID, &files(), &noop_progress)
+            .expect("write");
+        (dir, root)
+    }
+
+    #[test]
+    fn writes_the_flam_files_under_str_and_publishes_the_uuid_in_the_text_index() {
+        let (_guard, root) = temp_flam_mount();
+
+        SystemDeviceV3PackWriter
+            .write_pack(&root, UUID, &files(), &noop_progress)
+            .expect("write");
+
+        // The pack lives under str/<FULL-UUID>, not under a short id.
+        let content = root.join(FLAM_STORY_DIR).join(UUID);
+        assert_eq!(fs::read(content.join("ni")).unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            fs::read(content.join("rf/000/AAAA1234")).unwrap(),
+            vec![9; 10]
+        );
+        // …and the FULL UUID is what the story dir is named.
+        assert!(!root.join(FLAM_STORY_DIR).join(SHORT).exists());
+
+        // The text index lists the pack, one line.
+        assert_eq!(
+            fs::read_to_string(root.join(FLAM_LIBRARY_INDEX_REL)).unwrap(),
+            format!("{UUID}\n")
+        );
+
+        // The V3 markers are never created on a FLAM volume.
+        assert!(!root.join(LUNII_DEVICE_ID_MARKER).exists());
+        assert!(!root.join(LUNII_CONTENT_DIR).exists());
+        assert!(!root.join(FLAM_HIDDEN_LIBRARY_INDEX_REL).exists());
+
+        // And the write is visible to the lookup helpers.
+        assert!(SystemDeviceV3PackWriter.holds_pack(&root, UUID, &manifest_of(&files())));
+        let mut listed = SystemDeviceV3PackWriter
+            .pack_files(&root, UUID)
+            .expect("the pack is on the list");
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![("ni".to_string(), 3), ("rf/000/AAAA1234".to_string(), 10)]
+        );
+        assert!(SystemDeviceV3PackWriter.pack_file_holds(&root, UUID, "ni", &[1, 2, 3]));
+    }
+
+    #[test]
+    fn replacing_an_existing_flam_pack_swaps_the_content_and_keeps_one_index_entry() {
+        let (_guard, root) = written_flam_volume();
+        let new_files = vec![AssembledFile {
+            rel_path: "ni".into(),
+            bytes: vec![7, 7, 7, 7],
+        }];
+        SystemDeviceV3PackWriter
+            .write_pack(&root, UUID, &new_files, &noop_progress)
+            .expect("replace");
+
+        let content = root.join(FLAM_STORY_DIR).join(UUID);
+        assert_eq!(fs::read(content.join("ni")).unwrap(), vec![7, 7, 7, 7]);
+        // Old-only file is gone (full replacement, not a merge).
+        assert!(!content.join("rf/000/AAAA1234").exists());
+        // Still exactly one entry, and no set-aside residue in str/.
+        assert_eq!(
+            fs::read_to_string(root.join(FLAM_LIBRARY_INDEX_REL)).unwrap(),
+            format!("{UUID}\n")
+        );
+        let residue: Vec<_> = fs::read_dir(root.join(FLAM_STORY_DIR))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(DEVICE_REPLACED_PREFIX)
+            })
+            .collect();
+        assert!(residue.is_empty(), "the set-aside old pack was removed");
+    }
+
+    #[test]
+    fn a_flam_write_refuses_a_hidden_story_but_replaces_a_visible_one() {
+        // Already listed in the HIDDEN index: publishing a visible copy
+        // would show the story twice — refused, nothing written.
+        let (_guard, root) = temp_flam_mount();
+        fs::create_dir_all(root.join("etc/library")).unwrap();
+        fs::write(root.join(FLAM_LIBRARY_INDEX_REL), []).unwrap();
+        fs::write(root.join(FLAM_HIDDEN_LIBRARY_INDEX_REL), UUID).unwrap();
+        let refusal = SystemDeviceV3PackWriter
+            .write_pack(&root, UUID, &files(), &noop_progress)
+            .expect_err("a hidden story is never re-published visible");
+        assert_eq!(refusal, TransferFailureCause::WriteRejected);
+        assert!(fs::read_dir(root.join(FLAM_STORY_DIR)).unwrap().count() == 0);
+        assert_eq!(
+            fs::read_to_string(root.join(FLAM_HIDDEN_LIBRARY_INDEX_REL)).unwrap(),
+            UUID
+        );
+
+        // Already listed VISIBLE without its folder (a dangling entry):
+        // the send repairs the listing by writing the content, the entry
+        // stays one.
+        let (_guard, root) = temp_flam_mount();
+        fs::create_dir_all(root.join("etc/library")).unwrap();
+        fs::write(root.join(FLAM_LIBRARY_INDEX_REL), UUID).unwrap();
+        SystemDeviceV3PackWriter
+            .write_pack(&root, UUID, &files(), &noop_progress)
+            .expect("a dangling entry is repaired, not doubled");
+        assert_eq!(
+            fs::read_to_string(root.join(FLAM_LIBRARY_INDEX_REL)).unwrap(),
+            format!("{UUID}\n")
+        );
+        assert!(root.join(FLAM_STORY_DIR).join(UUID).join("ni").exists());
+
+        // A listed pack that keeps its folder: the send replaces it, the
+        // entry stays one — a re-send is not a refusal.
+        let (_guard, root) = written_flam_volume();
+        SystemDeviceV3PackWriter
+            .write_pack(&root, UUID, &files(), &noop_progress)
+            .expect("the same pack is replaced in place");
+        assert_eq!(
+            fs::read_to_string(root.join(FLAM_LIBRARY_INDEX_REL)).unwrap(),
+            format!("{UUID}\n")
+        );
+    }
+
+    #[test]
+    fn a_flam_hold_follows_the_text_list_and_the_full_uuid_folder() {
+        let (_guard, root) = written_flam_volume();
+        // The list no longer names the pack: for the device, the story is
+        // gone, whatever its folder still holds.
+        fs::write(root.join(FLAM_LIBRARY_INDEX_REL), []).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(&root, UUID, &manifest_of(&files())));
+        assert_eq!(SystemDeviceV3PackWriter.pack_files(&root, UUID), None);
+
+        // The folder is gone, the list still names the pack: no files to
+        // prove.
+        let (_guard, root) = written_flam_volume();
+        fs::remove_dir_all(root.join(FLAM_STORY_DIR).join(UUID)).unwrap();
+        assert!(!SystemDeviceV3PackWriter.holds_pack(&root, UUID, &manifest_of(&files())));
+        assert_eq!(SystemDeviceV3PackWriter.pack_files(&root, UUID), None);
+
+        // A pack the list does not name, one that is no pack identifier:
+        // nothing provably there.
+        let (_guard, root) = written_flam_volume();
+        let other = "93ff05bf-2c00-4bca-bef0-2b7798386900";
+        assert_eq!(SystemDeviceV3PackWriter.pack_files(&root, other), None);
+        assert_eq!(
+            SystemDeviceV3PackWriter.pack_files(&root, "not-a-uuid"),
+            None
+        );
+        assert!(!SystemDeviceV3PackWriter.pack_file_holds(&root, "not-a-uuid", "ni", &[1, 2, 3]));
     }
 }
