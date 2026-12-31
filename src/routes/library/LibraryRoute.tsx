@@ -605,7 +605,6 @@ export function LibraryRoute(): React.JSX.Element {
     deviceLabel,
     deviceReason,
     supportedOperations,
-    deviceFamily,
   } = mapDeviceForPanel(device.state, device.isRefreshing);
 
   // Derive the device whose library we may read: a supported device
@@ -617,6 +616,11 @@ export function LibraryRoute(): React.JSX.Element {
   // idle and issues no IPC.
   const effectiveDevice: ConnectedDeviceDto | null =
     device.state.kind === "ready" ? device.state.device : device.cached;
+  // A visible refresh changes the presentation to `scanning`, not the known
+  // device's identity. Keep its family until detection returns a new result:
+  // otherwise FLAM hydration would temporarily take the Lunii USB-read path.
+  const deviceFamily =
+    effectiveDevice?.kind === "supported" ? effectiveDevice.family : undefined;
   const readableDeviceId =
     effectiveDevice &&
     effectiveDevice.kind === "supported" &&

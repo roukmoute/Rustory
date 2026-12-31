@@ -41,14 +41,15 @@ const supported = {
 };
 
 // REAL Rust wire for a supported FLAM Gen1: the metadataFormatVersion
-// key is ABSENT (never null) and the matrix line carries the activated
-// read capabilities (write stays false) — mirrors the byte-for-byte
+// key is ABSENT (never null) and the matrix line allows restoration
+// of backups from this FLAM — mirrors the byte-for-byte
 // contract test (src-tauri/tests/contracts/device.rs).
 const supportedFlam = JSON.parse(
   '{"kind":"supported","family":"flam","firmwareCohort":"flamGen1",' +
     '"deviceIdentifier":"fedcba9876543210fedcba9876543210",' +
     '"supportedOperations":{"readLibrary":true,"inspectStory":true,' +
-    '"importStory":true,"writeStory":false}}',
+    '"importStory":true,"writeStory":true,"deleteStory":true,' +
+    '"sendArchive":false,"reorderStories":true}}',
 );
 
 function mockHandle(promise: Promise<unknown>): { promise: Promise<unknown>; cancel: () => void } {
@@ -104,11 +105,14 @@ describe("useConnectedLunii", () => {
         expect(device.firmwareCohort).toBe("flamGen1");
         // Absent key reads as undefined on the typed DTO — never null.
         expect(device.metadataFormatVersion).toBeUndefined();
-        // The FLAM Gen1 matrix line: read capabilities active, write closed.
+        // A native restore and an archive send are distinct capabilities.
         expect(device.supportedOperations.readLibrary).toBe(true);
         expect(device.supportedOperations.inspectStory).toBe(true);
         expect(device.supportedOperations.importStory).toBe(true);
-        expect(device.supportedOperations.writeStory).toBe(false);
+        expect(device.supportedOperations.writeStory).toBe(true);
+        expect(device.supportedOperations.sendArchive).toBe(false);
+        expect(device.supportedOperations.deleteStory).toBe(true);
+        expect(device.supportedOperations.reorderStories).toBe(true);
       }
     }
   });
@@ -345,5 +349,136 @@ describe("useConnectedLunii — silent background polling", () => {
   it("CONNECTED_LUNII_POLL_INTERVAL_MS is well under the NFR4 5s cap", () => {
     expect(CONNECTED_LUNII_POLL_INTERVAL_MS).toBeLessThan(5000);
     expect(CONNECTED_LUNII_POLL_INTERVAL_MS).toBeGreaterThanOrEqual(1000);
+  });
+});
+
+describe("useConnectedLunii — slow FLAM polling", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(readConnectedLunii).mockReset();
+    invalidateConnectedLuniiCache();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    invalidateConnectedLuniiCache();
+  });
+
+  it("waits for a slow FLAM poll, reports disconnection and detects the next device", async () => {
+    let resolvePoll!: (value: unknown) => void;
+    const slowPoll = mockHandle(new Promise((resolve) => { resolvePoll = resolve; }));
+    vi.mocked(readConnectedLunii)
+      .mockReturnValueOnce(mockHandle(Promise.resolve(supportedFlam)) as never)
+      .mockReturnValueOnce(slowPoll as never)
+      .mockReturnValue(mockHandle(Promise.resolve(supported)) as never);
+    const { result, unmount } = renderHook(() => useConnectedLunii());
+    await act(async () => {});
+
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(2);
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(2);
+    expect(slowPoll.cancel).not.toHaveBeenCalled();
+    expect(result.current.isRefreshing).toBe(false);
+
+    // The scan takes 3.5 s: longer than the cadence, below the IPC timeout.
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+      resolvePoll({ kind: "none" });
+    });
+    expect(result.current.state).toEqual({ kind: "ready", device: { kind: "none" } });
+    await act(async () => { vi.advanceTimersByTime(2500); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(3);
+    expect(result.current.state).toEqual({ kind: "ready", device: supported });
+    unmount();
+  });
+
+  it("keeps the old FLAM poll timeout alive after an explicit refresh and resumes polling when it rejects", async () => {
+    let rejectPoll!: (error: unknown) => void;
+    const slowPoll = mockHandle(new Promise((_, reject) => { rejectPoll = reject; }));
+    vi.mocked(readConnectedLunii)
+      .mockReturnValueOnce(mockHandle(Promise.resolve(supportedFlam)) as never)
+      .mockReturnValueOnce(slowPoll as never)
+      .mockReturnValueOnce(mockHandle(Promise.resolve({ kind: "none" })) as never)
+      .mockReturnValue(mockHandle(Promise.resolve(supportedFlam)) as never);
+    const { result, unmount } = renderHook(() => useConnectedLunii());
+    await act(async () => {});
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    await act(async () => { result.current.refresh(); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(3);
+    expect(slowPoll.cancel).not.toHaveBeenCalled();
+    expect(result.current.isRefreshing).toBe(false);
+    expect(result.current.state).toEqual({ kind: "ready", device: { kind: "none" } });
+
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(3);
+    expect(slowPoll.cancel).not.toHaveBeenCalled();
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+      rejectPoll(new Error("scan timeout"));
+    });
+    // The old timeout must not replace the explicit result with an error.
+    expect(result.current.state).toEqual({ kind: "ready", device: { kind: "none" } });
+    await act(async () => { vi.advanceTimersByTime(1500); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(4);
+    expect(result.current.state).toEqual({ kind: "ready", device: supportedFlam });
+    unmount();
+  });
+
+  it("resumes FLAM polling after a failed read without replacing the last known state", async () => {
+    let rejectPoll!: (error: unknown) => void;
+    vi.mocked(readConnectedLunii)
+      .mockReturnValueOnce(mockHandle(Promise.resolve(supportedFlam)) as never)
+      .mockReturnValueOnce(mockHandle(new Promise((_, reject) => { rejectPoll = reject; })) as never)
+      .mockReturnValue(mockHandle(Promise.resolve({ kind: "none" })) as never);
+    const { result, unmount } = renderHook(() => useConnectedLunii());
+    await act(async () => {});
+    await act(async () => { vi.advanceTimersByTime(6000); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(2);
+    await act(async () => { rejectPoll(new Error("scan unavailable")); });
+    expect(result.current.state).toEqual({ kind: "ready", device: supportedFlam });
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(3);
+    expect(result.current.state).toEqual({ kind: "ready", device: { kind: "none" } });
+    unmount();
+  });
+
+  it("retains a superseded FLAM poll for cleanup and ignores its late response after unmount", async () => {
+    let resolvePoll!: (value: unknown) => void;
+    const slowPoll = mockHandle(new Promise((resolve) => { resolvePoll = resolve; }));
+    vi.mocked(readConnectedLunii)
+      .mockReturnValueOnce(mockHandle(Promise.resolve(supportedFlam)) as never)
+      .mockReturnValueOnce(slowPoll as never)
+      .mockReturnValueOnce(mockHandle(Promise.resolve(supportedFlam)) as never)
+      .mockReturnValue(mockHandle(new Promise(() => {})) as never);
+    const first = renderHook(() => useConnectedLunii());
+    await act(async () => {});
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    await act(async () => { first.result.current.refresh(); });
+    expect(slowPoll.cancel).not.toHaveBeenCalled();
+    first.unmount();
+    expect(slowPoll.cancel).toHaveBeenCalledOnce();
+    await act(async () => {
+      vi.advanceTimersByTime(9000);
+      resolvePoll({ kind: "none" });
+    });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(3);
+    const next = renderHook(() => useConnectedLunii());
+    expect(next.result.current.state).toEqual({ kind: "ready", device: supportedFlam });
+    next.unmount();
+  });
+
+  it("preserves the existing superseding cadence for Lunii polls", async () => {
+    const slowPoll = mockHandle(new Promise(() => {}));
+    vi.mocked(readConnectedLunii)
+      .mockReturnValueOnce(mockHandle(Promise.resolve(supported)) as never)
+      .mockReturnValueOnce(slowPoll as never)
+      .mockReturnValue(mockHandle(Promise.resolve(supported)) as never);
+    const { unmount } = renderHook(() => useConnectedLunii());
+    await act(async () => {});
+    await act(async () => { vi.advanceTimersByTime(6000); });
+    expect(readConnectedLunii).toHaveBeenCalledTimes(3);
+    expect(slowPoll.cancel).toHaveBeenCalledOnce();
+    unmount();
   });
 });

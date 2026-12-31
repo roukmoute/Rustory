@@ -87,6 +87,12 @@ export function useConnectedLunii(): UseConnectedLunii {
   // leave `isRefreshing` stuck (the visible callback would see its
   // callId superseded and early-return without clearing the flag).
   const visibleInFlightRef = useRef(false);
+  // A slow FLAM scan can exceed the polling cadence. Do not supersede it
+  // with another background scan: cancel() only clears the IPC timer, it
+  // cannot stop Rust's device I/O. Explicit refreshes remain available.
+  // This guard lasts until the façade promise settles; after its timeout,
+  // the hook cannot observe whether the physical Rust read is still running.
+  const flamPollInFlightRef = useRef<number | null>(null);
 
   const load = useCallback((options?: { silent?: boolean }) => {
     const silent = options?.silent === true;
@@ -95,6 +101,7 @@ export function useConnectedLunii(): UseConnectedLunii {
     // visible result is more authoritative and resolves the same
     // state anyway.
     if (silent && visibleInFlightRef.current) return;
+    if (silent && flamPollInFlightRef.current !== null) return;
 
     const callId = ++activeCallRef.current;
     if (!silent) {
@@ -105,9 +112,10 @@ export function useConnectedLunii(): UseConnectedLunii {
       }
       setIsRefreshing(true);
       visibleInFlightRef.current = true;
-      // A visible refresh supersedes both prior silent and visible
-      // work — cancel both so their timer guards stop ticking.
-      if (silentCancelRef.current) {
+      // A visible refresh supersedes both results. Keep a pending FLAM
+      // poll's timeout alive: its guard must release even if Rust never
+      // answers. Retain its cancel handle for unmount cleanup.
+      if (silentCancelRef.current && flamPollInFlightRef.current === null) {
         silentCancelRef.current();
         silentCancelRef.current = null;
       }
@@ -127,6 +135,9 @@ export function useConnectedLunii(): UseConnectedLunii {
     const handle = readConnectedLunii();
     if (silent) {
       silentCancelRef.current = handle.cancel;
+      if (cachedDevice?.kind === "supported" && cachedDevice.family === "flam") {
+        flamPollInFlightRef.current = callId;
+      }
     } else {
       visibleCancelRef.current = handle.cancel;
     }
@@ -181,6 +192,14 @@ export function useConnectedLunii(): UseConnectedLunii {
         setIsRefreshing(false);
         visibleInFlightRef.current = false;
         visibleCancelRef.current = null;
+      })
+      .finally(() => {
+        // A visible refresh may have superseded the result, but the old
+        // FLAM poll still owns this guard until its façade promise settles.
+        if (flamPollInFlightRef.current === callId) {
+          flamPollInFlightRef.current = null;
+          silentCancelRef.current = null;
+        }
       });
   }, []);
 
@@ -202,6 +221,7 @@ export function useConnectedLunii(): UseConnectedLunii {
         silentCancelRef.current = null;
       }
       visibleInFlightRef.current = false;
+      flamPollInFlightRef.current = null;
     };
   }, [load]);
 

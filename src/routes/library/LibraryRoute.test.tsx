@@ -9221,6 +9221,62 @@ describe("<LibraryRoute />", () => {
     expect(mockReadTransfer).not.toHaveBeenCalled();
   });
 
+  it.each(["refresh", "remount"] as const)(
+    "keeps FLAM hydration local during a pending %s, then observes a real device change",
+    async (trigger) => {
+      const user = userEvent.setup();
+      mockGet.mockResolvedValue({
+        stories: [{ id: "s1", title: "Le soleil", transferable: true }],
+      });
+      mockDevice.mockResolvedValue(supportedFlam);
+      mockTransferPreview.mockResolvedValue({
+        ...readyNew,
+        deviceIdentifier: supportedFlam.deviceIdentifier,
+      });
+      mockReadTransferOutcome.mockResolvedValue({
+        storyId: "s1",
+        terminalKind: "verified",
+        message: "Copie vérifiée.",
+        userAction: "",
+        summary: { changed: "Copie vérifiée.", unchanged: "Les autres histoires sont inchangées." },
+        recordedAt: "2026-06-23T00:00:00.000Z",
+      });
+      const router = renderLibrary();
+      await user.click(await screen.findByRole("button", { name: "Le soleil" }));
+      await waitFor(() => expect(mockReadTransferOutcome).toHaveBeenCalledTimes(1));
+      expect(mockReadTransfer).not.toHaveBeenCalled();
+
+      let finishDetection!: (device: typeof supportedFlam | typeof writableOrigine) => void;
+      mockDevice.mockImplementationOnce(() => new Promise((resolve) => {
+        finishDetection = resolve;
+      }));
+      if (trigger === "refresh") {
+        const panel = openDetails();
+        await user.click(within(panel).getByRole("button", { name: /réessayer la détection/i }));
+      } else {
+        await act(() => router.navigate("/settings"));
+        await act(() => router.navigate("/library"));
+      }
+
+      // A remount revalidates the pair once; a visible refresh of the same
+      // device must not restart either read or hydrate its whole USB pack.
+      const readsWhileRefreshing = trigger === "refresh" ? 1 : 2;
+      await waitFor(() => expect(mockDevice).toHaveBeenCalledTimes(2));
+      expect(mockTransferPreview).toHaveBeenCalledTimes(readsWhileRefreshing);
+      expect(mockStoryValidation).toHaveBeenCalledTimes(readsWhileRefreshing);
+      expect(mockReadTransferOutcome).toHaveBeenCalledTimes(readsWhileRefreshing);
+      expect(mockReadTransfer).not.toHaveBeenCalled();
+
+      await act(async () => finishDetection(writableOrigine));
+      await waitFor(() => expect(mockReadTransfer).toHaveBeenCalledWith({
+        storyId: "s1",
+        deviceIdentifier: writableOrigine.deviceIdentifier,
+      }));
+      expect(mockTransferPreview).toHaveBeenCalledTimes(readsWhileRefreshing + 1);
+      expect(mockStoryValidation).toHaveBeenCalledTimes(readsWhileRefreshing + 1);
+    },
+  );
+
   const STORY_A = "0197a5d0-0000-7000-8000-00000000000a";
   const STORY_B = "0197a5d0-0000-7000-8000-00000000000b";
 
