@@ -1,4 +1,4 @@
-//! Send a pack TO a connected V3 device — the write flow behind the single
+//! Send a pack TO a connected device — the write flow behind the single
 //! "Envoyer vers la Lunii" gesture, fed by one of TWO sources:
 //!
 //! - [`send_archive_to_device`] — a STUdio-format pack archive (`.zip`, the
@@ -8,17 +8,19 @@
 //!   SYNTHESIZED from the story's structure (`domain::device::story_pack`)
 //!   and its assets read from the node-media store.
 //!
-//! Both compose the proven engine, per GENERATION: authoritative re-scan +
+//! Both compose the proven engine, per FAMILY: authoritative re-scan +
 //! `send_archive` gate → [`transcode_pack`] → per-asset DEVICE NORMALIZATION
 //! ([`to_device_image`] / [`to_device_audio`]: verbatim when already
 //! device-ready, converted/transcoded otherwise, refused when unprovable) →
-//! assembly for the device (with its `.md` — the V3 [`V3PackAssembler`],
-//! AES under the device's own content key, or the V1/V2
+//! assembly for the device (with its marker — the V3 [`V3PackAssembler`],
+//! AES under the device's own content key, the V1/V2
 //! [`V1V2PackAssembler`], XXTEA under the key every V1/V2 shares, the
-//! per-device key forging the `bt`) → [`DeviceV3PackWriter`]. The flow
-//! re-keys the ciphering for the TARGET device (its own `.md`), so a pack
-//! made for one device plays on another. Synchronous by design (the command
-//! hands it to `spawn_blocking`).
+//! per-device key forging the `bt`, or the FLAM [`FlamPackAssembler`], the
+//! V3 512-region AES under the `.mdf`'s own word-swapped key/IV plus the
+//! FLAM-only `info` / `img/thumbnail.lif` files, no `bt`) →
+//! [`DeviceV3PackWriter`]. The flow re-keys the ciphering for the TARGET
+//! device (its own marker), so a pack made for one device plays on
+//! another. Synchronous by design (the command hands it to `spawn_blocking`).
 //!
 //! A story the device ALREADY holds as it is now is not written again, and
 //! a send finds that out in one of two ways ([`HeldProof`]):
@@ -42,8 +44,8 @@ use sha2::{Digest, Sha256};
 
 use crate::domain::device::{
     check_device_space, format_device_bytes, transcode_pack, DeviceFamily, DeviceProfile,
-    DeviceSpaceVerdict, FirmwareCohort, LuniiFirmwareCohort, StudioStoryPack, SupportedOperation,
-    TranscodedPack, LUNII_PRIMARY_MARKER,
+    DeviceSpaceVerdict, FirmwareCohort, FlamFirmwareCohort, LuniiFirmwareCohort, StudioStoryPack,
+    SupportedOperation, TranscodedPack, FLAM_PRIMARY_MARKER, LUNII_PRIMARY_MARKER,
 };
 use crate::domain::import::MAX_ARCHIVE_MEDIA_BYTES;
 use crate::domain::shared::AppError;
@@ -51,7 +53,8 @@ use crate::domain::transfer::short_id_from_pack_uuid;
 use crate::infrastructure::device::{
     audio_is_device_ready, compute_device_key, pack_manifest, to_device_audio, to_device_image,
     v3_media_rel_path, AssembledFile, AssetConvertError, DeviceScanner, DeviceV3PackWriter,
-    V1V2PackAssembler, V3MediaKind, V3PackAssembler, WriteProgress,
+    FlamPackAssembler, PackIdentity, V1V2PackAssembler, V3MediaKind, V3PackAssembler,
+    WriteProgress,
 };
 use crate::infrastructure::filesystem::{read_media, NodeMediaError, WEB_MAX_MEDIA_BYTES};
 
@@ -62,6 +65,9 @@ use super::{
 
 /// Entry name of the pack descriptor inside a structured archive.
 const STORY_JSON_NAME: &str = "story.json";
+/// The source's cover picture, when it offers one: the FLAM writes it
+/// (resized, LIF-encoded) as the story's `img/thumbnail.lif`.
+const THUMBNAIL_PNG_NAME: &str = "thumbnail.png";
 /// Assets live under this prefix (bare basename is a hand-made-zip fallback).
 const ASSETS_PREFIX: &str = "assets/";
 /// Byte bound on the descriptor (defensive, generous). A single ASSET is
@@ -358,26 +364,31 @@ fn pack_send_fingerprint(
     pack: &StudioStoryPack,
     source: &mut dyn PackAssetSource,
 ) -> Option<String> {
-    let pack_uuid = pack_entry_uuid(pack)?;
     let transcoded = transcode_pack(pack).ok()?;
-    source_fingerprint(&pack_uuid, &transcoded, source)
+    source_fingerprint(pack, &transcoded, source)
 }
 
 /// Bumped whenever the SAME source would be WRITTEN DIFFERENTLY — a change
 /// to the graph transcoding, to the image or audio normalization, to the
-/// pack assembly. Every fingerprint then differs from the ones remembered,
-/// and each story is sent once more instead of being wrongly skipped.
-const SEND_PIPELINE_VERSION: &[u8] = b"rustory-send-1";
+/// pack assembly, to the fields the fingerprint sums up (the `rustory-send-2`
+/// bump added the pack's title, author and cover identity: they are written
+/// on the FLAM, so a change to them is a change to the write). Every
+/// fingerprint then differs from the ones remembered, and each story is
+/// compared once more instead of being wrongly skipped.
+const SEND_PIPELINE_VERSION: &[u8] = b"rustory-send-2";
 
 /// What a send is built FROM, summed up in one SHA-256 (lowercase hex): the
 /// pack's identity, its transcoded graph (the four index files, the night
-/// mode), and for each media the name it takes on the device and the
-/// IDENTITY of its source bytes ([`PackAssetSource::asset_identity`]).
-/// Computed before any media is read or converted, so it is cheap however
-/// big the pack is. `None` when a media has no identity (it is missing, or
-/// its source cannot tell): such a send is never skipped.
+/// mode), the pack's title, author and cover identity (the FLAM `info`
+/// file and `img/thumbnail.lif` are written from them — a change to any of
+/// them is a change to the write), and for each media the name it takes on
+/// the device and the IDENTITY of its source bytes
+/// ([`PackAssetSource::asset_identity`]). Computed before any media is
+/// read or converted, so it is cheap however big the pack is. `None` when a
+/// media has no identity (it is missing, or its source cannot tell): such a
+/// send is never skipped.
 fn source_fingerprint(
-    pack_uuid: &str,
+    pack: &StudioStoryPack,
     transcoded: &TranscodedPack,
     source: &mut dyn PackAssetSource,
 ) -> Option<String> {
@@ -386,6 +397,7 @@ fn source_fingerprint(
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     }
+    let pack_uuid = pack_entry_uuid(pack)?;
     let mut hasher = Sha256::new();
     field(&mut hasher, SEND_PIPELINE_VERSION);
     field(&mut hasher, pack_uuid.as_bytes());
@@ -394,6 +406,17 @@ fn source_fingerprint(
     field(&mut hasher, &transcoded.ri);
     field(&mut hasher, &transcoded.si);
     field(&mut hasher, &[u8::from(transcoded.night_mode)]);
+    // The FLAM `info` file (title + author) and its cover: written on the
+    // device, so their absence and their change must both show.
+    if let Some(title) = &pack.title {
+        field(&mut hasher, title.as_bytes());
+    }
+    if let Some(author) = &pack.author {
+        field(&mut hasher, author.as_bytes());
+    }
+    if let Some(identity) = source.asset_identity(THUMBNAIL_PNG_NAME) {
+        field(&mut hasher, identity.as_bytes());
+    }
     for (kind, assets) in [
         (b"images".as_slice(), &transcoded.images),
         (b"audios".as_slice(), &transcoded.audios),
@@ -504,22 +527,32 @@ pub(crate) trait PackAssetSource {
     }
 }
 
-/// The pack's files AS THE RECEIVING GENERATION HOLDS THEM: V3 (AES `.md`
-/// key + IV, the SNU-forged 32-byte `bt`) and V1/V2 (the shared XXTEA key,
-/// no padding, the per-device-key `bt` forged from the ciphered `ri`) both
-/// answer the same two questions — the index files of a pack, and the file
-/// of one media — so the send engine branches on the generation exactly
-/// once, at the `.md`.
+/// The pack's files AS THE RECEIVING FAMILY HOLDS THEM: V3 (AES `.md` key +
+/// IV, the SNU-forged 32-byte `bt`), V1/V2 (the shared XXTEA key, no
+/// padding, the per-device-key `bt` forged from the ciphered `ri`) and FLAM
+/// (the V3 512-region AES under the `.mdf`'s own word-swapped key/IV, the
+/// RAW 32-byte `key`, the `info` title/author file, the LIF thumbnail — no
+/// `bt`) all answer the same two questions — the index files of a pack, and
+/// the file of one media — so the send engine branches on the family
+/// exactly once, at the device marker.
 enum PackAssembler {
     V3(V3PackAssembler),
     V1V2(V1V2PackAssembler),
+    Flam(FlamPackAssembler),
 }
 
 impl PackAssembler {
-    fn index_files(&self, transcoded: &TranscodedPack) -> Vec<AssembledFile> {
+    fn index_files(
+        &self,
+        transcoded: &TranscodedPack,
+        identity: &PackIdentity,
+    ) -> Vec<AssembledFile> {
         match self {
             Self::V3(assembler) => assembler.index_files(transcoded),
             Self::V1V2(assembler) => assembler.index_files(transcoded),
+            // The FLAM is the only family whose index files carry the
+            // pack's identity (title, author, thumbnail).
+            Self::Flam(assembler) => assembler.index_files(transcoded, identity),
         }
     }
 
@@ -527,6 +560,7 @@ impl PackAssembler {
         match self {
             Self::V3(assembler) => assembler.media_file(kind, device_name, bytes),
             Self::V1V2(assembler) => assembler.media_file(kind, device_name, bytes),
+            Self::Flam(assembler) => assembler.media_file(kind, device_name, bytes),
         }
     }
 }
@@ -547,17 +581,23 @@ fn send_pack(
     // Transcode the graph → binary index files + ordered asset lists.
     let transcoded = transcode_pack(pack).map_err(|_| pack_error("transcode"))?;
 
-    // The TARGET device's `.md`: it re-keys the pack for THIS device — a
-    // V3 one carries the content key + IV (+ the SNU the forged `bt` takes),
-    // a V1/V2 one the per-device key the forged `bt` is wrapped with — and
-    // it is what names the device from one send to the next (its identifier
-    // follows its pack index, its metadata does not).
-    let md = std::fs::read(mount_path.join(LUNII_PRIMARY_MARKER))
+    // The TARGET device's marker: it re-keys the pack for THIS device — a
+    // V3 `.md` carries the content key + IV (+ the SNU the forged `bt`
+    // takes), a V1/V2 one the per-device key the forged `bt` is wrapped
+    // with, a FLAM `.mdf` the story key/IV (+ the 32-byte `key` file) —
+    // and it is what names the device from one send to the next (its
+    // identifier follows its pack index, its metadata does not).
+    let marker_name = if profile.family == DeviceFamily::Flam {
+        FLAM_PRIMARY_MARKER
+    } else {
+        LUNII_PRIMARY_MARKER
+    };
+    let md = std::fs::read(mount_path.join(marker_name))
         .map_err(|_| device_write_error("md_unreadable"))?;
     let device_key = compute_device_key(&md);
 
     // What this send is built from, BEFORE any media is read or converted.
-    let fingerprint = source_fingerprint(&pack_uuid, &transcoded, source);
+    let fingerprint = source_fingerprint(pack, &transcoded, source);
 
     // Nothing to do: this very device was sent this very story, from the
     // same source, and still lists every file that send wrote.
@@ -604,12 +644,32 @@ fn send_pack(
                     .map_err(|_| device_write_error("md_unreadable"))?,
             )
         }
-        // Fail closed: the capability gate refuses these before a write — a
-        // FLAM cannot receive a pack archive — but if one ever reaches this
-        // point, refuse with the write error rather than guess an assembler.
-        _ => return Err(device_write_error("md_unreadable")),
+        FirmwareCohort::Flam(FlamFirmwareCohort::Gen1) => PackAssembler::Flam(
+            FlamPackAssembler::for_device(&md).map_err(|_| device_write_error("md_unreadable"))?,
+        ),
     };
-    let mut files = assembler.index_files(&transcoded);
+    // The identity the FLAM writes onto the device (its `info` file and
+    // `img/thumbnail.lif`): the pack's declared title/author — the planner
+    // rides the library title onto synthesized packs — and the source's
+    // `thumbnail.png`, when it has one. The other families ignore it. An
+    // absent thumbnail is skipped (a story without a picture still plays);
+    // an OVERSIZE one is refused like any other asset of the source.
+    let identity = match &assembler {
+        PackAssembler::Flam(_) => PackIdentity {
+            title: pack.title.clone(),
+            author: pack.author.clone(),
+            thumbnail: match source.read_asset(THUMBNAIL_PNG_NAME) {
+                Ok(bytes) => Some(bytes),
+                Err(AssetUnavailable::Missing) => None,
+                Err(AssetUnavailable::Oversize) => {
+                    return Err(source
+                        .unavailable_asset_error(THUMBNAIL_PNG_NAME, AssetUnavailable::Oversize))
+                }
+            },
+        },
+        _ => PackIdentity::default(),
+    };
+    let mut files = assembler.index_files(&transcoded, &identity);
     let index_file_count = files.len();
     let media = [
         (V3MediaKind::Image, &transcoded.images),
@@ -2891,6 +2951,67 @@ mod tests {
         assert_ne!(story_pack_send_fingerprint(&other_story), Some(fingerprint));
     }
 
+    #[test]
+    fn the_fingerprint_follows_the_title_the_author_and_the_cover() {
+        // The FLAM writes them on the device (its `info` file, its
+        // `img/thumbnail.lif`): a change to any of them is a change to the
+        // write, and must not settle as "already there".
+        let (_media, audio_name, image_name) = scratch_media_store();
+        let pack = scratch_story_pack(&audio_name, &image_name);
+        let base = story_pack_send_fingerprint(&pack).expect("a fingerprint");
+
+        let renamed = {
+            let mut renamed = pack.clone();
+            renamed.title = Some("Une autre histoire".into());
+            renamed
+        };
+        assert_ne!(story_pack_send_fingerprint(&renamed), Some(base.clone()));
+        let authored = {
+            let mut authored = pack.clone();
+            authored.author = Some("Quelqu'un".into());
+            authored
+        };
+        assert_ne!(story_pack_send_fingerprint(&authored), Some(base));
+
+        // Same for the archive, where the title is the story.json's and
+        // the cover an entry of the zip.
+        let dir = tempfile::tempdir().expect("dir");
+        let descriptor = one_sound_descriptor("son.mp3");
+        let titled = descriptor.replace("\"version\":1", "\"version\":1,\"title\":\"Alma\"");
+        let archive = |name: &str, descriptor: &str, cover: Option<&[u8]>| {
+            let path = dir.path().join(name);
+            let mut entries = vec![
+                ("story.json", descriptor.as_bytes()),
+                ("assets/son.mp3", b"un premier son"),
+            ];
+            if let Some(cover) = cover {
+                entries.push(("thumbnail.png", cover));
+            }
+            write_zip(&path, &entries);
+            path
+        };
+        let original = archive("a.zip", &descriptor, None);
+        let fingerprint = archive_send_fingerprint(&original).expect("a fingerprint");
+        assert_ne!(
+            archive_send_fingerprint(&archive("b.zip", &titled, None)),
+            Some(fingerprint.clone())
+        );
+        assert_ne!(
+            archive_send_fingerprint(&archive("c.zip", &descriptor, Some(b"une couverture"))),
+            Some(fingerprint.clone())
+        );
+        // A cover of the same name with other bytes: the archive's own
+        // checksum of the entry tells them apart.
+        assert_ne!(
+            archive_send_fingerprint(&archive(
+                "d.zip",
+                &descriptor,
+                Some(b"une autre couverture")
+            )),
+            Some(fingerprint)
+        );
+    }
+
     /// Write a zip holding `entries`, stored as they are.
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         use std::io::Write;
@@ -2975,13 +3096,10 @@ mod tests {
         let pack = scratch_story_pack(&audio_name, &image_name);
         let transcoded = transcode_pack(&pack).expect("transcode");
         let mut anonymous = Anonymous(MediaStoreSource::new(media.path().to_path_buf()));
-        assert_eq!(
-            source_fingerprint(STORY_ID, &transcoded, &mut anonymous),
-            None
-        );
+        assert_eq!(source_fingerprint(&pack, &transcoded, &mut anonymous), None);
         // The store itself does identify them.
         assert!(source_fingerprint(
-            STORY_ID,
+            &pack,
             &transcoded,
             &mut MediaStoreSource::new(media.path().to_path_buf())
         )

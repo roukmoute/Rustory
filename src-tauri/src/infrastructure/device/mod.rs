@@ -54,7 +54,8 @@ pub use deleter::{DeleteFailure, DeleteOutcome, DevicePackDeleter, SystemDeviceP
 pub use library_reader::{DeviceLibraryReader, SystemDeviceLibraryReader};
 pub use pack_assembly::{
     assemble_v1v2_pack, assemble_v3_pack, v3_media_rel_path, AssembleError, AssembledFile,
-    V1V2PackAssembler, V3MediaKind, V3PackAssembler, NIGHT_MODE_MARKER,
+    FlamPackAssembler, PackIdentity, V1V2PackAssembler, V3MediaKind, V3PackAssembler,
+    NIGHT_MODE_MARKER,
 };
 pub use pack_reader::{AcquiredPack, DevicePackReader, SystemDevicePackReader};
 pub use parser::{

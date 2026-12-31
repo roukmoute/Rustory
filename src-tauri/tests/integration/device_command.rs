@@ -172,26 +172,20 @@ fn fake_flam_mount_resolves_to_recognized_supported_wire_and_fully_gated_profile
         other => panic!("expected Supported, got {other:?}"),
     };
 
+    // The FLAM row is the matrix's most complete line: every operation,
+    // the archive send included, is allowed.
     for op in [
         SupportedOperation::ReadLibrary,
         SupportedOperation::InspectStory,
         SupportedOperation::ImportStory,
         SupportedOperation::WriteStory,
         SupportedOperation::DeleteStory,
+        SupportedOperation::SendArchive,
         SupportedOperation::ReorderStories,
     ] {
         check_operation_allowed(&profile, op)
             .unwrap_or_else(|e| panic!("{op:?} must be allowed for FLAM Gen1: {e:?}"));
     }
-    let err = match check_operation_allowed(&profile, SupportedOperation::SendArchive) {
-        Err(e) => e,
-        Ok(()) => panic!("SendArchive must stay refused for FLAM Gen1"),
-    };
-    let v = serde_json::to_value(&err).expect("ser");
-    assert_eq!(v["details"]["source"], "capability_gate");
-    assert_eq!(v["details"]["operation"], "send_archive");
-    assert_eq!(v["details"]["family"], "flam");
-    assert_eq!(v["details"]["firmware_cohort"], "flam_gen1");
 
     let dto = ConnectedDeviceDto::from_outcome(outcome);
     let v = serde_json::to_value(&dto).expect("ser");
@@ -202,6 +196,9 @@ fn fake_flam_mount_resolves_to_recognized_supported_wire_and_fully_gated_profile
     assert_eq!(v["supportedOperations"]["inspectStory"], true);
     assert_eq!(v["supportedOperations"]["importStory"], true);
     assert_eq!(v["supportedOperations"]["writeStory"], true);
+    assert_eq!(v["supportedOperations"]["deleteStory"], true);
+    assert_eq!(v["supportedOperations"]["sendArchive"], true);
+    assert_eq!(v["supportedOperations"]["reorderStories"], true);
     assert!(
         v.as_object()
             .expect("object")

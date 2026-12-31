@@ -429,7 +429,7 @@ mod tests {
                 let ops = p.supported_operations;
                 assert!(ops.read_library && ops.inspect_story && ops.import_story);
                 assert!(ops.write_story && ops.delete_story && ops.reorder_stories);
-                assert!(!ops.send_archive);
+                assert!(ops.send_archive);
             }
             other => panic!("expected Supported, got {other:?}"),
         }
@@ -749,6 +749,9 @@ mod tests {
 
     #[test]
     fn check_operation_allowed_matches_the_flam_gen1_matrix_line() {
+        // The FLAM row is the matrix's most complete line: the archive
+        // send opened with the proven import pipeline, so EVERY operation
+        // is allowed.
         let flam = build_flam_profile();
         for op in [
             SupportedOperation::ReadLibrary,
@@ -756,27 +759,12 @@ mod tests {
             SupportedOperation::ImportStory,
             SupportedOperation::WriteStory,
             SupportedOperation::DeleteStory,
+            SupportedOperation::SendArchive,
             SupportedOperation::ReorderStories,
         ] {
             check_operation_allowed(&flam, op)
                 .unwrap_or_else(|e| panic!("{op:?} must be allowed for FLAM Gen1: {e:?}"));
         }
-
-        let err = match check_operation_allowed(&flam, SupportedOperation::SendArchive) {
-            Err(e) => e,
-            Ok(()) => panic!("SendArchive must stay blocked for FLAM Gen1"),
-        };
-        let v = serde_json::to_value(&err).expect("ser");
-        assert_eq!(v["code"], "DEVICE_UNSUPPORTED");
-        assert_eq!(v["details"]["source"], "capability_gate");
-        assert_eq!(v["details"]["operation"], "send_archive");
-        assert_eq!(v["details"]["family"], "flam");
-        assert_eq!(v["details"]["firmware_cohort"], "flam_gen1");
-        assert!(err.message.contains("STUdio"));
-        assert!(
-            !err.user_action.as_deref().unwrap_or("").is_empty(),
-            "refusal needs a next gesture"
-        );
     }
 
     #[test]

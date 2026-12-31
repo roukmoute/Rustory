@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn assembles_the_flam_file_set_with_raw_key_and_flam_only_files() {
-        use image::{ImageEncoder, ImageFormat};
+        use image::ImageFormat;
 
         let json = r#"{
             "version":1,"title":"Café — Noël","nightModeAvailable":true,

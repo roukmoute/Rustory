@@ -113,9 +113,6 @@ pub struct DeviceSupportLine {
 /// both (same rationale as the documented matrix).
 const V3_REVERSE_ENGINEERING_REASON: &str = "Rétro-ingénierie du format en cours";
 
-const FLAM_ARCHIVE_REASON: &str =
-    "Le FLAM accepte uniquement ses propres sauvegardes dans Rustory.";
-
 /// THE official device support matrix of this distribution — activated
 /// line by line, never wholesale (every line carries its own
 /// justification, mirroring `device-support-profile.md`).
@@ -199,7 +196,18 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
         },
     },
     // A FLAM can restore an unchanged backup from this very device.
-    // The local source and device identity are gated in the transfer service.
+    // The local source and device identity are gated in the transfer
+    // service.
+    //
+    // The ARCHIVE-SEND opens on the same dedicated capability as V3:
+    // the FLAM import pipeline (the V3 512-region AES cipher under the
+    // device's OWN `.mdf` key/IV, word-swapped at cipher time; the RAW
+    // 32-byte `key` file; the `info` title/author file; the LIF
+    // thumbnail) is the one the STUdio tooling uses to push a story to
+    // the device, and it is cross-checked byte-for-byte against the
+    // reference (`Lunii.QT device_flam.py import_studio_zip`) and a real
+    // FLAM. It is a DISTINCT operation from `write_story` (the round-
+    // trip of an imported pack), which stays independently gated.
     DeviceSupportLine {
         family: DeviceFamily::Flam,
         cohort: FirmwareCohort::Flam(FlamFirmwareCohort::Gen1),
@@ -210,9 +218,7 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
             import_story: OperationSupport::Available,
             write_story: OperationSupport::Available,
             delete_story: OperationSupport::Available,
-            send_archive: OperationSupport::NotAvailable {
-                reason: FLAM_ARCHIVE_REASON,
-            },
+            send_archive: OperationSupport::Available,
             reorder_stories: OperationSupport::Available,
         },
     },
@@ -335,19 +341,20 @@ mod tests {
     }
 
     #[test]
-    fn official_matrix_flam_gen1_allows_restore_delete_and_reorder_but_not_studio_archives() {
+    fn official_matrix_flam_gen1_is_fully_enabled_including_the_archive_send() {
+        // The FLAM import pipeline (the STUdio-tool regime, byte-checked
+        // against the reference and a real device) opens the archive
+        // send on its OWN capability, exactly as on V3 — every cell is
+        // available, the FLAM row is the matrix's most complete line.
         let ops = supported_operations_for(FirmwareCohort::Flam(FlamFirmwareCohort::Gen1));
         assert!(ops.read_library && ops.inspect_story && ops.import_story);
         assert!(ops.write_story && ops.delete_story && ops.reorder_stories);
-        assert!(!ops.send_archive);
+        assert!(ops.send_archive);
         let line = official_device_support_matrix()
             .iter()
             .find(|line| line.family == DeviceFamily::Flam)
             .unwrap();
-        assert_eq!(
-            line.support.send_archive.reason(),
-            Some(FLAM_ARCHIVE_REASON)
-        );
+        assert!(line.support.send_archive.is_available());
     }
 
     #[test]

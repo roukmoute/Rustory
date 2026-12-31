@@ -398,6 +398,6 @@ mod tests {
         assert_eq!(v["supportedOperations"]["writeStory"], true);
         assert_eq!(v["supportedOperations"]["deleteStory"], true);
         assert_eq!(v["supportedOperations"]["reorderStories"], true);
-        assert_eq!(v["supportedOperations"]["sendArchive"], false);
+        assert_eq!(v["supportedOperations"]["sendArchive"], true);
     }
 }

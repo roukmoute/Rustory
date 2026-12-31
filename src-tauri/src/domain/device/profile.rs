@@ -506,12 +506,15 @@ mod tests {
     }
 
     #[test]
-    fn flam_gen1_profile_supports_restore_but_not_archive_send() {
+    fn flam_gen1_profile_supports_restore_and_the_archive_send() {
+        // The FLAM row is the matrix's most complete line: the archive
+        // send opened with the proven import pipeline (the `.mdf` key/IV,
+        // the RAW key file, the info + LIF files), on its own capability.
         let p = supported_profile(classify_flam(b"MDF", true, true, "id"));
         assert!(p
             .supported_operations
             .allows(SupportedOperation::WriteStory));
-        assert!(!p
+        assert!(p
             .supported_operations
             .allows(SupportedOperation::SendArchive));
     }

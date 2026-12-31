@@ -100,7 +100,7 @@ pub fn encode_flam_thumbnail_lif(png: &[u8]) -> Result<Vec<u8>, LifError> {
 
 #[cfg(test)]
 mod tests {
-    use image::{ImageEncoder, ImageFormat};
+    use image::ImageFormat;
 
     use super::*;
 

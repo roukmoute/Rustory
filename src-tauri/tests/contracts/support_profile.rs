@@ -167,22 +167,20 @@ fn device_limit_reasons_are_frozen_on_the_official_lines() {
         .find(|line| line.cohort == FirmwareCohort::Flam(FlamFirmwareCohort::Gen1))
         .expect("FLAM line");
     assert_eq!(flam.support.write_story.reason(), None);
-    assert_eq!(
-        flam.support.send_archive.reason(),
-        Some("Le FLAM accepte uniquement ses propres sauvegardes dans Rustory.")
-    );
-    // The archive-send cells carry NO reason on every Lunii cohort — the
+    // The archive-send cells carry NO reason on every cohort — the
     // dedicated pipeline is open (V1/V2: the shared XXTEA key + the
-    // per-device key on the forged `bt`; V3: the device's own AES key).
+    // per-device key on the forged `bt`; V3: the device's own AES key;
+    // FLAM: the `.mdf` key/IV, the RAW key file, the info + LIF files).
     for cohort in [
-        LuniiFirmwareCohort::OrigineV1,
-        LuniiFirmwareCohort::MidGenV2,
-        LuniiFirmwareCohort::V3,
+        FirmwareCohort::Lunii(LuniiFirmwareCohort::OrigineV1),
+        FirmwareCohort::Lunii(LuniiFirmwareCohort::MidGenV2),
+        FirmwareCohort::Lunii(LuniiFirmwareCohort::V3),
+        FirmwareCohort::Flam(FlamFirmwareCohort::Gen1),
     ] {
         let line = official_device_support_matrix()
             .iter()
-            .find(|line| line.cohort == FirmwareCohort::Lunii(cohort))
-            .expect("Lunii line");
+            .find(|line| line.cohort == cohort)
+            .expect("matrix line");
         assert_eq!(line.support.send_archive.reason(), None);
     }
 }

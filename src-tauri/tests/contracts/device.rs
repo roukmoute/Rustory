@@ -27,13 +27,15 @@ fn supported_flam_dto() -> ConnectedDeviceDto {
         firmware_cohort: FirmwareCohortDto::FlamGen1,
         metadata_format_version: None,
         device_identifier: "fedcba9876543210fedcba9876543210".into(),
+        // The FLAM row is the matrix's most complete line: every operation,
+        // the archive send included, is available.
         supported_operations: SupportedOperationsDto {
             read_library: true,
             inspect_story: true,
             import_story: true,
             write_story: true,
             delete_story: true,
-            send_archive: false,
+            send_archive: true,
             reorder_stories: true,
         },
     }
@@ -256,7 +258,7 @@ fn connected_device_supported_flam_wire_string_omits_version_key() {
          \"deviceIdentifier\":\"fedcba9876543210fedcba9876543210\",\
          \"supportedOperations\":{\"readLibrary\":true,\"inspectStory\":true,\
          \"importStory\":true,\"writeStory\":true,\"deleteStory\":true,\
-         \"sendArchive\":false,\"reorderStories\":true}}"
+         \"sendArchive\":true,\"reorderStories\":true}}"
     );
     assert!(!s.contains("metadataFormatVersion"));
     assert!(!s.contains("null"));
