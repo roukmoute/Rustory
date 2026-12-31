@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mockReadSupportProfile = vi.fn();
 const mockReadContentSourcePolicy = vi.fn();
 const mockGetVersion = vi.fn();
+const mockAppDataDir = vi.fn();
 const mockReadUpdateApplyPlan = vi.fn();
 const mockReadUpdateApplyState = vi.fn();
 const mockRefreshUpdateAvailability = vi.fn();
@@ -88,6 +89,10 @@ vi.mock("../../ipc/commands/import-export", async () => {
 
 vi.mock("@tauri-apps/api/app", () => ({
   getVersion: () => mockGetVersion(),
+}));
+
+vi.mock("@tauri-apps/api/path", () => ({
+  appDataDir: () => mockAppDataDir(),
 }));
 
 // The announcement-voice section has its own read and its own tests
@@ -297,6 +302,7 @@ function officialPolicy() {
 const LIBRARY_MARKER = "library-stub";
 const SUPPORT_DETAILS = "Compatibilité et informations";
 const UPDATE_DETAILS = "Version et mises à jour";
+const LOCATION_DETAILS = "Emplacement de la bibliothèque";
 
 function settingsDetails(name: string) {
   const summary = screen.getByText(name).closest("summary");
@@ -359,6 +365,7 @@ describe("<SettingsRoute />", () => {
     mockReadContentSourcePolicy.mockResolvedValue(officialPolicy());
     mockGetVersion.mockReset();
     mockGetVersion.mockResolvedValue("0.1.0");
+    mockAppDataDir.mockReset();
     mockReadUpdateApplyPlan.mockReset();
     mockReadUpdateApplyPlan.mockResolvedValue({
       mode: "integrated",
@@ -387,6 +394,59 @@ describe("<SettingsRoute />", () => {
       jobId: null,
       restartInviteFolded: false,
     });
+  });
+
+  it("only resolves the actual library folder on demand and copies the full Windows path", async () => {
+    const user = userEvent.setup();
+    const path = String.raw`D:\Données de Léa\Profil itinérant\fr.roukmoute.rustory`;
+    mockAppDataDir.mockResolvedValue(path);
+    renderSettings();
+    await screen.findByText("Version 0.1.0");
+    const { details, summary } = settingsDetails(LOCATION_DETAILS);
+    expect(details.open).toBe(false);
+    expect(mockAppDataDir).not.toHaveBeenCalled();
+    await user.click(summary);
+    expect(await within(details).findByText(path)).toBeVisible();
+    expect(within(details).getByText(/ferme Rustory puis copie ce dossier en entier/)).toBeVisible();
+    const copy = within(details).getByRole("button", { name: "Copier le chemin" });
+    await user.click(copy);
+    expect(await navigator.clipboard.readText()).toBe(path);
+    expect(await within(details).findByText("Chemin copié.")).toBeVisible();
+    expect(copy).toHaveFocus();
+  });
+
+  it("allows manual copying if clipboard access is refused", async () => {
+    const user = userEvent.setup();
+    const path = "/home/lou/.local/share/fr.roukmoute.rustory";
+    mockAppDataDir.mockResolvedValue(path);
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockRejectedValueOnce(new Error("denied"));
+    try {
+      renderSettings();
+      const { details, summary } = settingsDetails(LOCATION_DETAILS);
+      await user.click(summary);
+      await user.click(await within(details).findByRole("button", { name: "Copier le chemin" }));
+      expect(await within(details).findByText(/Copie le chemin manuellement/)).toBeVisible();
+      expect(within(details).getByText(path)).toBeVisible();
+      expect(within(details).queryByText("Chemin copié.")).toBeNull();
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("keeps a failed location lookup local and retries on reopening", async () => {
+    const user = userEvent.setup();
+    mockAppDataDir.mockRejectedValueOnce(new Error("private OS details"))
+      .mockResolvedValueOnce("/profile/Library/Application Support/fr.roukmoute.rustory");
+    renderSettings();
+    const { details, summary } = settingsDetails(LOCATION_DETAILS);
+    await user.click(summary);
+    expect(await within(details).findByText(/Impossible d’afficher le dossier/)).toBeVisible();
+    expect(screen.queryByText(/private OS details/)).toBeNull();
+    expect(within(details).queryByRole("button", { name: "Copier le chemin" })).toBeNull();
+    expect(screen.getByText("Version 0.1.0")).toBeVisible();
+    await user.click(summary);
+    await user.click(summary);
+    expect(await within(details).findByText(/Application Support/)).toBeVisible();
   });
 
   it("shows voices, catalogue and help while keeping informational sections folded by default", async () => {

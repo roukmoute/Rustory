@@ -1594,7 +1594,7 @@ l'appareil`.
 | `/library` | Shared `LibraryRoute` controller, local screen | Local stories with their selection actions and optional decision panel. |
 | `/device` | Shared `LibraryRoute` controller, device screen | Connected-device inventory and its own selection actions; explicit detection state when no inventory can be read. |
 | `/story/:storyId/edit` | `StoryEditRoute` | Resume a `brouillon local` for a library-owned story. No device call, no mutation at this stage. |
-| `/settings` | `SettingsRoute` | `Aide et réglages`, a standalone view with a compact header, voice and catalogue cards, then the `Compatibilité et informations` and `Version et mises à jour` disclosures (see `Support Profile Screen Contract`). Catalogue network access requires its explicit refresh action. |
+| `/settings` | `SettingsRoute` | `Aide et réglages`, a standalone view with a compact header, voice and catalogue cards, then the library location, updates and compatibility disclosures (see `Support Profile Screen Contract`). Catalogue network access requires its explicit refresh action. |
 | `*` | redirect to `/library` | Unknown paths bounce back to the library. |
 
 Rules:
@@ -2642,6 +2642,7 @@ detailed developer reference) and the internal target the existing
 | Route | `/settings` — the `settings` dominant context, a standalone settings view. |
 | Screen title | `<h1>` `Aide et réglages`; the `<main>` carries `aria-label="Aide et réglages"`. The title and return action form a compact header. |
 | Primary settings | `Voix des annonces` and `Catalogue officiel` occupy two columns on wide screens and one column on narrow screens. A short help entry keeps `Revoir l'accueil` available without repeating the welcome screen. |
+| Library location | Opening `Emplacement de la bibliothèque` resolves the current user's data directory via Tauri's `appDataDir()`. Only `Copier le chemin` writes to the clipboard. The path remains selectable if copying fails. A failed lookup shows a local status and reopening retries. The backup hint applies to the whole directory with Rustory closed. |
 | Voice presentation | The `settings` variant shows the current voice immediately; `Changer de voix` reveals the other voice choices and their existing actions. The `welcome` variant preserves its first-use presentation and voice choices. Both use the same voice state, selection, preview and download operations. |
 | Support disclosure | `Compatibilité et informations` is closed by default. Opening it reveals the same five fact groups. If either support read is unavailable, its existing calm status remains visible in the summary even while closed; opening it keeps the per-section details. |
 | Version summary | `Version {version}` remains visible in the `Version et mises à jour` summary via `getVersion()` (`@tauri-apps/api/app`, covered by `core:default`). It names the running version; if the read fails, this line is omitted rather than invented. |

@@ -23,12 +23,13 @@ import type { SupportProfile } from "../../shared/ipc-contracts/settings";
 import { Button, Icon } from "../../shared/ui";
 import { useUpdateShell } from "../../shell/state/update-shell-store";
 import { useUpdateApplyShell } from "../../shell/state/update-apply-shell-store";
+import { LibraryLocation } from "./LibraryLocation";
 
 import "./SettingsRoute.css";
 
 /**
- * `Aide et réglages` owns the catalogue, voices, updates and read-only
- * support profile in a standalone view on `/settings`.
+ * `Aide et réglages` owns the catalogue, voices, library location, updates
+ * and read-only support profile in a standalone view on `/settings`.
  *
  * Two INDEPENDENT pure reads feed the sections (`read_support_profile`
  * for devices + artifacts, `read_content_source_policy` reused
@@ -190,6 +191,7 @@ export function SettingsRoute(): React.JSX.Element {
           Revoir l'accueil
         </Button>
       </section>
+      <LibraryLocation />
       <details className="settings-route__disclosure" ref={updatesRef}>
         <summary
           aria-disabled={updateRunning || undefined}

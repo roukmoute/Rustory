@@ -1,6 +1,7 @@
 /** Development-only browser entry. All stories are fictional and every
  * mutation lives in memory until reload. Production uses index.html only. */
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { BaseDirectory } from "@tauri-apps/api/path";
 import { version } from "../../package.json";
 import {
   isLibraryOverviewDto,
@@ -338,6 +339,9 @@ mockIPC(
         return officialProfile();
       case "plugin:app|version":
         return version;
+      case "plugin:path|resolve_directory":
+        if (args.directory !== BaseDirectory.AppData) return unsupported(command);
+        return String.raw`C:\Users\Camille\AppData\Roaming\fr.roukmoute.rustory`;
       case "read_update_availability":
         return updateAvailability;
       case "read_update_apply_plan":

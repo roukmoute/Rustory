@@ -83,7 +83,8 @@ It exists to keep the same product concepts named the same way across:
 | Abandon a failed / incomplete transfer (action) | `Abandonner` | Returns to a stable library after a failed / incomplete transfer; the local draft stays intact | `annuler`, `cancel`, `supprimer` |
 | Supported local input/output | `artefact local supporté` | Project, archive, or local file explicitly supported by Rustory | `payload`, `package`, `blob` |
 | Availability policy | `profil de support` | Official support statement for devices and local artifacts | `matrix` in user-facing copy |
-| Settings screen (title + nav entry) | `Aide et réglages` | The `<h1>` and accessible main-region name of `/settings`, also the label of its permanent library navigation entry; uses a compact header, voice and catalogue cards, and disclosures for compatibility facts and updates | `Paramètres`, `Support` alone |
+| Settings screen (title + nav entry) | `Aide et réglages` | The `<h1>` and accessible main-region name of `/settings`, also the label of its permanent library navigation entry; uses a compact header, voice and catalogue cards, and disclosures for library location, updates and compatibility facts | `Paramètres`, `Support` alone |
+| Library location | `Emplacement de la bibliothèque` / `Copier le chemin` | Shows the local folder containing the stories, drafts and media. For a full backup, close Rustory and copy the whole folder. | `AppData` as a section title, copying a single database file as a full backup |
 | Support profile disclosure | `Compatibilité et informations` | Closed by default within `Aide et réglages`; reveals the existing five read-only support groups. An unavailable support read keeps its existing calm status visible in the summary | `matrice`, activation toggles |
 | Settings — running version summary | `Version {version}` | Visible in the `Version et mises à jour` summary, even while folded; carries the running app version via `getVersion()`. Omitted if that read fails — never invented | `v{version}` alone, build hashes |
 | Settings — updates disclosure | `Version et mises à jour` | Groups the existing status, explicit check and update actions. Opens for `updateAvailable`, `running`, `readyToRestart` or `failed`; opening it starts no operation, and folding it does not unmount the update components | automatic checking, downloading, installing or restarting on disclosure |
@@ -729,8 +730,9 @@ flow's defensive rendering, but only the RSS flow ever emits it.
   inventory. `Aucune histoire sur l'appareil` requires a successful inventory read.
 - `Aide et réglages` opens `/settings`: a compact header, `Voix des annonces`
   and `Catalogue officiel` cards in two columns (one on narrow screens), a short
-  `Revoir l'accueil` help entry, and the `Compatibilité et informations` and
-  `Version et mises à jour` disclosures. Compatibility starts folded; an
+  `Revoir l'accueil` help entry, and the `Emplacement de la bibliothèque`,
+  `Version et mises à jour` and `Compatibilité et informations` disclosures.
+  The location and compatibility sections start folded; an
   available update or a `running`, `readyToRestart` or `failed` apply state opens
   the update disclosure without starting an action. The current voice and running version stay easy
   to find; the other voice choices are behind `Changer de voix`.
