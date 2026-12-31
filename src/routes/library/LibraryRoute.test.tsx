@@ -3493,17 +3493,23 @@ describe("<LibraryRoute />", () => {
     expect(mockGet).toHaveBeenCalledTimes(1);
   });
 
-  it("lights the device-library section for a supported FLAM through the capability matrix alone", async () => {
-    // The FLAM Gen1 wire (readLibrary=true) drives readableDeviceId
-    // through the SAME derivation as a Lunii — no family-conditional
-    // code: the section, the cards and the panel chip all follow.
-    const supportedFlam = JSON.parse(
-      '{"kind":"supported","family":"flam","firmwareCohort":"flamGen1",' +
-        '"deviceIdentifier":"fedcba9876543210fedcba9876543210",' +
-        '"supportedOperations":{"readLibrary":true,"inspectStory":true,' +
-        '"importStory":true,"writeStory":false,"deleteStory":false,' +
-        '"sendArchive":false,"reorderStories":false}}',
-    ) as ConnectedDeviceDto;
+  const supportedFlam = {
+    kind: "supported",
+    family: "flam",
+    firmwareCohort: "flamGen1",
+    deviceIdentifier: "fedcba9876543210fedcba9876543210",
+    supportedOperations: {
+      readLibrary: true,
+      inspectStory: true,
+      importStory: true,
+      writeStory: true,
+      deleteStory: true,
+      sendArchive: false,
+      reorderStories: true,
+    },
+  } as const;
+
+  it("shows FLAM content and explains the backup-only transfer", async () => {
     mockGet.mockResolvedValueOnce({
       stories: [{ id: "s1", title: "Le soleil" }],
     });
@@ -3532,6 +3538,7 @@ describe("<LibraryRoute />", () => {
     });
     // The enclosing screen names the detected family beside its inventory.
     expect(await within(main).findByText("FLAM")).toBeInTheDocument();
+    expect(within(main).getByText(/les fichiers ZIP ne sont pas compatibles/i)).toBeInTheDocument();
     const deviceRegion = await within(main).findByRole("region", {
       name: /bibliothèque de l'appareil/i,
     });
@@ -5479,25 +5486,25 @@ describe("<LibraryRoute />", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("deletes a device story after confirmation and re-reads the inventory (AC #5)", async () => {
+  /** A V3 that may delete, listing three stories: one named, two not. */
+  const deletableV3 = {
+    ...supportedV3,
+    supportedOperations: {
+      ...supportedV3.supportedOperations,
+      deleteStory: true,
+      sendArchive: false,
+      reorderStories: true,
+    },
+  };
+
+  it.each([deletableV3, supportedFlam])("deletes a $family story only after confirmation and refreshes the inventory", async (detected) => {
     const user = userEvent.setup();
     mockGet.mockResolvedValue({ stories: [] });
-    // A V3 whose profile OPENS delete (crypto-free) while import/write stay
-    // closed — the exact case the user asked for.
-    const deletableV3 = {
-      ...supportedV3,
-      supportedOperations: {
-        ...supportedV3.supportedOperations,
-        deleteStory: true,
-        sendArchive: false,
-        reorderStories: true,
-      },
-    };
-    mockDevice.mockResolvedValue(deletableV3);
-    const afterDelete = { ...readableTwo, stories: [readableTwo.stories[1]] };
+    mockDevice.mockResolvedValue(detected);
+    const inventory = { ...readableTwo, deviceIdentifier: detected.deviceIdentifier };
     mockDeviceLibrary
-      .mockResolvedValueOnce(readableTwo)
-      .mockResolvedValue(afterDelete);
+      .mockResolvedValueOnce(inventory)
+      .mockResolvedValue({ ...inventory, stories: [inventory.stories[1]] });
     mockDeleteDevice.mockResolvedValue({ packUuid: "u1", wasPresent: true });
     renderLibrary({ initialScreen: "device" });
 
@@ -5515,7 +5522,7 @@ describe("<LibraryRoute />", () => {
       name: /histoire sélectionnée/i,
     });
 
-    // The delete affordance is offered (V3 may delete); clicking opens a
+    // The delete affordance is offered; clicking opens a
     // confirmation — the destructive write is never one-click.
     await user.click(
       within(inspector).getByRole("button", {
@@ -5525,6 +5532,7 @@ describe("<LibraryRoute />", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Supprimer de l'appareil ?",
     });
+    expect(mockDeleteDevice).not.toHaveBeenCalled();
     expect(dialog).toHaveTextContent(/retirée de l'appareil/i);
     // The confirmation opens on its confirming action, not on its cross.
     expect(
@@ -5538,7 +5546,7 @@ describe("<LibraryRoute />", () => {
     // inventory re-reads so the deleted entry disappears.
     await waitFor(() =>
       expect(mockDeleteDevice).toHaveBeenCalledWith({
-        deviceIdentifier: deletableV3.deviceIdentifier,
+        deviceIdentifier: detected.deviceIdentifier,
         packUuid: "u1",
       }),
     );
@@ -5551,16 +5559,6 @@ describe("<LibraryRoute />", () => {
     );
   });
 
-  /** A V3 that may delete, listing three stories: one named, two not. */
-  const deletableV3 = {
-    ...supportedV3,
-    supportedOperations: {
-      ...supportedV3.supportedOperations,
-      deleteStory: true,
-      sendArchive: false,
-      reorderStories: true,
-    },
-  };
   const readableThree = {
     ...readableTwo,
     stories: [
@@ -9182,28 +9180,45 @@ describe("<LibraryRoute />", () => {
   });
 
   it("mapDeviceForPanel maps a supported FLAM DTO to idle with the FLAM label, family and its matrix", () => {
-    // Real wire: the metadataFormatVersion key is absent for FLAM, and
-    // the matrix line carries the activated read capabilities.
-    const flamDto = JSON.parse(
-      '{"kind":"supported","family":"flam","firmwareCohort":"flamGen1",' +
-        '"deviceIdentifier":"fedcba9876543210fedcba9876543210",' +
-        '"supportedOperations":{"readLibrary":true,"inspectStory":true,' +
-        '"importStory":true,"writeStory":false,"deleteStory":false,' +
-        '"sendArchive":false,"reorderStories":false}}',
-    ) as ConnectedDeviceDto;
-    const mapped = mapDeviceForPanel({ kind: "ready", device: flamDto }, false);
+    const mapped = mapDeviceForPanel({ kind: "ready", device: supportedFlam }, false);
     expect(mapped.deviceState).toBe("idle");
     expect(mapped.deviceLabel).toBe("FLAM");
     expect(mapped.deviceFamily).toBe("flam");
-    expect(mapped.supportedOperations).toEqual({
-      readLibrary: true,
-      inspectStory: true,
-      importStory: true,
-      writeStory: false,
-      deleteStory: false,
-      sendArchive: false,
-      reorderStories: false,
+    expect(mapped.supportedOperations).toEqual(supportedFlam.supportedOperations);
+  });
+
+  it.each([
+    { source: "this FLAM", transferable: true, onDevice: false, allowed: true },
+    { source: "a different device", transferable: false, onDevice: false, allowed: false },
+    { source: "an installed pack", transferable: false, onDevice: true, allowed: false },
+  ])("offers restoration only for a missing original FLAM backup ($source)", async ({ transferable, onDevice, allowed }) => {
+    const user = userEvent.setup();
+    mockGet.mockResolvedValue({
+      stories: [{ id: "s1", title: "Le soleil", transferable: true }],
     });
+    mockDevice.mockResolvedValue(supportedFlam);
+    mockTransferPreview.mockResolvedValue({
+      ...readyNew,
+      deviceIdentifier: supportedFlam.deviceIdentifier,
+      transferable,
+      onDevice,
+    });
+    renderLibrary();
+    await user.click(await screen.findByRole("button", { name: "Le soleil" }));
+    const restore = await screen.findByRole("button", { name: "Restaurer sur le FLAM" });
+    if (allowed) {
+      await waitFor(() => expect(restore).not.toHaveAttribute("aria-disabled", "true"));
+      await user.click(restore);
+      expect(mockStartTransfer).toHaveBeenCalledWith({
+        storyId: "s1", deviceIdentifier: supportedFlam.deviceIdentifier,
+      });
+    } else {
+      await waitFor(() => expect(document.getElementById(restore.getAttribute("aria-describedby")!))
+        .toHaveTextContent(onDevice ? /déjà sur le FLAM/i : /copiée depuis ce FLAM/i));
+      expect(restore).toHaveAttribute("aria-disabled", "true");
+      expect(mockStartTransfer).not.toHaveBeenCalled();
+    }
+    expect(mockReadTransfer).not.toHaveBeenCalled();
   });
 
   const STORY_A = "0197a5d0-0000-7000-8000-00000000000a";

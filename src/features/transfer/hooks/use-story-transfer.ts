@@ -118,6 +118,18 @@ export interface UseStoryTransfer {
   hydrate: (storyId: string, deviceId?: string | null) => void;
 }
 
+export interface UseStoryTransferOptions {
+  /** One notification per accepted transfer's terminal, including partial /
+   *  incomplete writes. Never called by hydration or a rejected acceptance.
+   *  The mounted route uses it to re-read the inventory and comparison even
+   *  when writing the device does not change its identifier (FLAM). */
+  onSettled?: () => void;
+  /** Whether catch-up may read the device while a write is running. Defaults
+   *  to true for the existing Lunii path. False follows only the local durable
+   *  outcome, avoiding a competing USB read on slow FLAM volumes. */
+  readDeviceDuringTransfer?: boolean;
+}
+
 /**
  * Track ONE story transfer, independent of the library selection. The hook is
  * USER-TRIGGERED (`send()`) and does NOT reset on selection change. It is a clone
@@ -138,11 +150,19 @@ export interface UseStoryTransfer {
  *   actionable even when the device left mid-write.
  * - StrictMode-safe active-job guard + unsubscribe on unmount / supersession.
  */
-export function useStoryTransfer(): UseStoryTransfer {
+export function useStoryTransfer(
+  options?: UseStoryTransferOptions,
+): UseStoryTransfer {
   const [state, setState] = useState<StoryTransferState>({ kind: "idle" });
   const activeJobRef = useRef(0);
   const mountedRef = useRef(true);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  const catchUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onSettledRef = useRef(options?.onSettled);
+  onSettledRef.current = options?.onSettled;
+  const readDeviceDuringTransferRef = useRef(true);
+  readDeviceDuringTransferRef.current = options?.readDeviceDuringTransfer ?? true;
+  const notifiedCallRef = useRef(0);
   const lastRequestRef = useRef<{
     storyId: string;
     deviceIdentifier: string;
@@ -159,9 +179,23 @@ export function useStoryTransfer(): UseStoryTransfer {
   const clearJob = useJobShell((s) => s.clearJob);
 
   const teardown = useCallback(() => {
+    if (catchUpTimerRef.current !== null) {
+      clearTimeout(catchUpTimerRef.current);
+      catchUpTimerRef.current = null;
+    }
     if (unsubscribeRef.current) {
       unsubscribeRef.current();
       unsubscribeRef.current = null;
+    }
+  }, []);
+
+  const notifySettled = useCallback((callId: number) => {
+    if (notifiedCallRef.current === callId) return;
+    notifiedCallRef.current = callId;
+    try {
+      onSettledRef.current?.();
+    } catch {
+      // An inventory refresh cannot reclassify the transfer's terminal.
     }
   }, []);
 
@@ -208,6 +242,7 @@ export function useStoryTransfer(): UseStoryTransfer {
             // + byte-faithful): the success terminal, carrying the AC2 summary lines
             // composed in Rust.
             setState({ kind: "verified", storyId: sid, summary: dto.summary });
+            notifySettled(callId);
           } else if (dto.kind === "retryable") {
             settle();
             // `read_transfer_state` normally folds to idle/verified, but if it ever
@@ -227,6 +262,7 @@ export function useStoryTransfer(): UseStoryTransfer {
                     userAction: dto.userAction,
                   },
             );
+            notifySettled(callId);
           } else {
             // idle / transferring — defer: let the event-derived outcome or the
             // live events decide.
@@ -252,7 +288,7 @@ export function useStoryTransfer(): UseStoryTransfer {
           });
         });
     },
-    [clearJob, teardown],
+    [clearJob, teardown, notifySettled],
   );
 
   // Recover a terminal the live `job:*` subscription MISSED. `subscribeJobEvents`
@@ -263,65 +299,99 @@ export function useStoryTransfer(): UseStoryTransfer {
   // REJECTED *before any mutation* leaves `read_transfer_state` folded to idle
   // forever — so without this the panel stays stuck on the optimistic `transferring`
   // (no terminal, no Relancer / Abandonner). The terminal IS persisted to the durable
-  // memory BEFORE the event is emitted (F5), and we only reach here AFTER the device
-  // re-read round-trip, so the row is reliably present.
+  // memory BEFORE the event is emitted (F5). The local-only mode also polls
+  // that row while the write runs, covering asynchronous listener registration
+  // without reading the device in parallel with its write.
   //
   // Stale-guard: a prior attempt's outcome lingers until its own terminal overwrites
   // it, so ONLY a row recorded at/after THIS attempt started (`recordedAt >=
   // startedAt`, same machine clock as the Rust `record_transfer_outcome`) may settle
   // this job — a genuinely in-flight (slow) retry keeps its live phases and is settled
-  // by its real event. A remembered `verified` is NEVER surfaced here: a success is
-  // proven solely by the device re-read, which folded to idle, so this is a non-success.
+  // by its real event. With a device re-read, an idle device never becomes a
+  // success from memory. The local-only path instead accepts THIS attempt's
+  // verified summary: Rust persisted it after verification, before emitting the
+  // completion event. Old outcomes are never accepted as a new success.
   const recoverMissedTerminal = useCallback(
-    (callId: number, jobId: string, storyId: string, startedAt: number) => {
-      readTransferOutcome({ storyId })
-        .then((outcome) => {
-          if (
-            !mountedRef.current ||
-            callId !== activeJobRef.current ||
-            settledRef.current === callId ||
-            !outcome ||
-            outcome.terminalKind === "verified"
-          ) {
-            return;
-          }
-          // Only a terminal recorded for THIS attempt may settle a live transfer.
-          const recordedAtMs = Date.parse(outcome.recordedAt);
-          if (Number.isNaN(recordedAtMs) || recordedAtMs < startedAt) return;
-          teardown();
-          settledRef.current = callId;
-          clearJob(jobId);
-          setState(
-            outcome.terminalKind === "partial"
-              ? {
-                  kind: "partial",
-                  storyId,
-                  message: outcome.message,
-                  userAction: outcome.userAction,
-                }
-              : outcome.terminalKind === "incomplete"
-                ? {
-                    kind: "incomplete",
-                    storyId,
-                    cause: outcome.cause,
-                    message: outcome.message,
-                    userAction: outcome.userAction,
-                  }
-                : {
-                    kind: "retryable",
-                    storyId,
-                    cause: outcome.cause,
-                    message: outcome.message,
-                    userAction: outcome.userAction,
-                  },
-          );
-        })
-        .catch(() => {
-          // Best-effort: a memory-read failure leaves the live events to settle the
-          // job; a later re-visit / restart recovers it via `hydrate`.
-        });
+    (
+      callId: number,
+      jobId: string,
+      storyId: string,
+      startedAt: number,
+      followLocalOutcome = false,
+    ) => {
+      const active = () =>
+        mountedRef.current &&
+        callId === activeJobRef.current &&
+        settledRef.current !== callId;
+      const schedule = () => {
+        if (!followLocalOutcome || !active()) return;
+        // Local SQLite only, one read at a time. This is not a transfer
+        // timeout: a long copy keeps its event subscription for as long as
+        // Rust runs it, without repeatedly reading the USB volume.
+        catchUpTimerRef.current = setTimeout(readOutcome, 2000);
+      };
+      const readOutcome = () => {
+        if (!active()) return;
+        readTransferOutcome({ storyId })
+          .then((outcome) => {
+            if (!active()) return;
+            if (!outcome) {
+              schedule();
+              return;
+            }
+            if (outcome.terminalKind === "verified" && !followLocalOutcome) {
+              return;
+            }
+            // Only a terminal recorded for THIS attempt may settle a live transfer.
+            const recordedAtMs = Date.parse(outcome.recordedAt);
+            if (Number.isNaN(recordedAtMs) || recordedAtMs < startedAt) {
+              schedule();
+              return;
+            }
+            if (outcome.terminalKind === "verified" && !outcome.summary) {
+              schedule();
+              return;
+            }
+            teardown();
+            settledRef.current = callId;
+            clearJob(jobId);
+            setState(
+              outcome.terminalKind === "verified" && outcome.summary
+                ? { kind: "verified", storyId, summary: outcome.summary }
+                : outcome.terminalKind === "partial"
+                  ? {
+                      kind: "partial",
+                      storyId,
+                      message: outcome.message,
+                      userAction: outcome.userAction,
+                    }
+                  : outcome.terminalKind === "incomplete"
+                    ? {
+                        kind: "incomplete",
+                        storyId,
+                        cause: outcome.cause,
+                        message: outcome.message,
+                        userAction: outcome.userAction,
+                      }
+                    : {
+                        kind: "retryable",
+                        storyId,
+                        cause: outcome.cause,
+                        message: outcome.message,
+                        userAction: outcome.userAction,
+                      },
+            );
+            notifySettled(callId);
+          })
+          .catch(() => {
+            // Best-effort: a memory-read failure leaves the live events to settle
+            // the job; the local-only path retries without touching the device.
+            schedule();
+          });
+      };
+      readOutcome();
     },
-    [clearJob, teardown],
+    [clearJob, teardown, notifySettled],
   );
 
   const start = useCallback(
@@ -331,6 +401,9 @@ export function useStoryTransfer(): UseStoryTransfer {
       // `record_transfer_outcome`), so the catch-up can tell a terminal recorded for
       // THIS attempt from a stale prior one.
       const startedAt = Date.now();
+      // Freeze the read policy for this attempt, even if selection/device
+      // props change while its accepted job is still running.
+      const readDeviceDuringTransfer = readDeviceDuringTransferRef.current;
       lastRequestRef.current = { storyId, deviceIdentifier };
       teardown();
       // Optimistic: the write starts in flight. Live events refine the progress.
@@ -372,7 +445,6 @@ export function useStoryTransfer(): UseStoryTransfer {
             },
             onCompleted: (event) => {
               if (!mountedRef.current || callId !== activeJobRef.current) return;
-              teardown();
               // F1 — `job:completed` fires ONLY when verify CONFIRMED the write, and
               // carries the AC2 summary ON the terminal. Settle the verified success
               // STRAIGHT from the event: never via a re-read with the now-stale
@@ -381,11 +453,20 @@ export function useStoryTransfer(): UseStoryTransfer {
               // a legitimate success). The summary is composed in Rust, rendered
               // verbatim.
               if (event.summary) {
+                teardown();
                 settledRef.current = callId;
                 clearJob(event.jobId);
                 setState({ kind: "verified", storyId, summary: event.summary });
+                notifySettled(callId);
                 return;
               }
+              notifySettled(callId);
+              if (!readDeviceDuringTransfer) {
+                // The existing local poll will recover the summary. Do not
+                // start a second read if its current request is still pending.
+                return;
+              }
+              teardown();
               // Defensive fallback (a transfer completion always carries a summary):
               // an authoritative re-read, and an honest unconfirmed terminal if it
               // cannot derive a definitive success.
@@ -437,6 +518,7 @@ export function useStoryTransfer(): UseStoryTransfer {
                         userAction: event.userAction,
                       },
               );
+              notifySettled(callId);
             },
           });
           // If superseded / unmounted while the acceptance was in flight, detach.
@@ -452,9 +534,13 @@ export function useStoryTransfer(): UseStoryTransfer {
           // write rejected before mutating the device is provable only there. A
           // genuinely in-flight transfer has no fresh row yet, so the live events
           // still drive its phases.
-          reread(callId, acceptance.jobId, storyId, deviceIdentifier, () =>
-            recoverMissedTerminal(callId, acceptance.jobId, storyId, startedAt),
-          );
+          if (readDeviceDuringTransfer) {
+            reread(callId, acceptance.jobId, storyId, deviceIdentifier, () =>
+              recoverMissedTerminal(callId, acceptance.jobId, storyId, startedAt),
+            );
+          } else {
+            recoverMissedTerminal(callId, acceptance.jobId, storyId, startedAt, true);
+          }
         })
         .catch((err) => {
           if (!mountedRef.current || callId !== activeJobRef.current) return;
@@ -468,7 +554,14 @@ export function useStoryTransfer(): UseStoryTransfer {
           });
         });
     },
-    [teardown, reread, recoverMissedTerminal, trackJobProgress],
+    [
+      teardown,
+      reread,
+      recoverMissedTerminal,
+      trackJobProgress,
+      clearJob,
+      notifySettled,
+    ],
   );
 
   const send = useCallback(

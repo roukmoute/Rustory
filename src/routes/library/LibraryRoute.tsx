@@ -722,7 +722,17 @@ export function LibraryRoute(): React.JSX.Element {
   // everything else is a standardized "Envoi indisponible: …" reason. Tracks ONE
   // transfer, independent of the selection (an in-flight write / recoverable
   // failure stays consultable via its card badge).
-  const storyTransfer = useStoryTransfer();
+  // A FLAM's identifier stays stable when its index changes. Refresh both
+  // views explicitly, including after a partially completed USB write.
+  const storyTransfer = useStoryTransfer({
+    readDeviceDuringTransfer: deviceFamily !== "flam",
+    onSettled: () => {
+      if (deviceFamily === "flam") {
+        deviceLibrary.refresh();
+        transferPreview.refreshAfterDeviceWrite();
+      }
+    },
+  });
   // Pack-ARCHIVE send — the OTHER backend behind the SAME single "Envoyer
   // vers la Lunii" CTA (V1/V2/V3; on V1/V2 a device-pack story takes the
   // round-trip instead, and every other story comes through here). Sourced
@@ -787,7 +797,11 @@ export function LibraryRoute(): React.JSX.Element {
     singleSelectedStoryId !== null
       ? overview?.stories.find((s) => s.id === singleSelectedStoryId)
       : undefined;
-  const selectedStoryTransferable = selectedCard?.transferable ?? false;
+  const flamPreview = deviceFamily === "flam" ? transferPreview.state : undefined;
+  const selectedStoryTransferable =
+    selectedCard?.transferable === true &&
+    (!flamPreview ||
+      (flamPreview.kind === "ready" && flamPreview.transferable && !flamPreview.onDevice));
   const selectedStorySendable = selectedCard?.sendable ?? false;
   const selectedStorySendBlocker = selectedCard?.sendBlocker;
   // ONE gesture, TWO backends chosen by the story on the connected device:
@@ -846,6 +860,7 @@ export function LibraryRoute(): React.JSX.Element {
         deviceState,
         writableDeviceId !== null,
         selectedStoryTransferable,
+        flamPreview,
       );
   // The details panel shows the SAME gate as the bar: with several stories
   // selected it is the batch's — its send CTA then starts the batch, or
@@ -891,6 +906,7 @@ export function LibraryRoute(): React.JSX.Element {
       return;
     }
     if (!singleSelectedStoryId) return;
+    if (flamPreview && !selectedStoryTransferable) return;
     if (writableDeviceId && (selectedStoryTransferable || storyTransferActive)) {
       // A device-pack story on a writable device (V1/V2): the round-trip —
       // the byte copy of what the device held, the safest write there is.
@@ -914,7 +930,9 @@ export function LibraryRoute(): React.JSX.Element {
     if (scopedSendStatus.kind !== "idle") devicePackSend.dismissStatus();
     else storyTransfer.dismiss();
   };
-  const canRetrySend = writableDeviceId !== null || sendableDeviceId !== null;
+  const canRetrySend =
+    (writableDeviceId !== null && (!flamPreview || selectedStoryTransferable)) ||
+    sendableDeviceId !== null;
 
   // Re-hydrate the durable transfer memory for the selected story (Transfer Resume
   // Contract / AC2): on selecting a story, re-offer any remembered NON-success
@@ -929,9 +947,12 @@ export function LibraryRoute(): React.JSX.Element {
       // Pass the writable device id so the hook reconciles with the LIVE read: a
       // device that proves the pack (live `verified`) always wins over the memory,
       // and a remembered `verified` is never shown as a live success without proof.
-      hydrateTransfer(singleSelectedStoryId, writableDeviceId);
+      // Reading the bytes of a whole pack over FLAM USB can take minutes.
+      // Use the lightweight index comparison on selection. A real restore
+      // still verifies every byte before reporting success.
+      hydrateTransfer(singleSelectedStoryId, deviceFamily === "flam" ? null : writableDeviceId);
     }
-  }, [singleSelectedStoryId, writableDeviceId, hydrateTransfer]);
+  }, [singleSelectedStoryId, writableDeviceId, deviceFamily, hydrateTransfer]);
 
   // ===== OS-open intent reaction (`OS Open Contract`) =====
   //
@@ -1552,24 +1573,19 @@ export function LibraryRoute(): React.JSX.Element {
   // deleted entry disappears; the LOCAL library is untouched (device delete is
   // independent of any local copy). The confirmation dialog is route-owned —
   // a destructive device write is never one-click.
+  const refreshAfterDeletion = (): void => {
+    device.refresh();
+    deviceLibrary.refresh();
+    if (deviceFamily === "flam") {
+      transferPreview.refreshAfterDeviceWrite();
+      if (storyTransfer.state.kind === "verified") storyTransfer.dismiss();
+    }
+  };
   const deviceDelete = useDeviceStoryDelete({
-    onDeleted: () => {
-      // Delisting from `.pi` changes the content-derived device identifier —
-      // same re-detect-first discipline as the send flow.
-      device.refresh();
-      deviceLibrary.refresh();
-    },
+    onDeleted: refreshAfterDeletion,
+    onIncomplete: refreshAfterDeletion,
   });
-  // Several device stories deleted in one gesture: ONE Rust engagement (the
-  // device's identifier follows its pack index, so a loop of single deletes
-  // would have to re-detect it between two of them). Whatever it deleted,
-  // the device is re-detected and its inventory re-read once it settled.
-  const deviceBulkDelete = useDeviceStoryBulkDelete({
-    onSettled: () => {
-      device.refresh();
-      deviceLibrary.refresh();
-    },
-  });
+  const deviceBulkDelete = useDeviceStoryBulkDelete({ onSettled: refreshAfterDeletion });
   const confirmDeleteDeviceTarget = useRef<string | null>(null);
   const [confirmDeleteDeviceStory, setConfirmDeleteDeviceStory] =
     useState<DeviceStoryDto | null>(null);
@@ -1613,6 +1629,9 @@ export function LibraryRoute(): React.JSX.Element {
         }
       }
       device.refresh();
+      if (deviceIdentifier !== null && deviceIdentifier === readableDeviceId) {
+        deviceLibrary.refresh();
+      }
     },
     onFailed: () => {
       // An earlier order of the same burst may have been written: the
@@ -2357,7 +2376,9 @@ export function LibraryRoute(): React.JSX.Element {
               dropHint={
                 sendableDeviceId !== null
                   ? deviceDropHint(deviceFamily)
-                  : undefined
+                  : deviceFamily === "flam" && writableDeviceId
+                    ? "Tu peux restaurer les histoires copiées depuis ce FLAM dans Ma bibliothèque. La copie par USB peut prendre plusieurs minutes. Les fichiers ZIP ne sont pas compatibles."
+                    : undefined
               }
               collectionProps={{
                 state: shownDeviceLibraryState,
@@ -2497,7 +2518,7 @@ export function LibraryRoute(): React.JSX.Element {
                                   deviceFamily,
                                 )
                               : deviceFamily === "flam"
-                                ? "Ajouter à l'appareil"
+                                ? "Restaurer sur le FLAM"
                                 : "Ajouter à la Lunii",
                           onClick: handleSendSelected,
                           disabled:
@@ -2512,7 +2533,7 @@ export function LibraryRoute(): React.JSX.Element {
                       : {
                           label:
                             deviceFamily === "flam"
-                              ? "Ajouter à l'appareil"
+                              ? "Restaurer sur le FLAM"
                               : "Ajouter à la Lunii",
                           onClick: handleSendSelected,
                           disabled:
@@ -3274,6 +3295,7 @@ export function mapTransferView(
   deviceState: LuniiDeviceState,
   writable: boolean,
   transferable: boolean,
+  flamPreview?: ReturnType<typeof useTransferPreview>["state"],
 ): TransferView {
   // The active / failure terminal is shown in the panel ONLY for the SELECTED
   // target story. The StoryCard badge is the persistent anchor across selection
@@ -3344,6 +3366,17 @@ export function mapTransferView(
   if (!writable) {
     return { kind: "unavailable", reason: formatSendDeviceReason(deviceState) };
   }
+  if (!transferable && flamPreview) {
+    const reason =
+      flamPreview.kind === "ready"
+        ? flamPreview.onDevice
+          ? "Cette histoire est déjà sur le FLAM."
+          : "Seule une histoire copiée depuis ce FLAM peut être restaurée."
+        : flamPreview.kind === "error"
+          ? "Impossible de vérifier l’origine de cette histoire. Réessaie."
+          : "Vérification de la sauvegarde…";
+    return { kind: "unavailable", reason };
+  }
   if (!transferable) {
     return {
       kind: "unavailable",
@@ -3390,9 +3423,11 @@ export function mapBulkSendGate(
   if (!sendable) {
     return {
       kind: "unavailable",
-      reason: writable
-        ? "Envoi indisponible: sélection multiple"
-        : formatSendDeviceReason(deviceState),
+      reason: !writable
+        ? formatSendDeviceReason(deviceState)
+        : family === "flam"
+          ? "Sélectionne une seule histoire à restaurer sur ce FLAM."
+          : "Envoi indisponible: sélection multiple",
     };
   }
   const sendableStories = selected.filter((story) => story.sendable === true);

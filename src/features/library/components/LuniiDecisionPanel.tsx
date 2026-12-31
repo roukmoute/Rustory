@@ -175,8 +175,8 @@ export interface LuniiDecisionPanelProps {
   /** Family of the detected supported device. Drives ONLY the
    *  family-correct labels: the transfer capability line and the send
    *  CTA (Lunii keeps `Transfert vers la Lunii` / `Envoyer vers la
-   *  Lunii`; any other family reads `Transfert vers l'appareil` /
-   *  `Envoyer vers l'appareil`). State rendering NEVER branches on it —
+   *  Lunii`; FLAM reads `Transfert vers l'appareil` /
+   *  `Restaurer sur le FLAM`). Eligibility NEVER branches on it —
    *  the recognized-vs-ready rule derives from the capabilities. */
   deviceFamily?: SupportedFamilyDto;
   /** Number of selected stories in the library. Drives the Éditer
@@ -280,7 +280,7 @@ export function LuniiDecisionPanel({
 }: LuniiDecisionPanelProps): React.JSX.Element {
   // GENERAL product rule "recognized ≠ ready": derived from the
   // authoritative capability matrix, NEVER from the family name. A
-  // supported profile with zero activated capability (FLAM Gen1 today,
+  // supported profile with zero activated capability (a future profile,
   // any future such profile) renders the honest recognized state.
   // Undefined operations (non-idle states, legacy tests) keep the
   // historical ready behavior.
@@ -576,13 +576,19 @@ function renderComparison(
             }
           />
           <p className="lunii-panel__comparison-verdict">
-            {view.upToDate
-              ? "Déjà à jour sur l'appareil — un envoi n'y changerait rien."
-              : view.onDevice
-                ? "Déjà présente sur l'appareil — un envoi ne la remplacerait que si elle est différente."
-                : "Cette histoire serait ajoutée à l'appareil."}
+            {deviceFamily === "flam"
+              ? view.upToDate
+                ? "Déjà à jour sur le FLAM — aucune restauration nécessaire."
+                : view.onDevice
+                  ? "Le FLAM conserve la version déjà présente."
+                  : "Cette copie serait restaurée sur le FLAM dont elle provient."
+              : view.upToDate
+                ? "Déjà à jour sur l'appareil — un envoi n'y changerait rien."
+                : view.onDevice
+                  ? "Déjà présente sur l'appareil — un envoi ne la remplacerait que si elle est différente."
+                  : "Cette histoire serait ajoutée à l'appareil."}
           </p>
-          {view.upToDate ? (
+          {view.upToDate && deviceFamily !== "flam" ? (
             <p className="lunii-panel__reason">
               Pour la renvoyer quand même, supprime-la d'abord de l'appareil.
             </p>
@@ -626,7 +632,9 @@ function renderValidation(
       // family reads the device-generic one (product-language.md).
       return (
         <p className="lunii-panel__reason">
-          {deviceFamily === undefined || deviceFamily === "lunii"
+          {deviceFamily === "flam"
+            ? "Sélectionne une copie provenant de ce FLAM pour vérifier sa restauration sur le même appareil."
+            : deviceFamily === undefined || deviceFamily === "lunii"
             ? "Sélectionne une histoire locale et branche une Lunii lisible pour vérifier la compatibilité avant l'envoi."
             : "Sélectionne une histoire locale et branche un appareil lisible pour vérifier la compatibilité avant l'envoi."}
         </p>
@@ -683,10 +691,8 @@ function renderTransfer(
         </>
       );
     case "ready":
-      // Writable cohort + a `Préparée` story + a clear target: the write can run.
-      // No confirmation modal (AC1) — the context is unambiguous. Only a Lunii
-      // can be write-authorized in this phase, so `ready` always renders the
-      // Lunii label — the family-correct helper keeps that true by derivation.
+      // The route proved the story and target eligible. On FLAM this gesture
+      // restores an opaque copy to its original device; it is not ZIP creation.
       return (
         <Button
           onClick={onSend}
@@ -705,19 +711,25 @@ function renderTransfer(
       // Explicit cancel is out of scope.
       const phaseLabel =
         view.phase === "preflight"
-          ? "Vérification de l'appareil…"
+          ? deviceFamily === "flam"
+            ? "Vérification du FLAM…"
+            : "Vérification de l'appareil…"
           : view.phase === "transfer"
-            ? "Envoi en cours…"
+            ? deviceFamily === "flam"
+              ? "Restauration en cours…"
+              : "Envoi en cours…"
             : view.phase === "compare"
               ? // The device seems to hold the very story: it is read back
                 // and compared, and nothing is written meanwhile.
                 deviceFamily === "flam"
-                ? "Comparaison avec l'appareil…"
+                ? "Comparaison avec le FLAM…"
                 : "Comparaison avec la Lunii…"
               : // The `prepare` phase (local re-assembly, before any device write) AND
                 // the optimistic window before the 1st job:progress both name a NEUTRAL
                 // "preparing" phase — never the wrong "envoi en cours" (C2/AC1).
-                "Préparation de l'envoi…";
+                deviceFamily === "flam"
+                ? "Préparation de la restauration…"
+                : "Préparation de l'envoi…";
       const percent =
         view.progress != null
           ? Math.min(99, Math.round(view.progress * 100))
@@ -790,13 +802,14 @@ function renderTransfer(
             tone="success"
             label={
               deviceFamily === "flam"
-                ? "déjà à jour sur l'appareil"
+                ? "déjà à jour sur le FLAM"
                 : "déjà à jour sur la Lunii"
             }
           />
           <p className="lunii-panel__comparison-verdict">
-            Rien à renvoyer : l'appareil a déjà cette histoire telle qu'elle
-            est.
+            {deviceFamily === "flam"
+              ? "Cette histoire est déjà sur le FLAM."
+              : "Rien à renvoyer : l'appareil a déjà cette histoire telle qu'elle est."}
           </p>
           {onDismissTransfer ? (
             <Button
@@ -998,6 +1011,16 @@ function formatNoComparisonHint(
   reason: NoComparisonReason,
   deviceFamily: SupportedFamilyDto | undefined,
 ): string {
+  if (deviceFamily === "flam") {
+    switch (reason) {
+      case "no-selection":
+        return "Sélectionne une copie provenant de ce FLAM pour comparer avant la restauration.";
+      case "multi-selection":
+        return "Sélectionne une seule copie provenant de ce FLAM pour la comparer avec l'appareil.";
+      case "no-device":
+        return "Branche le FLAM d'origine pour comparer sa copie avant la restauration.";
+    }
+  }
   switch (reason) {
     case "no-selection":
       return "Sélectionne une histoire locale pour comparer avant l'envoi.";
@@ -1058,11 +1081,12 @@ function formatFamilyLabel(family: SupportedFamilyDto): string {
 }
 
 /** Family-correct send CTA label (product-language.md Change Control):
- *  a Lunii panel keeps `Envoyer vers la Lunii` VERBATIM; any other
- *  family reads the generic device wording. `undefined` (legacy callers
+ *  a Lunii panel keeps `Envoyer vers la Lunii` VERBATIM; FLAM restores a
+ *  copy from that device. `undefined` (legacy callers
  *  without a family) keeps the historical Lunii copy — the same rule as
  *  the transfer capability line. */
 function formatSendCtaLabel(family: SupportedFamilyDto | undefined): string {
+  if (family === "flam") return "Restaurer sur le FLAM";
   return family === undefined || family === "lunii"
     ? "Envoyer vers la Lunii"
     : "Envoyer vers l'appareil";
@@ -1169,6 +1193,24 @@ function formatSendReason(
   hasAnyCapability: boolean,
   deviceFamily: SupportedFamilyDto | undefined,
 ): string {
+  if (deviceFamily === "flam") {
+    switch (state) {
+      case "absent":
+        return "Branche ton FLAM pour restaurer une histoire.";
+      case "idle":
+        return hasAnyCapability
+          ? "Sélectionne une copie provenant de ce FLAM."
+          : "Ce modèle ne prend pas en charge la restauration.";
+      case "unsupported":
+        return "Ce modèle ne prend pas en charge la restauration.";
+      case "ambiguous":
+        return "Branche un seul FLAM pour restaurer une histoire.";
+      case "scanning":
+        return "Détection du FLAM en cours…";
+      case "error":
+        return "Impossible de détecter le FLAM.";
+    }
+  }
   switch (state) {
     case "absent":
       // Distinct from "appareil non supporté" so the user knows

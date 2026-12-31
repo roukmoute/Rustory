@@ -136,7 +136,8 @@ describe("<LuniiDecisionPanel />", () => {
 
   it("words the up-to-date outcome for another family", () => {
     render(<TransferStatus view={{ kind: "upToDate" }} deviceFamily="flam" />);
-    expect(screen.getByText("déjà à jour sur l'appareil")).toBeInTheDocument();
+    expect(screen.getByText("déjà à jour sur le FLAM")).toBeInTheDocument();
+    expect(screen.getByText("Cette histoire est déjà sur le FLAM.")).toBeInTheDocument();
   });
 
   it("keeps the actual transfer phase and progress when actions are locked", () => {
@@ -326,8 +327,8 @@ describe("<LuniiDecisionPanel />", () => {
     });
 
     it("renders the FLAM read capabilities active with the family-correct transfer line", () => {
-      // The real FLAM Gen1 matrix line (✅✅✅❌): three activated lines,
-      // the non-activated transfer line with the device-generic wording.
+      // A read-only profile still renders its closed transfer line honestly;
+      // this fixture intentionally differs from the current FLAM capabilities.
       render(
         <LuniiDecisionPanel
           deviceState="idle"
@@ -470,15 +471,15 @@ describe("<LuniiDecisionPanel />", () => {
     });
   });
 
-  describe("FLAM panel (read capabilities active)", () => {
+  describe("FLAM panel (restoration of its own copies)", () => {
     const flamCapabilities = {
       readLibrary: true,
       inspectStory: true,
       importStory: true,
-      writeStory: false,
-      deleteStory: false,
+      writeStory: true,
+      deleteStory: true,
       sendArchive: false,
-      reorderStories: false,
+      reorderStories: true,
     };
 
     it("renders 'Appareil prêt — FLAM' through the EXISTING hasAnyCapability rule", () => {
@@ -512,11 +513,7 @@ describe("<LuniiDecisionPanel />", () => {
       ).toBeNull();
     });
 
-    it("legacy fallback never renders the 'MVP Phase 1' promise for a capability-bearing FLAM", () => {
-      // Without a transfer prop (legacy fallback), an idle FLAM with its
-      // read capabilities active must follow the capability-closed path:
-      // the "MVP Phase 1" promise stays EXCLUSIVE to write-planned Lunii
-      // cohorts (a FLAM write is not planned in this phase).
+    it("asks for a copy from this FLAM when no restoration view is supplied", () => {
       render(
         <LuniiDecisionPanel
           deviceState="idle"
@@ -527,17 +524,17 @@ describe("<LuniiDecisionPanel />", () => {
         />,
       );
       const cta = screen.getByRole("button", {
-        name: /envoyer vers l'appareil/i,
+        name: "Restaurer sur le FLAM",
       });
       const reasonId = cta.getAttribute("aria-describedby");
       const reason = document.getElementById(reasonId as string);
       expect(reason).toHaveTextContent(
-        /envoi indisponible: profil non supporté/i,
+        /sélectionne une copie provenant de ce FLAM/i,
       );
       expect(screen.queryByText(/mvp phase 1/i)).toBeNull();
     });
 
-    it("renders the family-correct 'Envoyer vers l'appareil' send CTA on the transfer region", () => {
+    it("names the unavailable FLAM action as restoration and keeps the supplied refusal", () => {
       render(
         <LuniiDecisionPanel
           deviceState="idle"
@@ -546,21 +543,21 @@ describe("<LuniiDecisionPanel />", () => {
           deviceFamily="flam"
           transfer={{
             kind: "unavailable",
-            reason: "Envoi indisponible: profil non supporté",
+            reason: "Cette copie ne provient pas du FLAM connecté.",
           }}
           onEdit={noop}
         />,
       );
       const cta = screen.getByRole("button", {
-        name: /envoyer vers l'appareil/i,
+        name: "Restaurer sur le FLAM",
       });
       expect(cta).toHaveAttribute("aria-disabled", "true");
       expect(screen.queryByText(/envoyer vers la lunii/i)).toBeNull();
-      // The capability-closed reason (the V3 pattern) legends the CTA.
+      // A story-specific backend/route refusal is never rewritten by the panel.
       const reasonId = cta.getAttribute("aria-describedby");
       const reason = document.getElementById(reasonId as string);
       expect(reason).toHaveTextContent(
-        /envoi indisponible: profil non supporté/i,
+        "Cette copie ne provient pas du FLAM connecté.",
       );
     });
 
@@ -581,15 +578,84 @@ describe("<LuniiDecisionPanel />", () => {
       );
       expect(
         screen.getByText(
-          /branche un appareil lisible pour comparer l'histoire sélectionnée avant l'envoi\./i,
+          "Branche le FLAM d'origine pour comparer sa copie avant la restauration.",
         ),
       ).toBeInTheDocument();
       expect(
         screen.getByText(
-          /sélectionne une histoire locale et branche un appareil lisible pour vérifier la compatibilité avant l'envoi\./i,
+          "Sélectionne une copie provenant de ce FLAM pour vérifier sa restauration sur le même appareil.",
         ),
       ).toBeInTheDocument();
       expect(screen.queryByText(/lunii lisible/i)).toBeNull();
+    });
+
+    it("restores an eligible copy through the existing action and respects the busy lock", async () => {
+      const user = userEvent.setup();
+      const onSend = vi.fn();
+      const props = {
+        deviceState: "idle" as const,
+        deviceFamily: "flam" as const,
+        supportedOperations: flamCapabilities,
+        transfer: { kind: "ready" as const },
+        onEdit: noop,
+        onSend,
+      };
+      const { rerender } = render(<LuniiDecisionPanel {...props} />);
+      await user.click(screen.getByRole("button", { name: "Restaurer sur le FLAM" }));
+      expect(onSend).toHaveBeenCalledOnce();
+      rerender(<LuniiDecisionPanel {...props} actionsDisabled />);
+      const restore = screen.getByRole("button", { name: "Restaurer sur le FLAM" });
+      expect(restore).toHaveAttribute("aria-disabled", "true");
+      await user.click(restore);
+      expect(onSend).toHaveBeenCalledOnce();
+      expect(screen.queryByText(/\.zip|archive/i)).toBeNull();
+    });
+
+    it.each([
+      [false, false, "Cette copie serait restaurée sur le FLAM dont elle provient."],
+      [true, false, "Le FLAM conserve la version déjà présente."],
+      [true, true, "Déjà à jour sur le FLAM — aucune restauration nécessaire."],
+    ] as const)("keeps FLAM restoration non-replacing (present=%s, current=%s)", (onDevice, upToDate, message) => {
+      render(
+        <LuniiDecisionPanel
+          deviceState="idle"
+          deviceFamily="flam"
+          supportedOperations={flamCapabilities}
+          comparison={{ kind: "ready", onDevice, upToDate, unchangedCount: 2 }}
+          onEdit={noop}
+        />,
+      );
+      const comparison = screen.getByRole("region", { name: "Comparaison avant envoi" });
+      expect(comparison).toHaveTextContent(message);
+      expect(comparison).toHaveTextContent("2 autres histoires de l'appareil resteront inchangées.");
+      expect(comparison).not.toHaveTextContent(/remplacerait|supprime-la|\.zip|archive/i);
+    });
+
+    it.each([
+      ["prepare", "Préparation de la restauration…"],
+      ["preflight", "Vérification du FLAM…"],
+      ["compare", "Comparaison avec le FLAM…"],
+      ["transfer", "Restauration en cours…"],
+    ] as const)("names the actual FLAM restoration phase %s", (phase, label) => {
+      render(<TransferStatus deviceFamily="flam" view={{ kind: "transferring", phase, progress: null }} />);
+      expect(screen.getByRole("progressbar", { name: label })).toBeInTheDocument();
+      expect(screen.queryByText(/\.zip|archive/i)).toBeNull();
+    });
+
+    it("keeps the proven FLAM restoration summaries supplied by the backend", () => {
+      render(
+        <TransferStatus
+          deviceFamily="flam"
+          view={{
+            kind: "verified",
+            changed: "La copie a été restaurée sur son FLAM d'origine.",
+            unchanged: "Les autres histoires du FLAM sont restées inchangées.",
+          }}
+        />,
+      );
+      expect(screen.getByText("La copie a été restaurée sur son FLAM d'origine.")).toBeInTheDocument();
+      expect(screen.getByText("Les autres histoires du FLAM sont restées inchangées.")).toBeInTheDocument();
+      expect(screen.queryByText(/\.zip|archive/i)).toBeNull();
     });
 
     it("headings a deviceProfile blocker group 'Compatibilité appareil' on a FLAM panel", () => {
@@ -1852,7 +1918,7 @@ describe("<LuniiDecisionPanel /> — transfer", () => {
     expect(
       within(screen.getByRole("region", { name: /^transfert$/i })).getByRole(
         "progressbar",
-        { name: "Comparaison avec l'appareil…" },
+        { name: "Comparaison avec le FLAM…" },
       ),
     ).toBeInTheDocument();
   });

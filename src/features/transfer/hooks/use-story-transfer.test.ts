@@ -830,4 +830,173 @@ describe("useStoryTransfer", () => {
       expect(result.current.state.storyId).toBe(STORY);
     }
   });
+
+  it.each(["verified", "partial", "incomplete", "retryable"] as const)(
+    "notifies once when a started job settles %s, using the latest callback",
+    async (terminal) => {
+      vi.mocked(startTransferStory).mockResolvedValue({ jobId: "j1", storyId: STORY });
+      const before = vi.fn();
+      const after = vi.fn();
+      const { result, rerender } = renderHook(
+        ({ onSettled }) => useStoryTransfer({ onSettled }),
+        { initialProps: { onSettled: before } },
+      );
+      act(() => result.current.send(STORY, DEVICE));
+      await waitFor(() => expect(subscribeJobEvents).toHaveBeenCalled());
+      rerender({ onSettled: after });
+      const finish = () => {
+        if (terminal === "verified") lastSubscription().onCompleted(completedVerified(2));
+        else lastSubscription().onFailed(
+          terminal === "partial" ? failedPartial(2)
+            : terminal === "incomplete" ? failedIncomplete(2) : failed(2),
+        );
+      };
+      act(finish);
+      expect(result.current.state.kind).toBe(terminal);
+      act(finish);
+      expect(after).toHaveBeenCalledTimes(1);
+      expect(before).not.toHaveBeenCalled();
+    },
+  );
+
+  it("notifies for a caught-up success and does not reclassify it if refresh throws", async () => {
+    vi.mocked(startTransferStory).mockResolvedValue({ jobId: "j1", storyId: STORY });
+    vi.mocked(readTransferState).mockResolvedValue(verifiedState);
+    const onSettled = vi.fn(() => { throw new Error("refresh failed"); });
+    const { result } = renderHook(() => useStoryTransfer({ onSettled }));
+    act(() => result.current.send(STORY, DEVICE));
+    await waitFor(() => expect(result.current.state.kind).toBe("verified"));
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    act(() => lastSubscription().onCompleted(completedVerified(3)));
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(result.current.state.kind).toBe("verified");
+  });
+
+  it.each([rememberedVerified, rememberedPartial, rememberedIncomplete])(
+    "never notifies for hydration of $terminalKind or its dismissal",
+    async (outcome) => {
+      vi.mocked(readTransferOutcome).mockResolvedValue(outcome);
+      vi.mocked(readTransferState).mockResolvedValue(
+        outcome.terminalKind === "verified" ? verifiedState : { kind: "idle" },
+      );
+      const onSettled = vi.fn();
+      const { result } = renderHook(() => useStoryTransfer({ onSettled }));
+      act(() => result.current.hydrate(STORY, DEVICE));
+      await waitFor(() => expect(result.current.state.kind).toBe(outcome.terminalKind));
+      await act(async () => result.current.dismiss());
+      expect(onSettled).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([rememberedVerified, rememberedPartial, rememberedIncomplete, rememberedRetryable])(
+    "recovers the current $terminalKind outcome without any competing device read",
+    async (outcome) => {
+      vi.mocked(startTransferStory).mockResolvedValue({ jobId: "j1", storyId: STORY });
+      vi.mocked(readTransferOutcome).mockResolvedValue({
+        ...outcome,
+        recordedAt: new Date(Date.now() + 1000).toISOString(),
+      });
+      const onSettled = vi.fn();
+      const { result } = renderHook(() => useStoryTransfer({
+        onSettled,
+        readDeviceDuringTransfer: false,
+      }));
+      act(() => result.current.send(STORY, DEVICE));
+      await waitFor(() => expect(result.current.state.kind).toBe(outcome.terminalKind));
+      expect(readTransferState).not.toHaveBeenCalled();
+      expect(onSettled).toHaveBeenCalledTimes(1);
+      expect(lastUnsubscribe()).toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a ten-minute transfer running and ignores old outcomes without reading the device", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(startTransferStory).mockResolvedValue({ jobId: "j1", storyId: STORY });
+      vi.mocked(readTransferOutcome).mockResolvedValue({
+        ...rememberedVerified,
+        recordedAt: new Date(Date.now() - 10_000).toISOString(),
+      });
+      const onSettled = vi.fn();
+      const { result } = renderHook(() => useStoryTransfer({
+        onSettled,
+        readDeviceDuringTransfer: false,
+      }));
+      await act(async () => result.current.send(STORY, DEVICE));
+      act(() => lastSubscription().onProgress(progress("transfer", 1)));
+      await act(async () => vi.advanceTimersByTimeAsync(10 * 60_000));
+      expect(result.current.state).toMatchObject({ kind: "transferring", phase: "transfer" });
+      expect(readTransferState).not.toHaveBeenCalled();
+      expect(lastUnsubscribe()).not.toHaveBeenCalled();
+      expect(onSettled).not.toHaveBeenCalled();
+
+      act(() => lastSubscription().onCompleted(completedVerified(2)));
+      expect(result.current.state.kind).toBe("verified");
+      expect(onSettled).toHaveBeenCalledTimes(1);
+      const reads = vi.mocked(readTransferOutcome).mock.calls.length;
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(readTransferOutcome).toHaveBeenCalledTimes(reads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps local outcome reads sequential and stops them on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(startTransferStory).mockResolvedValue({ jobId: "j1", storyId: STORY });
+      let finish!: (value: null) => void;
+      vi.mocked(readTransferOutcome).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+      const onSettled = vi.fn();
+      const { result, unmount } = renderHook(() => useStoryTransfer({
+        onSettled,
+        readDeviceDuringTransfer: false,
+      }));
+      await act(async () => result.current.send(STORY, DEVICE));
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(readTransferOutcome).toHaveBeenCalledTimes(1);
+      unmount();
+      await act(async () => finish(null));
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(readTransferOutcome).toHaveBeenCalledTimes(1);
+      expect(readTransferState).not.toHaveBeenCalled();
+      expect(onSettled).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not notify when the transfer was rejected before acceptance", async () => {
+    vi.mocked(startTransferStory).mockRejectedValue(new Error("unavailable"));
+    const onSettled = vi.fn();
+    const { result } = renderHook(() => useStoryTransfer({ onSettled }));
+    act(() => result.current.send(STORY, DEVICE));
+    await waitFor(() => expect(result.current.state.kind).toBe("error"));
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
+  it("keeps one local catch-up read when a completion arrives without its summary", async () => {
+    vi.mocked(startTransferStory).mockResolvedValue({ jobId: "j1", storyId: STORY });
+    const outcome = {
+      ...rememberedVerified,
+      recordedAt: new Date(Date.now() + 1000).toISOString(),
+    };
+    let finish!: (value: typeof outcome) => void;
+    vi.mocked(readTransferOutcome).mockReturnValue(new Promise((resolve) => {
+      finish = resolve;
+    }));
+    const onSettled = vi.fn();
+    const { result } = renderHook(() => useStoryTransfer({
+      onSettled,
+      readDeviceDuringTransfer: false,
+    }));
+    act(() => result.current.send(STORY, DEVICE));
+    await waitFor(() => expect(readTransferOutcome).toHaveBeenCalledTimes(1));
+    act(() => lastSubscription().onCompleted(completed(1)));
+    expect(readTransferOutcome).toHaveBeenCalledTimes(1);
+    expect(readTransferState).not.toHaveBeenCalled();
+    await act(async () => finish(outcome));
+    expect(result.current.state.kind).toBe("verified");
+    expect(onSettled).toHaveBeenCalledTimes(1);
+  });
 });
