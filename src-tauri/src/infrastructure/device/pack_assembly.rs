@@ -14,27 +14,40 @@
 //!   contract and NEVER length-changed (no padding at all); the forged `bt`
 //!   (the ciphered `ri` head, re-ciphered under the per-device key from the
 //!   `.md`) is what the device checks instead of story keys.
+//! - **FLAM** ([`FlamPackAssembler`]): a pack SENT to the FLAM rides the
+//!   V3 regime under the FLAM's own key — the story key/IV of its `.mdf`,
+//!   word-swapped exactly as the LUNII import regime does at cipher time —
+//!   and the layout the FLAM's library expects instead: the 32-byte `key`
+//!   file RAW (never ciphered; on fw 2+ it is SNU-derived, on fw 1 it is
+//!   the device's own), no `bt`, plus the FLAM-only cleartext files `info`
+//!   (the title + author, ASCII-transliterated) and `img/thumbnail.lif`
+//!   (the source's `thumbnail.png`, LIF-encoded).
 //!
 //! Both combine the pure [`transcode_pack`] (binary index files) with the
 //! generation's cipher plus the asset copy and the forged `bt`, producing
 //! the exact bytes the device expects. PURE: they return `(relative path,
-//! bytes)` pairs; the on-volume write (staging + atomic promotion + `.pi`
-//! append) is a separate infrastructure step that consumes this.
+//! bytes)` pairs; the on-volume write (staging + atomic promotion + the
+//! index append) is a separate infrastructure step that consumes this.
 //!
 //! One pack at once or file by file (the `*PackAssembler`s): a send
 //! assembles each media as soon as it is ready, so it can look at what the
 //! device already holds before it reads the next one. Both give the very
-//! same files. Cleartext on device, both generations: `ni`, `nm`, `bt`.
-//! Ciphered: `li`, `ri`, `si`, and every `rf/000/*` / `sf/000/*` asset.
-//! Validated byte-for-byte against real devices by
-//! `assembles_a_real_pack_matching_the_device` (V3) and
-//! `assembles_a_real_v1v2_pack_matching_the_device` (V1/V2) — every produced
-//! file equals the device's actual file.
+//! same files. Cleartext on device: `ni`, `nm` (and on the FLAM: `key`,
+//! `info`, `img/thumbnail.lif`). Ciphered on every family: `li`, `ri`,
+//! `si`, and every `rf/000/*` / `sf/000/*` asset. Validated byte-for-byte
+//! against real devices by `assembles_a_real_pack_matching_the_device`
+//! (V3), `assembles_a_real_v1v2_pack_matching_the_device` (V1/V2) and
+//! `assembles_a_real_flam_pack_matching_the_reference` (FLAM) — every
+//! produced file equals what the reference tooling writes.
 
 use crate::domain::device::pack_transcode::TranscodedPack;
 
-use super::cipher::{v3_cipher_in_place, v3_forge_bt, v3_story_key_iv, V3_CIPHER_REGION};
+use super::cipher::{
+    parse_flam_mdf, reverse_bytes_per_u32, v3_cipher_in_place, v3_forge_bt, v3_story_key_iv,
+    V3_CIPHER_REGION,
+};
 use super::cipher_v1v2::{v1_v2_cipher_in_place, v1_v2_device_key, LUNII_V1_V2_GENERIC_KEY};
+use super::lif::encode_flam_thumbnail_lif;
 
 /// One file of an assembled pack, path relative to `.content/<SHORTID>/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +250,152 @@ impl V1V2PackAssembler {
     }
 }
 
+/// The identity a sent pack may carry ONTO the device: its title and
+/// author (the FLAM `info` file) and, when the source offers one, the
+/// source's `thumbnail.png` (the FLAM `img/thumbnail.lif`). V3 and V1/V2
+/// packs carry neither — their assemblers ignore it.
+#[derive(Debug, Clone, Default)]
+pub struct PackIdentity {
+    /// The story title, as the source names it.
+    pub title: Option<String>,
+    /// The story author, as the source names it (rarely declared).
+    pub author: Option<String>,
+    /// The raw PNG bytes of the source's `thumbnail.png`, when the source
+    /// has one.
+    pub thumbnail: Option<Vec<u8>>,
+}
+
+/// The FLAM `info` title when the pack declares none: the exact text
+/// Lunii.QT writes for a third-party story its database lookup misses
+/// (`STORY_UNKNOWN`, `pkg/api/stories.py`).
+pub const FLAM_INFO_UNKNOWN_TITLE: &str = "Unknown story (maybe a User created story)...";
+/// The FLAM `info` author line when the pack declares no author
+/// (`AUTHOR_NOT_FOUND`, `pkg/api/stories.py`).
+pub const FLAM_INFO_NO_AUTHOR: &str = "No authors.";
+
+/// The FLAM `info` file: `unidecode(title)\n` TWICE, then `"0\n"`, then
+/// `unidecode(title)\n`, then `unidecode(author)` — no trailing newline
+/// (the exact byte layout of Lunii.QT's `__write_info`). An empty title
+/// takes the [`FLAM_INFO_UNKNOWN_TITLE`] text, an empty author the
+/// [`FLAM_INFO_NO_AUTHOR`] one; the device library shows these lines.
+fn flam_info_bytes(title: Option<&str>, author: Option<&str>) -> Vec<u8> {
+    let title = title.map(str::trim).filter(|t| !t.is_empty());
+    let name = unidecode::unidecode(title.unwrap_or(FLAM_INFO_UNKNOWN_TITLE));
+    let author = author.map(str::trim).filter(|a| !a.is_empty());
+    let author = unidecode::unidecode(author.unwrap_or(FLAM_INFO_NO_AUTHOR));
+    format!("{name}\n{name}\n0\n{name}\n{author}").into_bytes()
+}
+
+/// Assembles the files of a pack for ONE FLAM: it holds what the device's
+/// `.mdf` gives — the story key and IV WORD-SWAPPED (the LUNII import
+/// regime, which the send of an archive uses, swaps both at cipher time on
+/// every firmware cohort) and the 32-byte `key` file to write RAW.
+pub struct FlamPackAssembler {
+    key: [u8; 16],
+    iv: [u8; 16],
+    keyfile: [u8; 32],
+}
+
+impl FlamPackAssembler {
+    /// The assembler for the device whose `.mdf` is `mdf`. Refused when the
+    /// `.mdf` is not a parseable FLAM metadata (no firmware block, no
+    /// 7-byte SNU, or too short to carry the key fields).
+    pub fn for_device(mdf: &[u8]) -> Result<Self, AssembleError> {
+        let mdf = parse_flam_mdf(mdf).ok_or(AssembleError::UnreadableDeviceMetadata)?;
+        let key = reverse_bytes_per_u32(&mdf.story_key)
+            .try_into()
+            .expect("16 bytes in, 16 out");
+        let iv = reverse_bytes_per_u32(&mdf.story_iv)
+            .try_into()
+            .expect("16 bytes in, 16 out");
+        Ok(Self {
+            key,
+            iv,
+            keyfile: mdf.keyfile,
+        })
+    }
+
+    /// The files of the pack that are NOT media: the cleartext `ni`, the
+    /// RAW 32-byte `key`, `nm` when the pack has a night mode, the ciphered
+    /// `li` / `ri` / `si` (the V3 512-region regime under the FLAM's own
+    /// word-swapped key/IV — the FLAM import regime IS the V3 regime), then
+    /// the FLAM-only cleartext files: `info` (the title + author) and
+    /// `img/thumbnail.lif` when the source offers a thumbnail that decodes
+    /// (a broken OPTIONAL thumbnail is skipped — it never blocks a send).
+    pub fn index_files(
+        &self,
+        transcoded: &TranscodedPack,
+        identity: &PackIdentity,
+    ) -> Vec<AssembledFile> {
+        let mut files = Vec::new();
+
+        // Cleartext index + the RAW authorization file.
+        files.push(AssembledFile {
+            rel_path: "ni".to_string(),
+            bytes: transcoded.ni.clone(),
+        });
+        files.push(AssembledFile {
+            rel_path: "key".to_string(),
+            bytes: self.keyfile.to_vec(),
+        });
+        if transcoded.night_mode {
+            files.push(AssembledFile {
+                rel_path: NIGHT_MODE_MARKER.to_string(),
+                bytes: Vec::new(),
+            });
+        }
+
+        // Ciphered index files (first 512 bytes, the FLAM's own key/IV).
+        for (name, plain) in [
+            ("li", &transcoded.li),
+            ("ri", &transcoded.ri),
+            ("si", &transcoded.si),
+        ] {
+            let mut bytes = plain.clone();
+            pad_short_ciphered_file(&mut bytes);
+            v3_cipher_in_place(&mut bytes, &self.key, &self.iv);
+            files.push(AssembledFile {
+                rel_path: name.to_string(),
+                bytes,
+            });
+        }
+
+        // The FLAM-only cleartext files.
+        files.push(AssembledFile {
+            rel_path: "info".to_string(),
+            bytes: flam_info_bytes(identity.title.as_deref(), identity.author.as_deref()),
+        });
+        if let Some(png) = &identity.thumbnail {
+            if let Ok(lif) = encode_flam_thumbnail_lif(png) {
+                files.push(AssembledFile {
+                    rel_path: "img/thumbnail.lif".to_string(),
+                    bytes: lif,
+                });
+            }
+        }
+        files
+    }
+
+    /// The file of ONE media: its DEVICE-FORMAT `bytes`, ciphered per the
+    /// V3 regime under the FLAM's own key/IV, under the device name the
+    /// transcoder gave it — the one its `ri` / `si` entry carries, and no
+    /// other media's (the FLAM import names them exactly that way: the
+    /// last 8 stem chars uppercased, under `rf/000` / `sf/000`).
+    pub fn media_file(
+        &self,
+        kind: V3MediaKind,
+        device_name: &str,
+        mut bytes: Vec<u8>,
+    ) -> AssembledFile {
+        pad_short_ciphered_file(&mut bytes);
+        v3_cipher_in_place(&mut bytes, &self.key, &self.iv);
+        AssembledFile {
+            rel_path: v3_media_rel_path(kind, device_name),
+            bytes,
+        }
+    }
+}
+
 /// The `bt` authorization file of a V1/V2 pack: the head of the
 /// ALREADY-ciphered `ri`, re-ciphered under the per-device key. The device
 /// checks `decipher(bt, device_key) == ri[0..64]` on every pack (Lunii.QT
@@ -348,6 +507,7 @@ fn pad_short_ciphered_file(bytes: &mut Vec<u8>) {
 mod tests {
     use super::*;
     use crate::domain::device::pack_transcode::transcode_pack;
+    use crate::infrastructure::device::cipher::v3_decipher_in_place;
     use std::collections::HashMap;
 
     fn tiny_md() -> Vec<u8> {
@@ -1062,5 +1222,257 @@ mod tests {
             checked += 1;
         }
         eprintln!("[assembly-smoke] {checked} files all match the device byte-for-byte ✓");
+    }
+
+    // ===== FLAM =====
+
+    /// An fw-2 `.mdf` shaped exactly like the live FLAM's: bare fw block,
+    /// SNU hex at 0x32, VID/PID at 0x4A/0x4C, distinct raw key/IV at
+    /// 0x4E/0x5E.
+    fn tiny_mdf() -> Vec<u8> {
+        let mut mdf = vec![0u8; 126];
+        mdf[0..2].copy_from_slice(&[1, 0]);
+        mdf[2..16].copy_from_slice(b"2.4.2-bc9881da");
+        mdf[0x32..0x40].copy_from_slice(b"30526040005530");
+        mdf[0x4A..0x4C].copy_from_slice(&[0x3a, 0x30]); // vid 0x303a LE
+        mdf[0x4C..0x4E].copy_from_slice(&[0x9e, 0x81]); // pid 0x819e LE
+        mdf[0x4E..0x5E].copy_from_slice(&(0..16u8).collect::<Vec<u8>>().as_slice());
+        mdf[0x5E..0x6E].copy_from_slice(&(16..32u8).collect::<Vec<u8>>().as_slice());
+        mdf
+    }
+
+    /// The key/IV the FLAM import regime ciphers with: the raw `.mdf`
+    /// bytes, word-swapped.
+    fn tiny_mdf_swapped_key_iv() -> ([u8; 16], [u8; 16]) {
+        (
+            [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12],
+            [
+                19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28,
+            ],
+        )
+    }
+
+    #[test]
+    fn assembles_the_flam_file_set_with_raw_key_and_flam_only_files() {
+        use image::{ImageEncoder, ImageFormat};
+
+        let json = r#"{
+            "version":1,"title":"Café — Noël","nightModeAvailable":true,
+            "stageNodes":[{"uuid":"s0","squareOne":true,"image":"aaaaaaaaaaaaaaaa1234abcd.bmp",
+                "audio":"bbbbbbbbbbbbbbbb5678ef01.mp3","okTransition":null,"homeTransition":null,
+                "controlSettings":{"wheel":true,"ok":true,"home":false,"pause":false,"autoplay":false}}],
+            "actionNodes":[]
+        }"#;
+        let pack: crate::domain::device::StudioStoryPack = serde_json::from_str(json).unwrap();
+        let transcoded = transcode_pack(&pack).unwrap();
+
+        let mut assets: HashMap<String, Vec<u8>> = HashMap::new();
+        // 600-byte assets so the first 512 get ciphered, tail left as-is.
+        assets.insert("aaaaaaaaaaaaaaaa1234abcd.bmp".into(), vec![0xAB; 600]);
+        assets.insert("bbbbbbbbbbbbbbbb5678ef01.mp3".into(), vec![0xCD; 600]);
+        let resolve = |f: &str| assets.get(f).cloned();
+
+        // A 2×2 thumbnail PNG the assembler must LIF-encode.
+        let mut thumb = image::RgbaImage::new(2, 2);
+        thumb.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        thumb.put_pixel(1, 0, image::Rgba([0, 255, 0, 255]));
+        thumb.put_pixel(0, 1, image::Rgba([0, 0, 255, 255]));
+        thumb.put_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+        let mut thumb_cursor = std::io::Cursor::new(Vec::new());
+        thumb
+            .write_to(&mut thumb_cursor, ImageFormat::Png)
+            .expect("png encodes");
+        let thumb_png = thumb_cursor.into_inner();
+
+        let identity = PackIdentity {
+            title: pack.title.clone(),
+            author: pack.author.clone(),
+            thumbnail: Some(thumb_png),
+        };
+
+        let assembler = FlamPackAssembler::for_device(&tiny_mdf()).expect("fw2 mdf assembles");
+        let mut files = assembler.index_files(&transcoded, &identity);
+        for (kind, pack_assets) in [
+            (V3MediaKind::Image, &transcoded.images),
+            (V3MediaKind::Audio, &transcoded.audios),
+        ] {
+            for asset in pack_assets {
+                let bytes = resolve(&asset.source_ref).expect("asset");
+                files.push(assembler.media_file(kind, &asset.device_name, bytes));
+            }
+        }
+        let by_path: HashMap<&str, &Vec<u8>> = files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), &f.bytes))
+            .collect();
+
+        // The exact FLAM file set: ni, key, nm, li, ri, si, info,
+        // img/thumbnail.lif, and the two media — no `bt`.
+        let paths: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "ni",
+                "key",
+                "nm",
+                "li",
+                "ri",
+                "si",
+                "info",
+                "img/thumbnail.lif",
+                "rf/000/1234ABCD",
+                "sf/000/5678EF01"
+            ]
+        );
+
+        // `ni` cleartext and untouched.
+        assert_eq!(
+            by_path.get("ni").unwrap().as_slice(),
+            transcoded.ni.as_slice()
+        );
+        // `key` RAW: the SNU-derived 32-byte keyfile (the forged-bt shape),
+        // NEVER ciphered.
+        assert_eq!(
+            by_path.get("key").unwrap().as_slice(),
+            b"30526040005530\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0030526040"
+        );
+        // Night mode → the empty marker.
+        assert_eq!(by_path.get("nm").unwrap().len(), 0);
+
+        // `li` / `ri` / `si` ciphered under the WORD-SWAPPED key/IV: a
+        // decipher with it must give back the padded cleartext.
+        let (key, iv) = tiny_mdf_swapped_key_iv();
+        for (name, plain) in [
+            ("li", transcoded.li.clone()),
+            ("ri", transcoded.ri.clone()),
+            ("si", transcoded.si.clone()),
+        ] {
+            let mut decrypted = by_path[name].clone();
+            v3_decipher_in_place(&mut decrypted, &key, &iv);
+            let mut expected = plain;
+            pad_short_ciphered_file(&mut expected);
+            assert_eq!(
+                decrypted, expected,
+                "{name} deciphers back to the padded cleartext"
+            );
+        }
+
+        // `info`: the title unidecoded (this crate's tables render the em
+        // dash as "--"), the `__write_info` layout, no trailing newline,
+        // `No authors.` for an undeclared author.
+        assert_eq!(
+            by_path.get("info").unwrap().as_slice(),
+            b"Cafe -- Noel\nCafe -- Noel\n0\nCafe -- Noel\nNo authors."
+        );
+
+        // `img/thumbnail.lif`: the LIF header + four 0xFE literals + the
+        // end marker, for the 2×2 source.
+        let lif = by_path.get("img/thumbnail.lif").unwrap();
+        assert_eq!(&lif[..13], b"liff\x00\x00\x00\x02\x00\x00\x00\x02\xA2");
+        assert_eq!(lif.len(), 13 + 4 * 3 + 8);
+        assert_eq!(&lif[13..16], &[0xFE, 0x00, 0xF8]);
+
+        // The media: ciphered per the V3 regime (first 512, tail as-is),
+        // under the same device names a V3 pack would use.
+        let img = by_path.get("rf/000/1234ABCD").unwrap();
+        assert_eq!(img.len(), 600);
+        assert_ne!(&img[..16], &[0xAB; 16]);
+        assert_eq!(&img[512..], &[0xAB; 88]);
+        let audio = by_path.get("sf/000/5678EF01").unwrap();
+        assert_eq!(&audio[512..], &[0xCD; 88]);
+    }
+
+    #[test]
+    fn the_flam_info_falls_back_to_the_reference_texts() {
+        let json = r#"{
+            "version":1,"nightModeAvailable":false,
+            "stageNodes":[{"uuid":"s0","squareOne":true,"image":"aaaaaaaaaaaaaaaa1234abcd.bmp",
+                "audio":"bbbbbbbbbbbbbbbb5678ef01.mp3","okTransition":null,"homeTransition":null,
+                "controlSettings":{"wheel":true,"ok":true,"home":false,"pause":false,"autoplay":false}}],
+            "actionNodes":[]
+        }"#;
+        let pack: crate::domain::device::StudioStoryPack = serde_json::from_str(json).unwrap();
+        let transcoded = transcode_pack(&pack).unwrap();
+        let assembler = FlamPackAssembler::for_device(&tiny_mdf()).expect("assembles");
+        // No title at all: the exact STORY_UNKNOWN text the reference
+        // writes when its DB lookup misses.
+        let files = assembler.index_files(&transcoded, &PackIdentity::default());
+        let by_path: HashMap<&str, &Vec<u8>> = files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), &f.bytes))
+            .collect();
+        assert_eq!(
+            by_path.get("info").unwrap().as_slice(),
+            format!(
+                "{FLAM_INFO_UNKNOWN_TITLE}\n{FLAM_INFO_UNKNOWN_TITLE}\n0\n{FLAM_INFO_UNKNOWN_TITLE}\n{FLAM_INFO_NO_AUTHOR}"
+            )
+            .into_bytes()
+        );
+        // No thumbnail offered: no img/thumbnail.lif at all.
+        assert!(!by_path.contains_key("img/thumbnail.lif"));
+    }
+
+    #[test]
+    fn the_flam_assembler_refuses_an_unparseable_mdf() {
+        assert!(FlamPackAssembler::for_device(&[0u8; 100]).is_err());
+        assert!(FlamPackAssembler::for_device(b"").is_err());
+    }
+
+    /// Empirical ground truth against a REAL FLAM (read-only): point
+    /// `RUSTORY_TEST_MDF` at the device `.mdf`, `RUSTORY_TEST_STORYJSON`
+    /// at the story.json of a pack the FLAM holds, `RUSTORY_TEST_ASSETS`
+    /// at a dir of that pack's DEVICE-FORMAT media bytes (the
+    /// normalized BMP / bare-MP3 files, keyed by source reference),
+    /// `RUSTORY_TEST_THUMBNAIL` at its source `thumbnail.png` (optional)
+    /// and `RUSTORY_TEST_FLAM_CONTENT` at the pack's folder ON the device
+    /// (`str/<uuid>/`). Every assembled file must equal the device's
+    /// actual file. NOTE: the device files must come from a tool-written
+    /// (import) pack, not a store-synced one. Ignored by default (needs a
+    /// real FLAM).
+    #[test]
+    #[ignore = "manual: set RUSTORY_TEST_MDF + RUSTORY_TEST_STORYJSON/_ASSETS/_THUMBNAIL/_FLAM_CONTENT"]
+    fn assembles_a_real_flam_pack_matching_the_reference() {
+        use std::path::PathBuf;
+        let json =
+            std::fs::read_to_string(std::env::var("RUSTORY_TEST_STORYJSON").unwrap()).unwrap();
+        let pack: crate::domain::device::StudioStoryPack = serde_json::from_str(&json).unwrap();
+        let transcoded = transcode_pack(&pack).unwrap();
+        let mdf = std::fs::read(std::env::var("RUSTORY_TEST_MDF").unwrap()).unwrap();
+        let assets_dir = PathBuf::from(std::env::var("RUSTORY_TEST_ASSETS").unwrap());
+        let content_dir = PathBuf::from(std::env::var("RUSTORY_TEST_FLAM_CONTENT").unwrap());
+        let identity = PackIdentity {
+            title: pack.title.clone(),
+            author: pack.author.clone(),
+            thumbnail: std::env::var("RUSTORY_TEST_THUMBNAIL")
+                .ok()
+                .and_then(|path| std::fs::read(path).ok()),
+        };
+
+        let assembler = FlamPackAssembler::for_device(&mdf).expect("mdf");
+        let mut files = assembler.index_files(&transcoded, &identity);
+        for (kind, pack_assets) in [
+            (V3MediaKind::Image, &transcoded.images),
+            (V3MediaKind::Audio, &transcoded.audios),
+        ] {
+            for asset in pack_assets {
+                let bytes = std::fs::read(assets_dir.join(&asset.source_ref))
+                    .unwrap_or_else(|err| panic!("asset missing: {}: {err}", asset.source_ref));
+                files.push(assembler.media_file(kind, &asset.device_name, bytes));
+            }
+        }
+
+        let mut checked = 0usize;
+        for f in &files {
+            let device_path = content_dir.join(&f.rel_path);
+            let device_bytes = std::fs::read(&device_path)
+                .unwrap_or_else(|_| panic!("device file missing: {}", f.rel_path));
+            assert_eq!(
+                f.bytes, device_bytes,
+                "[flam-assembly-smoke] mismatch on {}",
+                f.rel_path
+            );
+            checked += 1;
+        }
+        eprintln!("[flam-assembly-smoke] {checked} files all match the device byte-for-byte ✓");
     }
 }

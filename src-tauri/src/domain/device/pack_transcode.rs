@@ -42,6 +42,16 @@ const NI_STAGE_RECORD_LEN: usize = 44;
 pub struct StudioStoryPack {
     #[serde(default)]
     pub version: u16,
+    /// The story title, as the source names it (STUdio `story.json`
+    /// `title`). Not every pack declares one — a FLAM `info` file built
+    /// from a pack without a title falls back to the unknown-story text,
+    /// exactly as the reference tooling does.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The story author, as the source names it. Rarely declared; the
+    /// FLAM `info` file writes `No authors.` when it is absent.
+    #[serde(default)]
+    pub author: Option<String>,
     #[serde(rename = "nightModeAvailable", default)]
     pub night_mode_available: bool,
     #[serde(rename = "stageNodes")]
@@ -501,6 +511,8 @@ mod tests {
     fn ni_header_matches_the_spec() {
         let pack = StudioStoryPack {
             version: 1,
+            title: None,
+            author: None,
             night_mode_available: false,
             stage_nodes: vec![StudioStageNode {
                 uuid: "s0".into(),
@@ -532,6 +544,8 @@ mod tests {
         // the entry stage's image index and its ri basename must agree.
         let pack = StudioStoryPack {
             version: 1,
+            title: None,
+            author: None,
             night_mode_available: false,
             stage_nodes: vec![StudioStageNode {
                 uuid: "s0".into(),
@@ -555,6 +569,8 @@ mod tests {
         // An entry WITHOUT an image round-trips to None (index -1).
         let bare = StudioStoryPack {
             version: 1,
+            title: None,
+            author: None,
             night_mode_available: false,
             stage_nodes: vec![StudioStageNode {
                 uuid: "s0".into(),
@@ -589,6 +605,8 @@ mod tests {
     fn a_leaf_stage_writes_minus_one_transitions_and_asset_indices() {
         let pack = StudioStoryPack {
             version: 1,
+            title: None,
+            author: None,
             night_mode_available: false,
             stage_nodes: vec![StudioStageNode {
                 uuid: "s0".into(),
@@ -620,6 +638,8 @@ mod tests {
         // s0 --ok--> A0[opt: s1] ; s1 --ok--> A1[opt: s0, s1]
         let pack = StudioStoryPack {
             version: 1,
+            title: None,
+            author: None,
             night_mode_available: false,
             stage_nodes: vec![
                 StudioStageNode {
@@ -756,6 +776,8 @@ mod tests {
     fn media_pack(stage_nodes: Vec<StudioStageNode>) -> StudioStoryPack {
         StudioStoryPack {
             version: 1,
+            title: None,
+            author: None,
             night_mode_available: false,
             stage_nodes,
             action_nodes: vec![],
@@ -1184,6 +1206,8 @@ mod tests {
     fn a_dangling_action_reference_fails_closed() {
         let pack = StudioStoryPack {
             version: 1,
+            title: None,
+            author: None,
             night_mode_available: false,
             stage_nodes: vec![StudioStageNode {
                 uuid: "s0".into(),

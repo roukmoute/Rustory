@@ -338,6 +338,8 @@ pub fn synthesize_sequential_pack(pack_uuid: &str, episodes: &[EpisodeAssets]) -
 
     StudioStoryPack {
         version: 1,
+        title: None,
+        author: None,
         night_mode_available: false,
         stage_nodes,
         action_nodes,
@@ -499,6 +501,8 @@ pub fn synthesize_menu_pack(pack_uuid: &str, assets: &MenuPackAssets) -> StudioS
 
     StudioStoryPack {
         version: 1,
+        title: None,
+        author: None,
         night_mode_available: false,
         stage_nodes,
         action_nodes,
@@ -859,6 +863,8 @@ pub fn synthesize_choice_pack(
 
     StudioStoryPack {
         version: 1,
+        title: None,
+        author: None,
         night_mode_available: false,
         stage_nodes,
         action_nodes,

@@ -125,6 +125,14 @@ tar = "=0.4.46"
 # no C library. It brings one more crate, `lzma-rust2` (pure Rust,
 # Apache-2.0), and respects the CI build constraint (no cmake).
 sevenz-rust2 = { version = "=0.27.0", default-features = false }
+# Added 2026-12-31 for the FLAM send of an archive: the FLAM `info` file
+# (the story title + author the device library shows) is written
+# ASCII-transliterated, exactly as the STUdio-tool reference does — an
+# accented title ("complète") must not reach the file as UTF-8. `unidecode`
+# is the pure-Rust port of the classic python-unidecode tables: ZERO
+# dependencies, BSD-3, no cmake — the CI build constraint holds. Pinned
+# strict, like every other dep here.
+unidecode = "=0.3.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Windows speech runtime (WinRT `Windows.Media.SpeechSynthesis`) for the

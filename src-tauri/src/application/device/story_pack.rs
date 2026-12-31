@@ -132,7 +132,7 @@ pub fn plan_named_story_pack(
 
     let presentation = read_presentation_rows(db, story_id)?;
     let names = stage_names(presentation.layout, story_id, &title, &episode_labels);
-    let pack = match presentation.layout {
+    let mut pack = match presentation.layout {
         StoryLayout::Sequential => synthesize_sequential_pack(story_id, &assets),
         StoryLayout::Menu => {
             // The spoken announcements: refused as a whole while any is
@@ -191,6 +191,11 @@ pub fn plan_named_story_pack(
             )
         }
     };
+    // The FLAM `info` file carries the story title: a synthesized pack
+    // knows it from the library, where a source `story.json` may not
+    // declare it at all. The send and the export share the very same pack,
+    // so the title rides on it for both.
+    pack.title = Some(title.clone());
     Ok(PlannedStoryPack {
         pack,
         title,
@@ -242,8 +247,11 @@ fn plan_choice_pack(
     }
 
     let stage_names = choice_stage_names(&pack_uuid, &title, &nodes);
+    let mut pack = synthesize_choice_pack(&pack_uuid, &nodes, &assets);
+    // The FLAM `info` title — the same rule as the episode layouts.
+    pack.title = Some(title.clone());
     Ok(PlannedStoryPack {
-        pack: synthesize_choice_pack(&pack_uuid, &nodes, &assets),
+        pack,
         title,
         stage_names,
     })

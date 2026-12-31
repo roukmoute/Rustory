@@ -356,6 +356,8 @@ impl DevicePackIndex {
 
         StudioStoryPack {
             version: self.pack_version,
+            title: None,
+            author: None,
             night_mode_available,
             stage_nodes,
             action_nodes,

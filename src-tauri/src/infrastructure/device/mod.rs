@@ -18,6 +18,7 @@ pub mod cipher_v1v2;
 pub mod deleter;
 pub(crate) mod flam_index;
 pub mod library_reader;
+pub mod lif;
 pub mod pack_assembly;
 pub mod pack_reader;
 pub mod parser;
