@@ -221,9 +221,7 @@ const OFFICIAL_DEVICE_SUPPORT_MATRIX: &[DeviceSupportLine] = &[
             send_archive: OperationSupport::NotAvailable {
                 reason: FLAM_WRITE_UNPROVEN_REASON,
             },
-            reorder_stories: OperationSupport::NotAvailable {
-                reason: FLAM_WRITE_UNPROVEN_REASON,
-            },
+            reorder_stories: OperationSupport::Available,
         },
     },
 ];
@@ -351,6 +349,7 @@ mod tests {
         assert!(ops.inspect_story);
         assert!(ops.import_story);
         assert!(ops.delete_story);
+        assert!(ops.reorder_stories);
         assert!(!ops.write_story);
         assert!(!ops.send_archive);
         let line = official_device_support_matrix()

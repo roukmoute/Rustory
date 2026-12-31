@@ -35,7 +35,7 @@ pub struct ReorderedDeviceStories {
     pub family: DeviceFamily,
     pub firmware_cohort: FirmwareCohort,
     /// The identifier the device answers to ONCE the order is written: it
-    /// follows the pack index, which a reorder rewrites. It lets the next
+    /// follows the pack index on Lunii, but remains stable on FLAM (`.mdf`). It lets the next
     /// move name the SAME device at once, with no detection in between.
     /// `None` when the device can no longer be read as that volume
     /// (unplugged right after the write, another device in its place).
@@ -76,7 +76,11 @@ pub fn reorder_device_stories(
     check_operation_allowed(&profile, SupportedOperation::ReorderStories)?;
 
     // 3. The strict atomic index rewrite.
-    match reorderer.reorder_packs(&mount_path, &request.ordered_pack_uuids) {
+    match reorderer.reorder_packs_for_family(
+        &mount_path,
+        &request.ordered_pack_uuids,
+        profile.family,
+    ) {
         Ok(outcome) => {
             let changed = matches!(outcome, ReorderOutcome::Reordered);
             Ok(ReorderedDeviceStories {
@@ -234,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flam_is_refused_at_the_gate_before_any_write() {
+    fn a_flam_with_a_mismatched_identity_is_refused_before_any_write() {
         let scanner = MockDeviceScanner::new();
         scanner.enqueue_supported_flam();
         let reorderer = MockDevicePackReorderer::new();
@@ -243,11 +247,8 @@ mod tests {
         let err = reorder_device_stories(&scanner, &reorderer, &req, Duration::from_millis(300))
             .expect_err("refused");
         let v = serde_json::to_value(&err).unwrap();
-        // Either the identity check or the gate refuses — never a write.
-        assert!(
-            v["details"]["source"] == "device_changed"
-                || v["details"]["source"] == "capability_gate"
-        );
+        assert_eq!(v["details"]["source"], "device_changed");
+        assert_eq!(v["details"]["cause"], "identifier_mismatch");
         assert_eq!(reorderer.call_count(), 0);
     }
 
@@ -295,5 +296,138 @@ mod tests {
             "device_absent"
         );
         assert_eq!(reorderer.call_count(), 0);
+    }
+
+    fn setup_flam() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let mount = directory.path();
+        std::fs::create_dir_all(mount.join("etc/library")).unwrap();
+        std::fs::create_dir(mount.join("str")).unwrap();
+        std::fs::write(mount.join(".mdf"), b"MOCK_MDF").unwrap();
+        std::fs::write(
+            mount.join("etc/library/list"),
+            format!("{}\n{}\n", FLAM_ORDER[0], FLAM_ORDER[1]),
+        )
+        .unwrap();
+        for uuid in FLAM_ORDER {
+            let target = mount.join("str").join(uuid);
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("payload"), uuid.as_bytes()).unwrap();
+        }
+        directory
+    }
+
+    fn enqueue_flam_scan(scanner: &MockDeviceScanner, mount: &std::path::Path) {
+        use crate::infrastructure::device::{CandidateFacts, DeviceCandidate, DeviceScanReport};
+        scanner.enqueue(Ok(DeviceScanReport {
+            candidates: vec![DeviceCandidate {
+                mount_path: mount.to_path_buf(),
+                volume_serial: Some("FLAM_SERIAL".into()),
+                facts: CandidateFacts::Flam {
+                    mdf_payload: b"MOCK_MDF".to_vec(),
+                    has_str_dir: true,
+                    has_etc_dir: true,
+                },
+            }],
+            elapsed: Duration::from_millis(1),
+            truncated_due_to_timeout: false,
+        }));
+    }
+
+    #[test]
+    fn the_real_flam_reorderer_changes_the_text_order_and_preserves_device_identity() {
+        use crate::infrastructure::device::SystemDevicePackReorderer;
+        let directory = setup_flam();
+        let scanner = MockDeviceScanner::new();
+        enqueue_flam_scan(&scanner, directory.path());
+        enqueue_flam_scan(&scanner, directory.path());
+        let identifier = compute_device_identifier(b"MOCK_MDF", Some("FLAM_SERIAL"));
+        let request = ReorderDeviceStoriesRequest {
+            device_identifier: identifier.clone(),
+            ordered_pack_uuids: vec![FLAM_ORDER[1].into(), FLAM_ORDER[0].into()],
+        };
+
+        let result = reorder_device_stories(
+            &scanner,
+            &SystemDevicePackReorderer,
+            &request,
+            Duration::from_millis(300),
+        )
+        .unwrap();
+
+        assert_eq!(result.family, DeviceFamily::Flam);
+        assert!(result.changed);
+        assert_eq!(result.count, 2);
+        assert_eq!(result.device_identifier_after, Some(identifier));
+        assert_eq!(
+            std::fs::read(directory.path().join("etc/library/list")).unwrap(),
+            format!("{}\n{}\n", FLAM_ORDER[1], FLAM_ORDER[0]).as_bytes()
+        );
+        assert!(!directory.path().join(".pi").exists());
+        for uuid in FLAM_ORDER {
+            assert_eq!(
+                std::fs::read(directory.path().join("str").join(uuid).join("payload")).unwrap(),
+                uuid.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_unchanged_flam_order_keeps_its_identity_without_a_second_scan() {
+        use crate::infrastructure::device::SystemDevicePackReorderer;
+        let directory = setup_flam();
+        let scanner = MockDeviceScanner::new();
+        enqueue_flam_scan(&scanner, directory.path());
+        let identifier = compute_device_identifier(b"MOCK_MDF", Some("FLAM_SERIAL"));
+        let request = ReorderDeviceStoriesRequest {
+            device_identifier: identifier.clone(),
+            ordered_pack_uuids: FLAM_ORDER.iter().map(|uuid| (*uuid).to_string()).collect(),
+        };
+        let before = std::fs::read(directory.path().join("etc/library/list")).unwrap();
+
+        let result = reorder_device_stories(
+            &scanner,
+            &SystemDevicePackReorderer,
+            &request,
+            Duration::from_millis(300),
+        )
+        .unwrap();
+
+        assert!(!result.changed);
+        assert_eq!(result.device_identifier_after, Some(identifier));
+        assert_eq!(
+            std::fs::read(directory.path().join("etc/library/list")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn a_real_flam_reorder_refuses_a_stale_request_without_discarding_an_entry() {
+        use crate::infrastructure::device::SystemDevicePackReorderer;
+        let directory = setup_flam();
+        let scanner = MockDeviceScanner::new();
+        enqueue_flam_scan(&scanner, directory.path());
+        let request = ReorderDeviceStoriesRequest {
+            device_identifier: compute_device_identifier(b"MOCK_MDF", Some("FLAM_SERIAL")),
+            ordered_pack_uuids: vec![FLAM_ORDER[0].into()],
+        };
+        let before = std::fs::read(directory.path().join("etc/library/list")).unwrap();
+
+        let error = reorder_device_stories(
+            &scanner,
+            &SystemDevicePackReorderer,
+            &request,
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["details"]["source"],
+            "reorder_diverged"
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("etc/library/list")).unwrap(),
+            before
+        );
     }
 }
