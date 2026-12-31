@@ -610,6 +610,24 @@ mod tests {
     }
 
     #[test]
+    fn flam_observed_layout_with_empty_hidden_index_needs_no_hidden_directory() {
+        let (_guard, mount) =
+            temp_flam_mount_with_library(&[FlamLibraryEntry::visible(FLAM_UUID_A)]);
+        std::fs::write(mount.join(FLAM_HIDDEN_LIBRARY_INDEX_REL), []).unwrap();
+        // The hardware has str/<uuid>, an empty list.hidden, no str.hidden.
+        let hidden = mount.join(FLAM_HIDDEN_STORY_DIR);
+        if hidden.exists() {
+            std::fs::remove_dir(hidden).unwrap();
+        }
+        let library = read_flam(&mount, budget()).unwrap();
+        assert_eq!(library.entries.len(), 1);
+        assert_eq!(library.entries[0].uuid, FLAM_UUID_A);
+        assert!(library.entries[0].content_present);
+        assert!(!library.entries[0].hidden);
+        assert!(!library.had_trailing_bytes);
+    }
+
+    #[test]
     fn flam_missing_list_yields_a_legitimately_empty_inventory() {
         // The index is NOT a recognition marker: a conforming FLAM whose
         // required markers are STILL PRESENT but without

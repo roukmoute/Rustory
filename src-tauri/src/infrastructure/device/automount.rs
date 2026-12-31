@@ -1,4 +1,4 @@
-//! Best-effort auto-mount for plugged Lunii volumes the desktop session
+//! Best-effort auto-mount for plugged Lunii / FLAM volumes the desktop session
 //! did not auto-mount.
 //!
 //! Linux only — on macOS / Windows the OS mounts USB Mass Storage
@@ -11,12 +11,12 @@
 //! signature.
 //!
 //! Filtering policy (Linux):
-//! - the candidate block device must be a partition whose `Drive` path
-//!   contains "STM" — Lunii devices report through STM32-based USB
+//! - a Lunii candidate's `Drive` path contains "STM" — Lunii devices report through STM32-based USB
 //!   bridges and udisks2 surfaces "STM_Product_*" as the drive id.
 //!   This excludes generic USB sticks (SanDisk, Kingston, …) from the
 //!   auto-mount path so we never mutate unrelated media without the
-//!   user's intent.
+//!   user's intent. FLAM candidates instead require the exact USB VID:PID
+//!   303a:819e from the block device's sysfs ancestry, never its label.
 //! - `IdType` must be "vfat" and `IdUsage` must be "filesystem".
 //! - `MountPoints` must be empty (already-mounted volumes are left
 //!   alone — `read_connected_lunii` will pick them up via the regular
@@ -76,6 +76,22 @@ pub fn looks_like_lunii_candidate(
     true
 }
 
+/// The observed FLAM USB identity, with the same filesystem and mount
+/// prerequisites as Lunii. A volume called "FLAM" alone is not evidence.
+pub fn looks_like_flam_candidate(
+    vendor_id: &str,
+    product_id: &str,
+    id_type: &str,
+    id_usage: &str,
+    mount_points: &[String],
+) -> bool {
+    vendor_id.eq_ignore_ascii_case("303a")
+        && product_id.eq_ignore_ascii_case("819e")
+        && id_type == "vfat"
+        && id_usage == "filesystem"
+        && mount_points.is_empty()
+}
+
 const ENV_OPT_OUT: &str = "RUSTORY_DEVICE_AUTOMOUNT";
 
 fn opt_out() -> bool {
@@ -103,7 +119,7 @@ pub fn try_automount_lunii_candidates() -> Vec<MountAttempt> {
 #[cfg(target_os = "linux")]
 mod platform {
     use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -112,7 +128,12 @@ mod platform {
     use zbus::names::InterfaceName;
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-    use super::{looks_like_lunii_candidate, MountAttempt, MountOutcome};
+    use super::{
+        looks_like_flam_candidate, looks_like_lunii_candidate, MountAttempt, MountOutcome,
+    };
+    use crate::domain::device::{
+        FLAM_CONFIG_DIR, FLAM_PRIMARY_MARKER, FLAM_STORY_DIR, MAX_METADATA_FILE_BYTES,
+    };
 
     /// Per-call timeout for every D-Bus round-trip we make to
     /// udisks2. zbus 5's blocking API has no built-in deadline so we
@@ -234,7 +255,27 @@ mod platform {
         // criteria and we still bail out cleanly on `Skipped`.
         let mount_points = filesystem_mount_points(conn, block_path).unwrap_or_default();
 
-        if !looks_like_lunii_candidate(drive_path.as_str(), &id_type, &id_usage, &mount_points) {
+        let is_lunii =
+            looks_like_lunii_candidate(drive_path.as_str(), &id_type, &id_usage, &mount_points);
+        // Only consult kernel USB attributes for an unmounted FAT volume.
+        // No marker contents or block-device contents are read here.
+        let usb_identity = if !is_lunii
+            && id_type == "vfat"
+            && id_usage == "filesystem"
+            && mount_points.is_empty()
+        {
+            block_props
+                .get("Device")
+                .and_then(owned_value_as_device_path)
+                .and_then(|device| usb_identity_for_block(Path::new("/sys/class/block"), &device))
+        } else {
+            None
+        };
+        let is_flam = usb_identity.as_ref().is_some_and(|(vendor, product)| {
+            looks_like_flam_candidate(vendor, product, &id_type, &id_usage, &mount_points)
+        });
+
+        if !is_lunii && !is_flam {
             if !mount_points.is_empty() {
                 return Ok(Some(MountOutcome::AlreadyMounted));
             }
@@ -243,7 +284,7 @@ mod platform {
             }));
         }
 
-        // Candidate matches the tight Lunii signature → ask udisks2
+        // Candidate matches the tight Lunii or FLAM identity → ask udisks2
         // to mount it. Pass an empty options dict; udisks2 picks safe
         // defaults (read-write, user-private mountpoint).
         let proxy = Proxy::new(
@@ -275,7 +316,12 @@ mod platform {
         // behalf. An Unmount failure here is NOT silent: the caller
         // gets a typed `Failed` outcome so support can spot media
         // left mounted by Rustory's auto-mount path.
-        if !is_validated_lunii_volume(&mountpoint) {
+        let valid = if is_flam {
+            is_validated_flam_volume(&mountpoint)
+        } else {
+            is_validated_lunii_volume(&mountpoint)
+        };
+        if !valid {
             let unmount_result =
                 proxy.call::<_, _, ()>("Unmount", &(HashMap::<String, OwnedValue>::new(),));
             if unmount_result.is_err() {
@@ -284,7 +330,11 @@ mod platform {
                 }));
             }
             return Ok(Some(MountOutcome::Skipped {
-                reason: "validated_not_lunii",
+                reason: if is_flam {
+                    "validated_not_flam"
+                } else {
+                    "validated_not_lunii"
+                },
             }));
         }
         Ok(Some(MountOutcome::Mounted { mountpoint }))
@@ -292,6 +342,44 @@ mod platform {
 
     fn is_validated_lunii_volume(root: &std::path::Path) -> bool {
         root.join(LUNII_PRIMARY_MARKER).is_file() && root.join(LUNII_DEVICE_ID_MARKER).is_file()
+    }
+
+    fn is_validated_flam_volume(root: &Path) -> bool {
+        // Recognition is structural: do not open or interpret `.mdf`.
+        // Keep the scanner's Lunii precedence and no-follow discipline.
+        if std::fs::symlink_metadata(root.join(LUNII_PRIMARY_MARKER)).is_ok() {
+            return false;
+        }
+        std::fs::symlink_metadata(root.join(FLAM_PRIMARY_MARKER)).is_ok_and(|metadata| {
+            metadata.is_file() && metadata.len() > 0 && metadata.len() <= MAX_METADATA_FILE_BYTES
+        }) && super::super::system::is_real_directory(&root.join(FLAM_STORY_DIR))
+            && super::super::system::is_real_directory(&root.join(FLAM_CONFIG_DIR))
+    }
+
+    fn owned_value_as_device_path(value: &OwnedValue) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes: Vec<u8> = value.try_clone().ok()?.try_into().ok()?;
+        if bytes.pop()? != 0 || bytes.contains(&0) {
+            return None;
+        }
+        Some(std::ffi::OsString::from_vec(bytes).into())
+    }
+
+    fn usb_identity_for_block(sysfs_blocks: &Path, device: &Path) -> Option<(String, String)> {
+        // UDisks Device is the canonical /dev name, not a user-supplied path.
+        if device.parent() != Some(Path::new("/dev")) {
+            return None;
+        }
+        let block = std::fs::canonicalize(sysfs_blocks.join(device.file_name()?)).ok()?;
+        for ancestor in block.ancestors() {
+            if let (Ok(vendor), Ok(product)) = (
+                std::fs::read_to_string(ancestor.join("idVendor")),
+                std::fs::read_to_string(ancestor.join("idProduct")),
+            ) {
+                return Some((vendor.trim().to_owned(), product.trim().to_owned()));
+            }
+        }
+        None
     }
 
     fn block_properties(
@@ -364,6 +452,61 @@ mod platform {
         }
         "unknown"
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn flam_usb_identity_is_read_from_the_partition_usb_ancestor() {
+            let root = tempfile::tempdir().unwrap();
+            let usb = root.path().join("devices/usb1/1-1");
+            let partition = usb.join("storage/block/sda/sda1");
+            let blocks = root.path().join("class/block");
+            std::fs::create_dir_all(&partition).unwrap();
+            std::fs::create_dir_all(&blocks).unwrap();
+            std::fs::write(usb.join("idVendor"), "303a\n").unwrap();
+            std::fs::write(usb.join("idProduct"), "819e\n").unwrap();
+            std::os::unix::fs::symlink(&partition, blocks.join("sda1")).unwrap();
+            assert_eq!(
+                usb_identity_for_block(&blocks, Path::new("/dev/sda1")),
+                Some(("303a".into(), "819e".into()))
+            );
+            assert!(usb_identity_for_block(&blocks, Path::new("/dev/missing")).is_none());
+            assert!(usb_identity_for_block(&blocks, Path::new("/tmp/sda1")).is_none());
+        }
+
+        #[test]
+        fn flam_mount_validation_accepts_observed_marker_shape_but_not_symlinks() {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join(FLAM_PRIMARY_MARKER), [0; 126]).unwrap();
+            std::fs::create_dir(root.path().join(FLAM_STORY_DIR)).unwrap();
+            std::fs::create_dir(root.path().join(FLAM_CONFIG_DIR)).unwrap();
+            assert!(is_validated_flam_volume(root.path()));
+
+            std::fs::rename(
+                root.path().join(FLAM_PRIMARY_MARKER),
+                root.path().join("marker"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("marker", root.path().join(FLAM_PRIMARY_MARKER)).unwrap();
+            assert!(!is_validated_flam_volume(root.path()));
+        }
+
+        #[test]
+        fn flam_mount_validation_refuses_incomplete_or_conflicting_markers() {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join(FLAM_PRIMARY_MARKER), [0; 126]).unwrap();
+            std::fs::create_dir(root.path().join(FLAM_STORY_DIR)).unwrap();
+            assert!(!is_validated_flam_volume(root.path()));
+            std::fs::create_dir(root.path().join(FLAM_CONFIG_DIR)).unwrap();
+            std::fs::write(root.path().join(FLAM_PRIMARY_MARKER), []).unwrap();
+            assert!(!is_validated_flam_volume(root.path()));
+            std::fs::write(root.path().join(FLAM_PRIMARY_MARKER), [0; 126]).unwrap();
+            std::fs::write(root.path().join(LUNII_PRIMARY_MARKER), [0]).unwrap();
+            assert!(!is_validated_flam_volume(root.path()));
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -435,6 +578,33 @@ mod tests {
             "",
             "filesystem",
             &[],
+        ));
+    }
+
+    #[test]
+    fn flam_requires_its_exact_usb_identity_and_an_unmounted_fat_filesystem() {
+        assert!(looks_like_flam_candidate(
+            "303a",
+            "819e",
+            "vfat",
+            "filesystem",
+            &[]
+        ));
+        for (vendor, product, fs, usage) in [
+            ("303a", "1001", "vfat", "filesystem"),
+            ("1234", "819e", "vfat", "filesystem"),
+            ("", "", "vfat", "filesystem"),
+            ("303a", "819e", "ext4", "filesystem"),
+            ("303a", "819e", "vfat", "other"),
+        ] {
+            assert!(!looks_like_flam_candidate(vendor, product, fs, usage, &[]));
+        }
+        assert!(!looks_like_flam_candidate(
+            "303a",
+            "819e",
+            "vfat",
+            "filesystem",
+            &["/media/FLAM".into()]
         ));
     }
 

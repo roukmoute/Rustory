@@ -27,8 +27,8 @@ pub const EXTRA_MOUNT_ROOTS_ENV: &str = "RUSTORY_DEVICE_MOUNT_ROOTS";
 /// `sysinfo::Disks::new_with_refreshed_list()`.
 pub const SYSTEM_SCANNER_DEFAULT: &str = "<sysinfo>";
 
-/// Production [`DeviceScanner`] backed by `sysinfo` for cross-platform
-/// disk enumeration plus stdlib for marker reads.
+/// Production [`DeviceScanner`] backed by the Linux mount table / sysfs,
+/// or `sysinfo` on other platforms, plus stdlib for marker reads.
 ///
 /// In test contexts the scanner can be constructed with explicit mount
 /// roots via [`SystemDeviceScanner::with_explicit_mount_roots`]. The
@@ -66,29 +66,84 @@ impl SystemDeviceScanner {
         }
     }
 
-    fn enumerate_roots(&self) -> Vec<PathBuf> {
+    fn enumerate_roots(&self) -> std::io::Result<Vec<PathBuf>> {
         match &self.source {
             ScannerSource::Sysinfo => {
-                let disks = sysinfo::Disks::new_with_refreshed_list();
-                // Restrict the sysinfo-discovered roots to removable
-                // volumes: a Lunii is a USB Mass Storage device, so
-                // probing every system mount (/, /home, /boot/efi, …)
-                // would waste budget AND risk surfacing a system
-                // partition that just happens to ship vfat. Honest
-                // for production; tests inject roots via the
-                // `with_explicit_mount_roots` path and bypass this
-                // filter.
-                let mut roots: Vec<PathBuf> = disks
-                    .iter()
-                    .filter(|d| d.is_removable())
-                    .map(|d| d.mount_point().to_path_buf())
-                    .collect();
+                let mut roots = mounted_removable_roots()?;
                 roots.extend(extra_mount_roots_from_env());
-                deduplicate_paths(roots)
+                Ok(deduplicate_paths(roots))
             }
-            ScannerSource::ExplicitRoots(roots) => deduplicate_paths(roots.clone()),
+            ScannerSource::ExplicitRoots(roots) => Ok(deduplicate_paths(roots.clone())),
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mounted_removable_roots() -> std::io::Result<Vec<PathBuf>> {
+    Ok(sysinfo::Disks::new_with_refreshed_list()
+        .iter()
+        .filter(|disk| disk.is_removable())
+        .map(|disk| disk.mount_point().to_path_buf())
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+fn mounted_removable_roots() -> std::io::Result<Vec<PathBuf>> {
+    // sysinfo 0.32 calls statvfs for EVERY mounted disk, before callers
+    // can filter it. Computing free space on a slow FAT volume may spend
+    // the whole detection budget. Detection needs only the mount path and
+    // removable flag, both available from the kernel without that I/O.
+    let mounts = std::fs::read("/proc/self/mountinfo")?;
+    Ok(linux_removable_roots(&mounts, Path::new("/sys/dev/block")))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_removable_roots(mountinfo: &[u8], sysfs_blocks: &Path) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    mountinfo
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+            let device = std::str::from_utf8(fields.get(2)?).ok()?;
+            let (major, minor) = device.split_once(':')?;
+            major.parse::<u32>().ok()?;
+            minor.parse::<u32>().ok()?;
+            let block = std::fs::canonicalize(sysfs_blocks.join(device)).ok()?;
+            // Partitions inherit the parent disk's removable attribute.
+            let removable = block
+                .ancestors()
+                .find_map(|ancestor| std::fs::read_to_string(ancestor.join("removable")).ok())?;
+            if removable.trim() != "1" {
+                return None;
+            }
+            let encoded = fields.get(4)?;
+            let mut decoded = Vec::with_capacity(encoded.len());
+            let mut position = 0;
+            while position < encoded.len() {
+                // mountinfo escapes whitespace and backslashes as octal.
+                if encoded[position] == b'\\' {
+                    let digits = encoded.get(position + 1..position + 4)?;
+                    if !digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+                        return None;
+                    }
+                    let value = (digits[0] - b'0') as u16 * 64
+                        + (digits[1] - b'0') as u16 * 8
+                        + (digits[2] - b'0') as u16;
+                    if value == 0 || value > u8::MAX as u16 {
+                        return None;
+                    }
+                    decoded.push(value as u8);
+                    position += 4;
+                } else {
+                    decoded.push(encoded[position]);
+                    position += 1;
+                }
+            }
+            let path = PathBuf::from(std::ffi::OsString::from_vec(decoded));
+            path.is_absolute().then_some(path)
+        })
+        .collect()
 }
 
 /// Order-preserving dedup. We want the first occurrence of each
@@ -173,56 +228,69 @@ pub(crate) fn is_real_directory(path: &Path) -> bool {
 impl DeviceScanner for SystemDeviceScanner {
     fn scan(&self, budget: Duration) -> Result<DeviceScanReport, AppError> {
         let started = Instant::now();
-        let roots = self.enumerate_roots();
-        // Per-scan deadline shared with read_bounded so a hung mount
-        // cannot keep the spawn_blocking worker alive past the budget.
-        // The flag is set once `started.elapsed() >= budget` is
-        // observed by the per-root loop; the next read inside
-        // read_bounded notices it and aborts the I/O with an Interrupted
-        // error that the soft-error branch surfaces as `kind = timeout`.
-        let deadline_exceeded = Arc::new(AtomicBool::new(false));
-
-        let mut candidates: Vec<DeviceCandidate> = Vec::new();
-        let mut truncated = false;
-        // Track per-root soft errors so we can fail-loud when EVERY
-        // root either was permission-denied or vanished before we
-        // could read it — silently returning "no device" in that case
-        // makes the AC #3 "scan transport failure" branch (the panel's
-        // `Détection indisponible`) dead in production.
-        let mut first_soft_error_kind: Option<&'static str> = None;
-
-        for root in roots {
-            if started.elapsed() >= budget {
-                truncated = true;
-                deadline_exceeded.store(true, Ordering::Relaxed);
-                break;
-            }
-            match probe_root(&root, &deadline_exceeded) {
-                Ok(Some(candidate)) => candidates.push(candidate),
-                Ok(None) => continue,
-                Err(ProbeError::FatalScan(io_err)) => {
-                    return Err(map_fatal_scan_error(io_err));
-                }
-                Err(ProbeError::Soft(io_err)) => {
-                    if first_soft_error_kind.is_none() {
-                        first_soft_error_kind = Some(io_kind_label(io_err.kind()));
-                    }
-                }
-            }
-        }
-
-        if candidates.is_empty() && !truncated {
-            if let Some(kind) = first_soft_error_kind {
-                return Err(soft_scan_error(kind));
-            }
-        }
-
-        Ok(DeviceScanReport {
-            candidates,
-            elapsed: started.elapsed(),
-            truncated_due_to_timeout: truncated,
-        })
+        let roots = self.enumerate_roots().map_err(map_fatal_scan_error)?;
+        scan_roots(roots, started, budget, probe_root)
     }
+}
+
+fn scan_roots(
+    roots: Vec<PathBuf>,
+    started: Instant,
+    budget: Duration,
+    mut probe: impl FnMut(&Path, &Arc<AtomicBool>) -> Result<Option<DeviceCandidate>, ProbeError>,
+) -> Result<DeviceScanReport, AppError> {
+    // Cooperative deadline checked between roots and after the last
+    // probe. A blocking OS read cannot be interrupted by this flag;
+    // any overrun must nevertheless be reported as a truncated scan.
+    let deadline_exceeded = Arc::new(AtomicBool::new(false));
+
+    let mut candidates: Vec<DeviceCandidate> = Vec::new();
+    let mut truncated = false;
+    // Track per-root soft errors so we can fail-loud when EVERY
+    // root either was permission-denied or vanished before we
+    // could read it — silently returning "no device" in that case
+    // makes the AC #3 "scan transport failure" branch (the panel's
+    // `Détection indisponible`) dead in production.
+    let mut first_soft_error_kind: Option<&'static str> = None;
+
+    for root in roots {
+        if started.elapsed() >= budget {
+            truncated = true;
+            deadline_exceeded.store(true, Ordering::Relaxed);
+            break;
+        }
+        match probe(&root, &deadline_exceeded) {
+            Ok(Some(candidate)) => candidates.push(candidate),
+            Ok(None) => continue,
+            Err(ProbeError::FatalScan(io_err)) => {
+                return Err(map_fatal_scan_error(io_err));
+            }
+            Err(ProbeError::Soft(io_err)) => {
+                if first_soft_error_kind.is_none() {
+                    first_soft_error_kind = Some(io_kind_label(io_err.kind()));
+                }
+            }
+        }
+    }
+
+    // Includes enumeration overruns and a slow FINAL probe; checking
+    // only at the next iteration would incorrectly report success.
+    if started.elapsed() >= budget {
+        truncated = true;
+        deadline_exceeded.store(true, Ordering::Relaxed);
+    }
+
+    if candidates.is_empty() && !truncated {
+        if let Some(kind) = first_soft_error_kind {
+            return Err(soft_scan_error(kind));
+        }
+    }
+
+    Ok(DeviceScanReport {
+        candidates,
+        elapsed: started.elapsed(),
+        truncated_due_to_timeout: truncated,
+    })
 }
 
 #[derive(Debug)]
@@ -651,6 +719,82 @@ mod tests {
         assert!(!mdf_payload.is_empty());
         assert!(has_str_dir);
         assert!(has_etc_dir);
+    }
+
+    #[test]
+    fn probe_root_accepts_the_observed_flam_marker_size() {
+        let (_guard, root) = temp_flam_mount();
+        // Synthetic bytes only: recognition does not interpret the marker.
+        std::fs::write(root.join(FLAM_PRIMARY_MARKER), [0; 126]).unwrap();
+        let candidate = probe(&root).expect("126-byte FLAM marker must surface");
+        let (payload, has_str, has_etc) = flam_facts(&candidate);
+        assert_eq!(payload.len(), 126);
+        assert!(has_str && has_etc);
+    }
+
+    #[test]
+    fn a_slow_final_probe_reports_timeout_instead_of_a_complete_scan() {
+        let report = scan_roots(
+            vec![PathBuf::from("slow-volume")],
+            Instant::now(),
+            Duration::from_millis(10),
+            |_, _| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert!(report.truncated_due_to_timeout);
+    }
+
+    #[test]
+    fn enumeration_spending_the_budget_is_a_timeout_even_without_roots() {
+        let report = scan_roots(Vec::new(), Instant::now(), Duration::ZERO, |_, _| {
+            panic!("no root should be probed")
+        })
+        .unwrap();
+        assert!(report.truncated_due_to_timeout);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_enumeration_keeps_manual_and_automounted_usb_paths_without_querying_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let sysfs = root.path().join("dev/block");
+        let removable = root.path().join("devices/usb/block/sda");
+        let fixed = root.path().join("devices/fixed/block/nvme0n1");
+        std::fs::create_dir_all(&sysfs).unwrap();
+        std::fs::create_dir_all(removable.join("sda1")).unwrap();
+        std::fs::create_dir_all(&fixed).unwrap();
+        std::fs::write(removable.join("removable"), "1\n").unwrap();
+        std::fs::write(fixed.join("removable"), "0\n").unwrap();
+        std::os::unix::fs::symlink(removable.join("sda1"), sysfs.join("8:1")).unwrap();
+        std::os::unix::fs::symlink(&fixed, sysfs.join("259:0")).unwrap();
+        let mounts = b"30 1 259:0 / / rw - ext4 /dev/nvme0n1 rw\n\
+            40 30 8:1 / /media/user/FLAM ro - vfat /dev/sda1 ro\n\
+            41 30 8:1 / /mnt/My\\040Lunii rw - vfat /dev/sda1 rw\n\
+            42 30 8:1 / /mnt/back\\134slash rw - vfat /dev/sda1 rw\n\
+            43 30 0:44 / /tmp rw - tmpfs tmpfs rw\n";
+        // These mount paths deliberately do not exist: enumeration must
+        // read only kernel metadata, never touch or statvfs the volume.
+        assert_eq!(
+            linux_removable_roots(mounts, &sysfs),
+            vec![
+                PathBuf::from("/media/user/FLAM"),
+                PathBuf::from("/mnt/My Lunii"),
+                PathBuf::from("/mnt/back\\slash"),
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_fixture_roots_do_not_need_a_kernel_mount_or_removable_flag() {
+        let (_guard, root) = temp_flam_mount();
+        let report = SystemDeviceScanner::with_explicit_mount_roots(vec![root])
+            .scan(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(report.candidates.len(), 1);
+        assert!(!report.truncated_due_to_timeout);
     }
 
     #[test]
