@@ -1452,6 +1452,71 @@ describe("<LibraryRoute />", () => {
     ).toBeInTheDocument();
   });
 
+  it("deletes a local story and re-reads the device inventory so its alreadyImported stamp re-composes", async () => {
+    const user = userEvent.setup();
+    // A readable device whose pack Rust stamped `alreadyImported` from
+    // THIS local story: deleting the story removes the provenance row,
+    // so the stamp must flip OFF on the re-read — otherwise the copy
+    // CTA stays blocked on a stale "déjà dans ta bibliothèque".
+    const readableV3 = {
+      kind: "supported" as const,
+      family: "lunii" as const,
+      firmwareCohort: "v3" as const,
+      metadataFormatVersion: 7,
+      deviceIdentifier: "0123456789abcdef0123456789abcdef",
+      supportedOperations: {
+        readLibrary: true,
+        inspectStory: true,
+        importStory: true,
+        writeStory: true,
+        deleteStory: true,
+        sendArchive: true,
+        reorderStories: true,
+      },
+    };
+    mockDevice.mockResolvedValue(readableV3);
+    mockDeviceLibrary.mockResolvedValue({
+      kind: "readable",
+      deviceIdentifier: readableV3.deviceIdentifier,
+      stories: [
+        {
+          uuid: "11111111-1111-1111-1111-111111111111",
+          shortId: "11111111",
+          hidden: false,
+          contentPresent: true,
+          alreadyImported: true,
+          title: null,
+          titleSource: null,
+          thumbnail: null,
+        },
+      ],
+    });
+    mockGet.mockResolvedValueOnce({
+      stories: [{ id: "s1", title: "À supprimer" }],
+    });
+    mockGet.mockResolvedValueOnce({ stories: [] });
+    mockDeleteStories.mockResolvedValueOnce({ deletedIds: ["s1"] });
+    renderLibrary();
+
+    await user.click(
+      await screen.findByRole("button", { name: /à supprimer/i }),
+    );
+    const panel = openDetails();
+    await user.click(
+      within(panel).getByRole("button", { name: /^supprimer$/i }),
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: /confirmer la suppression/i }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /à supprimer/i }),
+      ).not.toBeInTheDocument(),
+    );
+    // The mount read plus the post-deletion re-read of the device truth.
+    await waitFor(() => expect(mockDeviceLibrary).toHaveBeenCalledTimes(2));
+  });
+
   it("keeps the library and the selection intact when the deletion fails, and surfaces the alert", async () => {
     const user = userEvent.setup();
     mockGet.mockResolvedValueOnce({

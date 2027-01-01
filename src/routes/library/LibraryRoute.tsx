@@ -313,7 +313,13 @@ export function LibraryRoute(): React.JSX.Element {
       await deleteStories({ ids });
       clearSelection();
       setDeleteState({ kind: "idle" });
+      // BOTH sides re-read their authoritative truth, like every other
+      // mutation (import flips the device stamp ON; a local delete flips
+      // it OFF). Without the device re-read, a deleted local copy leaves
+      // its device pack stamped "déjà dans ta bibliothèque" until a
+      // manual rescan, and the copy CTA stays blocked on the stale stamp.
       invalidate();
+      deviceLibrary.refresh();
     } catch (err) {
       setDeleteState({ kind: "failed", message: toAppError(err).message });
     }
