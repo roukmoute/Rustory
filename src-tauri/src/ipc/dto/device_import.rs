@@ -93,8 +93,13 @@ mod tests {
 
     #[test]
     fn outcome_serializes_in_camel_case() {
+        // The import outcome story is ALWAYS the device-pack card Rust
+        // builds in `commit_imported_story` (`StoryCardDto::device_pack`)
+        // — the shape the FE guard `isImportDeviceStoryOutcome` accepts.
+        // A bare native card here would be a wire contract that the import
+        // never produces.
         let dto = ImportDeviceStoryOutcomeDto::from_outcome(ImportedDeviceStory {
-            story: StoryCardDto::native(
+            story: StoryCardDto::device_pack(
                 "0197a5d0-0000-7000-8000-000000000000".into(),
                 "Histoire de ma Lunii (FAC5562D)".into(),
             ),
@@ -110,6 +115,18 @@ mod tests {
         let v = serde_json::to_value(&dto).expect("ser");
         assert_eq!(v["story"]["id"], "0197a5d0-0000-7000-8000-000000000000");
         assert_eq!(v["story"]["title"], "Histoire de ma Lunii (FAC5562D)");
+        // The device-pack card shape, verbatim: the bare `{ id, title }`
+        // plus `transferable: true` and the closed "devicePack" reason —
+        // and nothing else (mirrored by the FE guard's closed key set).
+        assert_eq!(
+            v["story"],
+            serde_json::json!({
+                "id": "0197a5d0-0000-7000-8000-000000000000",
+                "title": "Histoire de ma Lunii (FAC5562D)",
+                "transferable": true,
+                "sendBlocker": "devicePack",
+            })
+        );
         assert_eq!(v["packShortId"], "FAC5562D");
         assert_eq!(v["importedAt"], "2026-06-10T00:00:00.000Z");
         for snake in ["pack_short_id", "imported_at"] {

@@ -8,7 +8,12 @@
  * everything else itself, and the Rust DTO refuses unknown fields.
  *
  * Outcome: the created local story card + the opaque short id + the
- * import timestamp. Cross-stack contract tests keep the shape symmetric.
+ * import timestamp. The card is ALWAYS a device-pack card — Rust builds
+ * it with `StoryCardDto::device_pack`, whose wire shape is exactly
+ * `{ id, title, transferable: true, sendBlocker: "devicePack" }`
+ * (pinned on the Rust side by
+ * `a_device_pack_card_says_why_it_cannot_be_sent_to_a_v3`).
+ * Cross-stack contract tests keep the shape symmetric.
  */
 
 import type { StoryCardDto } from "./library";
@@ -40,7 +45,18 @@ const ALLOWED_OUTCOME_KEYS: ReadonlySet<string> = new Set([
   "importedAt",
 ]);
 
-const ALLOWED_STORY_KEYS: ReadonlySet<string> = new Set(["id", "title"]);
+/** The EXACT wire shape of the device-pack card Rust always returns for
+ *  an import (`StoryCardDto::device_pack`): the bare `{ id, title }` plus
+ *  `transferable: true` (the story owns its writeback pack) and
+ *  `sendBlocker: "devicePack"` (the closed reason). `sendable`,
+ *  `importState`, `importReport` and `coverAssetId` are skipped on the
+ *  wire by the Rust serde attributes for this card. */
+const ALLOWED_STORY_KEYS: ReadonlySet<string> = new Set([
+  "id",
+  "title",
+  "transferable",
+  "sendBlocker",
+]);
 
 /** 32 lowercase hex chars — mirrors `compute_device_identifier`. */
 const DEVICE_IDENTIFIER_PATTERN = /^[0-9a-f]{32}$/;
@@ -95,7 +111,10 @@ export function isImportDeviceStoryInput(
  * Runtime guard for an [`ImportDeviceStoryOutcome`] payload. Rust is
  * authoritative, but the success surface must never render against an
  * arbitrary object — closed keys, canonical story id, exact shortId
- * and timestamp shapes.
+ * and timestamp shapes. The story card is validated as the device-pack
+ * shape Rust ALWAYS returns for an import (see `ALLOWED_STORY_KEYS`): a
+ * bare `{ id, title }` card would be a native story — one this command
+ * never creates.
  */
 export function isImportDeviceStoryOutcome(
   value: unknown,
@@ -114,6 +133,16 @@ export function isImportDeviceStoryOutcome(
     return false;
   }
   if (typeof story.title !== "string" || story.title.trim().length === 0) {
+    return false;
+  }
+  // The device-pack card shape, verbatim: `transferable` present and
+  // `true` (the story owns its writeback pack), `sendBlocker` the closed
+  // "devicePack" reason. Rust builds every import outcome with
+  // `StoryCardDto::device_pack` — any other card is a shape drift.
+  if (story.transferable !== true) {
+    return false;
+  }
+  if (story.sendBlocker !== "devicePack") {
     return false;
   }
 

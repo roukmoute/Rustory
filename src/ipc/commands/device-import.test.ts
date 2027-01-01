@@ -14,10 +14,14 @@ import {
 const DEVICE_ID = "0123456789abcdef0123456789abcdef";
 const PACK_UUID = "abababab-abab-abab-abab-ababfac5562d";
 
+// The wire shape Rust always returns: a device-pack card (see
+// `StoryCardDto::device_pack` / `isImportDeviceStoryOutcome`).
 const validOutcome = {
   story: {
     id: "0197a5d0-0000-7000-8000-000000000000",
     title: "Histoire de ma Lunii (FAC5562D)",
+    transferable: true,
+    sendBlocker: "devicePack",
   },
   packShortId: "FAC5562D",
   importedAt: "2026-06-10T12:00:00.000Z",

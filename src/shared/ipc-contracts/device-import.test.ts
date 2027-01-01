@@ -5,12 +5,20 @@ import {
   isImportDeviceStoryOutcome,
 } from "./device-import";
 
+/** The device-pack card Rust ALWAYS returns for an import
+ *  (`StoryCardDto::device_pack` wire shape). */
+function devicePackCard(): Record<string, unknown> {
+  return {
+    id: "0197a5d0-0000-7000-8000-000000000000",
+    title: "Histoire de ma Lunii (FAC5562D)",
+    transferable: true,
+    sendBlocker: "devicePack",
+  };
+}
+
 function outcome(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    story: {
-      id: "0197a5d0-0000-7000-8000-000000000000",
-      title: "Histoire de ma Lunii (FAC5562D)",
-    },
+    story: devicePackCard(),
     packShortId: "FAC5562D",
     importedAt: "2026-06-10T12:00:00.000Z",
     ...overrides,
@@ -18,8 +26,38 @@ function outcome(overrides: Record<string, unknown> = {}): Record<string, unknow
 }
 
 describe("isImportDeviceStoryOutcome", () => {
-  it("accepts the canonical outcome shape", () => {
+  it("accepts the canonical outcome shape (device-pack card)", () => {
     expect(isImportDeviceStoryOutcome(outcome())).toBe(true);
+  });
+
+  it("rejects a bare { id, title } story card (a native card this command never returns)", () => {
+    expect(
+      isImportDeviceStoryOutcome(
+        outcome({ story: { id: devicePackCard().id, title: "T" } }),
+      ),
+    ).toBe(false);
+  });
+
+  it("rejects a story card without transferable or with a falsy one", () => {
+    const noFlag = devicePackCard();
+    delete noFlag.transferable;
+    expect(isImportDeviceStoryOutcome(outcome({ story: noFlag }))).toBe(false);
+    expect(
+      isImportDeviceStoryOutcome(
+        outcome({ story: { ...devicePackCard(), transferable: false } }),
+      ),
+    ).toBe(false);
+  });
+
+  it("rejects a story card whose sendBlocker is not the closed devicePack reason", () => {
+    const noBlocker = devicePackCard();
+    delete noBlocker.sendBlocker;
+    expect(isImportDeviceStoryOutcome(outcome({ story: noBlocker }))).toBe(false);
+    expect(
+      isImportDeviceStoryOutcome(
+        outcome({ story: { ...devicePackCard(), sendBlocker: "empty" } }),
+      ),
+    ).toBe(false);
   });
 
   it("rejects null and non-objects", () => {
@@ -42,29 +80,29 @@ describe("isImportDeviceStoryOutcome", () => {
 
   it("rejects a story card with a non-canonical id or blank title", () => {
     expect(
-      isImportDeviceStoryOutcome(outcome({ story: { id: "", title: "T" } })),
+      isImportDeviceStoryOutcome(
+        outcome({ story: { ...devicePackCard(), id: "" } }),
+      ),
     ).toBe(false);
     // A non-UUID id is a drift: the route feeds it to /story/:id/edit.
     expect(
       isImportDeviceStoryOutcome(
-        outcome({ story: { id: "local-1", title: "T" } }),
+        outcome({ story: { ...devicePackCard(), id: "local-1" } }),
       ),
     ).toBe(false);
     expect(
       isImportDeviceStoryOutcome(
         outcome({
           story: {
+            ...devicePackCard(),
             id: "0197A5D0-0000-7000-8000-000000000000", // uppercase ⇒ drift
-            title: "T",
           },
         }),
       ),
     ).toBe(false);
     expect(
       isImportDeviceStoryOutcome(
-        outcome({
-          story: { id: "0197a5d0-0000-7000-8000-000000000000", title: "   " },
-        }),
+        outcome({ story: { ...devicePackCard(), title: "   " } }),
       ),
     ).toBe(false);
   });
@@ -72,7 +110,7 @@ describe("isImportDeviceStoryOutcome", () => {
   it("rejects a story card with an extra key", () => {
     expect(
       isImportDeviceStoryOutcome(
-        outcome({ story: { id: "x", title: "T", packUuid: "leak" } }),
+        outcome({ story: { ...devicePackCard(), packUuid: "leak" } }),
       ),
     ).toBe(false);
   });
