@@ -25,12 +25,12 @@ behavior is a bug.
 
 ## MVP Phase 1 Matrix
 
-| Famille | Cohort firmware | Format métadonnées | Lecture biblio | Inspection histoire | Import histoire | Écriture (transfert) |
-| --- | --- | --- | --- | --- | --- | --- |
-| Lunii | Origine v1 (fw 1.x / 2.x) | v3 | ✅ | ✅ | ✅ | ✅ (round-trip d'une histoire importée) |
-| Lunii | Mid-Gen v2 (fw 3.0 – 3.1) | v6 | ✅ | ✅ | ✅ | ✅ (round-trip d'une histoire importée) |
-| Lunii | V3 (fw 3.2.x +) | v7 | ✅ | ✅ | ❌ (RE actif — corruption risk) | ❌ (RE actif — même rationale que l'import) |
-| FLAM | Gen1 (flam_gen1) | — | ✅ | ✅ | ✅ | ✅ (restauration sur le FLAM d’origine) |
+| Famille | Cohort firmware | Format métadonnées | Lecture biblio | Inspection histoire | Import histoire | Écriture (transfert) | Envoi archive (STUdio ZIP) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Lunii | Origine v1 (fw 1.x / 2.x) | v3 | ✅ | ✅ | ✅ | ✅ (round-trip d'une histoire importée) | ✅ |
+| Lunii | Mid-Gen v2 (fw 3.0 – 3.1) | v6 | ✅ | ✅ | ✅ | ✅ (round-trip d'une histoire importée) | ✅ |
+| Lunii | V3 (fw 3.2.x +) | v7 | ✅ | ✅ | ❌ (RE actif — corruption risk) | ❌ (RE actif — même rationale que l'import) | ✅ |
+| FLAM | Gen1 (flam_gen1) | — | ✅ | ✅ | ✅ | ✅ (restauration sur le FLAM d’origine) | ✅ |
 
 For a FLAM, the transfer service requires both provenance fields to match.
 The backup must come from the connected FLAM and its bytes must match its
@@ -55,18 +55,24 @@ story again. It waits for the current FLAM background scan to settle or time
 out before polling again. Explicit refreshes stay available.
 
 `deleteStory` and `reorderStories` are available on both families.
-`sendArchive` (STUdio ZIP) is available on Lunii only. On Lunii,
-`WriteStory` is available on Origine v1 and Mid-Gen v2. The
-realistic MVP write is the **round-trip of an imported story** (re-writing the
-opaque pack bytes back to the device, zero decryption); a native story has no
-device-format pack and is not transferable through that path — but it is sent
-the same way on **every** Lunii cohort (V1/V2 as well as V3) through the
-`SendArchive` pack engine, which synthesizes the pack from the story's
-structure — on V1/V2 under the shared XXTEA key (the per-device key forging
-the `bt`), on V3 under the device's own content key. The single "Envoyer vers
-la Lunii" gesture picks the path by the story: a transferable story on a
-`WriteStory` device takes the round-trip, every other sendable story takes
-the pack engine.
+`sendArchive` (STUdio ZIP) is available on every family with a proven
+writer: all Lunii cohorts (V1/V2 as well as V3) and the FLAM.
+`WriteStory` is available on Origine v1, Mid-Gen v2 and the FLAM
+(its round-trip is the restore of its own backups). The realistic
+write is the **round-trip of an imported story** (re-writing the opaque
+pack bytes back to the device, zero decryption); a story with no
+device-format pack for the connected device is not transferable through
+that path — but it is sent the same way on **every** supported cohort
+through the `SendArchive` pack engine, which synthesizes the pack from
+the story's structure — on V1/V2 under the shared XXTEA key (the
+per-device key forging the `bt`), on V3 under the device's own content
+key, and on the FLAM under the story key/IV its `.mdf` carries (see
+"FLAM archive send" below). The single "Envoyer vers la Lunii" gesture
+picks the path by the story: a transferable story on a `WriteStory`
+device takes the round-trip, every other sendable story takes the pack
+engine. The send surface is flat across families — the CTA, the reasons
+and the drop copy never name the device differently (the device keeps
+naming itself in its chip, its stamps and the round-trip phase names).
 
 The command layer allows 20 seconds for a cold inventory read and up to four hours per FLAM USB copy or verification. The Lunii copy limit remains five minutes.
 
@@ -254,14 +260,18 @@ BOTH probes — ignored, exactly the pre-FLAM behavior.
 
 Knowledge source: public FLAM observations from the `o-daneel/Lunii.QT`
 project (the same OSS reference already used for the Lunii marker set).
-The internal structure of `.mdf` is NOT publicly documented: Rustory
-reads its bytes only to hash the opaque `device_identifier` (same
-SHA-256 + volume-serial recipe as `.pi` — each family's PRIMARY marker
-is the hashed payload) and deliberately does NOT parse a version byte.
-Inventing one would fake a firmware cohort. Real FLAM cohorts are
-deferred until the format is confirmed on physical hardware; the single
-conservative `Gen1` cohort (`flam_gen1`) covers every recognized FLAM
-until then.
+Detection reads the `.mdf` bytes only to hash the opaque
+`device_identifier` (same SHA-256 + volume-serial recipe as `.pi` —
+each family's PRIMARY marker is the hashed payload) and deliberately
+does NOT parse a version byte. Inventing one would fake a firmware
+cohort. Real FLAM cohorts are deferred until the format is confirmed on
+physical hardware; the single conservative `Gen1` cohort (`flam_gen1`)
+covers every recognized FLAM until then. The internal structure of
+`.mdf` is NOT publicly documented: the archive-send pipeline parses its
+keying fields (firmware block, SNU, story key/IV — see "FLAM archive
+send" below), fail-closed, mirroring the reference implementation
+branch-for-branch and hex-validated against a live 2.4.2 device; the
+detection path never does.
 
 Linux auto-mount also recognizes an unmounted VFAT filesystem on
 the FLAM USB bridge (`303a:819e` in sysfs). Rustory checks the FLAM
@@ -535,6 +545,103 @@ place) — with STRUCTURAL validation only:
 | Refusals | the CLOSED `IMPORT_FAILED` taxonomy is reused verbatim (`already_imported`, `pack_missing`, `pack_invalid`, `pack_oversize`, `device_changed`, `fs_read`, `read_timeout`, …) — no new reason, no new code |
 | Bound divergence | if real hardware exceeds a bound (deeper trees…), the refusal is EXPLICIT and actionable; the bound will be adjusted on evidence, never silently |
 
+## FLAM archive send
+
+Sibling of the "Story Import Contract" and the V3 pack-engine sections
+above: a STUdio archive dropped on the FLAM's screen — or sent from the
+library — goes through the SAME `SendArchive` pack engine as every
+Lunii cohort: one gesture, one refusal taxonomy, one known-send memory.
+Only the family-dispatched adapters change how the pack is composed and
+where it lands. The FLAM is a LUNII-regime family whose pack the device
+cipher-checks under the story key/IV, so the engine reads the FLAM's
+`.mdf` (below) and hands a `FlamPackAssembler` the device's own keying.
+The UI shows no family difference on the send surface (see the matrix
+notes above).
+
+### The `.mdf` gives the keying (fail-closed)
+
+The archive-send pipeline — and only it — parses the `.mdf` (126 B on
+the live device; the parser accepts anything at least 0x6E bytes):
+
+| Offset | Field | Rule |
+| --- | --- | --- |
+| `2..0x32` | firmware block | NUL-padded ASCII; the first line is `<version>-<hash>`, the `main: ` / `comm: ` prefixes OPTIONAL (the live 2.4.2 device carries a bare `2.4.2-bc9881da`). The version is the cohort fact: `1.*` is fw 1, everything else fw 2+ |
+| `0x32..0x4A` | SNU | NUL-padded ASCII hex, exactly 7 bytes once decoded |
+| `0x4A..0x4C` / `0x4C..0x4E` | VID / PID | little-endian (`0x303a` / `0x819e` on the live device) |
+| `0x4E..0x6E` | fw 1: the RAW 32-byte `key` file | the story key/IV are SNU-derived (key = `hex(snu) ‖ 2×0x00`, iv = `8×0x00 ‖ hex(snu)[..8]`) |
+| `0x4E` / `0x5E` | fw 2+: the raw story key / IV | the 32-byte `key` file is SNU-derived: `hex(snu)(14) ‖ 10×0x00 ‖ hex(snu)[..8]` — the same shape as a V3 forged `bt` |
+
+Fail-closed: a payload too short, a non-ASCII firmware block or SNU, or
+an SNU that is not exactly 7 bytes refuses the send before any write —
+never guessed. The parser mirrors Lunii.QT's `FlamDevice.__mdf_parse`
+branch-for-branch and is hex-validated against the live 2.4.2 device.
+
+### The FLAM pack (what lands under `str/<uuid>`)
+
+| Entry | State | Note |
+| --- | --- | --- |
+| `ni` | cleartext | the transcoded node index |
+| `key` | cleartext, RAW | the 32-byte `key` file content, never ciphered |
+| `nm` | cleartext, empty | iff the pack has a night mode |
+| `li`, `ri`, `si` | ciphered | pad + cipher, like every LUNII-regime family |
+| `rf/000/…`, `sf/000/…` | ciphered | one file per media, the V3 `device_asset_basename` naming |
+| `info` | cleartext | `unidecode(title)\n` TWICE, then `0\n`, then `unidecode(title)\n`, then `unidecode(author)` — no trailing newline (the byte-exact layout of the STUdio reference); an absent title takes `Unknown story (maybe a User created story)...`, an absent author `No authors.` |
+| `img/thumbnail.lif` | cleartext | iff the source offers a decodable `thumbnail.png` (below) |
+| `bt` | — | never present |
+
+Ciphering reuses the V3 512-region regime (`pad_short_ciphered_file` +
+`v3_cipher_in_place`) with the story key and IV **word-swapped**
+(`reverse_bytes_per_u32`) at cipher time for BOTH firmware cohorts —
+the LUNII import regime.
+
+**Identity written onto the device.** The FLAM is the only family that
+WRITES the pack's identity on the device — its `info` file (title +
+author) and `img/thumbnail.lif` (the cover) — so the engine hands the
+assembler a `PackIdentity` for it: the pack's declared title/author (the
+planner rides the library title onto synthesized packs; an archive keeps
+its declared metadata) and the source's `thumbnail.png`; every other
+family ignores it. A missing thumbnail is skipped (a story without a
+picture still plays, the pack is sent without its `img/`); an oversize
+one is refused like any asset. The send fingerprint (`rustory-send-2`)
+sums the title, the author and the cover identity too: they are written
+on the FLAM, so a change to them is a change to the write and must
+never settle as already there.
+
+### LIF thumbnails
+
+`img/thumbnail.lif` is a QOI-fork stream: a 13-byte header (`"liff"`,
+big-endian width/height, the channel byte `0xA2` = RGB565), then one
+`0xFE` literal-RGB chunk per pixel (the 5/6/5 value as TWO LSB-FIRST
+bytes, alpha dropped, never premultiplied), then the 8-byte end marker
+(7×`0x00` + `0x01`). The source is fit into a 104×104 box, shrink-only,
+aspect kept (CatmullRom — the closest cubic in the `image` tree to the
+reference's PIL BICUBIC). The encoder is validated byte-for-byte against
+the STUdio reference (`convert_image.py image_to_liff`); the all-`0xFE`
+literal stream is valid on the device: the reference emits exactly this,
+and store-synced FLAM stories carry COMPRESSED streams of the same
+chunks.
+
+### The write (`str/<uuid>` + text index)
+
+The FLAM branch of `SystemDeviceV3PackWriter` writes the pack to
+`str/<FULL-dashed-lowercase-uuid>` with the same staging + exclusive
+create + fsync + set-aside + atomic `rename` promotion as the V3 path
+(never `.content/<SHORT_ID>`), then publishes the UUID in the
+`etc/library/list` TEXT index on a FRESH re-read AFTER the promotion
+(the device may have touched the index during the long copy) — an
+idempotent append of the single-line entry; the `.pi` binary index is
+never created or touched. A story already listed VISIBLE is replaced in
+place (the index entry stays one, no set-aside residue); a story listed
+HIDDEN is refused — a visible copy would show it twice, and a send never
+repairs that ambiguity. The in-flight checks follow the same family
+branch: `holds_pack` / `pack_files` / `pack_file_holds` look at
+`str/<uuid>` on a FLAM volume and at `.content/<short>` everywhere else.
+
+The known-send memory is family-aware too: the device key a settled
+send is compared against is computed from the family's PRIMARY marker
+bytes (a FLAM `.mdf`, a Lunii `.md`), so a FLAM send never reads as its
+own previous send on a Lunii, or the reverse.
+
 ## Refusal Reasons (closed set)
 
 When classification refuses a candidate, the wire DTO carries a
@@ -575,11 +682,13 @@ Read vs. write coherence (transfer preview): the pre-send comparison
 **read-only** snapshot. It passes the `ReadLibrary` gate (allowed for every
 supported MVP cohort) to enumerate the device inventory; it never attempts a
 write. The transfer CTA it sits beside is governed by the `WriteStory`
-operation, which is hard-coded `false` for every cohort in MVP Phase 1 — so the
-preview can show *what would change* while the send stays disabled with its
-standardized reason. The preview therefore reports `transferable = false` for
-every supported profile, mirroring the gate; Epic 3 wires the real
-`WriteStory` gate.
+operation (Origine v1, Mid-Gen v2 and the FLAM): the preview can show *what
+would change* while the send stays disabled with its standardized reason. The
+preview's `transferable` is the FLAM round-trip fact — the selected backup
+came from the connected FLAM (`story_imports` provenance) and is absent from
+it; on a Lunii it is `false` by construction, because the Lunii round-trip
+gate reads the story card's device-pack flag and the capability matrix, not
+the preview.
 
 Read vs. write coherence (story validation / preflight): the per-story
 validation (`read_story_validation`, see

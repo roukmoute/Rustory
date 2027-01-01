@@ -3,10 +3,15 @@
 ## FLAM library management
 
 A connected FLAM offers deletion, reordering and restoration of its own saved stories.
-It can have an empty library. A single absent copy from this device offers
-“Restaurer sur le FLAM”. Other sources explain “Seule une histoire copiée depuis
-ce FLAM peut être restaurée.” A slow USB transfer keeps its progress visible.
-The STUdio ZIP action is unavailable on FLAM.
+It can have an empty library. The send surface is flat across families: a
+single absent copy from this device takes the round-trip through the SAME
+“Envoyer vers la Lunii” / “Ajouter à la Lunii” CTAs as a Lunii (the Rust
+service revalidates provenance before the copy — the backup must come from
+the connected FLAM and be absent from it); a story the round-trip does not
+take reads the archive engine's gate instead (the `devicePack` blocker for
+an imported copy). A slow USB transfer keeps its progress visible, named as
+a restoration. STUdio ZIP is available on the FLAM — the proven write
+pipeline (see `device-support-profile.md` “FLAM archive send”).
 
 
 ## Purpose
@@ -127,7 +132,7 @@ Preferred patterns:
 - `Envoi inutile: déjà à jour sur la Lunii` (`… sur l'appareil` for another family) — the device already holds the selected story as it is now: a send would write nothing new. `inutile`, never `indisponible`: the device could take it, there is nothing to send
 - `Envoi inutile: les histoires sélectionnées sont déjà à jour sur la Lunii` — the same, for a batch whose sendable stories are all on the device as they are
 - `Envoi indisponible: aucun appareil connecté`
-- `Envoi indisponible: profil non supporté` — covers a V3 (device write is still being reverse-engineered, like import), any recognized profile with zero write capability (FLAM Gen1 — the capability-closed path, never the "MVP Phase 1" promise), and any unsupported profile
+- `Envoi indisponible: profil non supporté` — covers a V3 (device write is still being reverse-engineered, like import), any recognized profile with zero activated capability (the capability-closed path, never the "MVP Phase 1" promise; no such profile in the official matrix today — the FLAM Gen1 carries both send paths), and any unsupported profile
 - `Envoi indisponible: profil ambigu`
 - `Envoi indisponible: détection en cours`
 - `Envoi indisponible: détection en échec`
@@ -398,10 +403,12 @@ declared-state discipline of this document) — renders:
   EXCLUSIVE to write-planned Lunii cohorts and is never rendered for a
   zero-capability profile.
 
-The Lunii send CTA reads `Envoyer vers la Lunii`. The FLAM action reads
-`Restaurer sur le FLAM` and requires one original backup, an absent story
-and an affirmative live preview. The Rust service revalidates provenance
-before starting the copy.
+The send CTA reads `Envoyer vers la Lunii` on every family — flat on
+purpose (a send to the FLAM shows the same surface as a send to a Lunii;
+the device keeps naming itself in its chip, its stamps and the round-trip
+phase names). The FLAM round-trip additionally requires one original
+backup, an absent story and an affirmative live preview. The Rust service
+revalidates provenance before starting the copy.
 
 The metadata format version NEVER appears in a FLAM rendering — the wire
 omits the `metadataFormatVersion` key entirely for a profile that has no
@@ -2926,7 +2933,9 @@ Hover overlay (feedback, not a surface):
   `Dépose ton fichier ou ton dossier pour l'analyser` (honest — the drop
   triggers an ANALYSIS, never a direct import) — or, while the device's
   screen shows a device that receives packs, `Dépose tes archives
-  d'histoires pour les ajouter à la Lunii` (`… à l'appareil` for another
+  d'histoires pour les ajouter à la Lunii` (the copy is flat across
+  families: any family that receives packs reads the Lunii's wording; the
+  relay store keeps an `other` variant for a future non-Lunii sendable
   family): the library route tells the overlay where a pack archive is
   bound through the drop relay store (`deviceTarget`: it words this copy
   and keeps the app on the device's screen at the drop, never more) —,
