@@ -3259,7 +3259,10 @@ function withUpToDate(
 export function sendBlockerReason(blocker: SendBlocker | undefined): string {
   switch (blocker) {
     case "devicePack":
-      return "Envoi indisponible: histoire copiée depuis une Lunii, non convertible pour ce modèle";
+      // Family-flat like every other send copy (the device names stay in
+      // its chip and its stamps): a device-pack story can be a copy from
+      // a Lunii OR a FLAM.
+      return "Envoi indisponible: histoire copiée depuis l'appareil, non convertible pour ce modèle";
     case "missingAudio":
       return "Envoi indisponible: un ou plusieurs épisodes n'ont pas d'audio";
     case "missingAnnouncements":

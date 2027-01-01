@@ -445,8 +445,10 @@ fn announcement_missing_error(which: &str) -> AppError {
 }
 
 fn device_pack_error() -> AppError {
+    // Family-flat: a device-pack story is a copy from ANY receiving
+    // family (a Lunii or a FLAM) — the copy never names the device.
     AppError::device_write_failed(
-        "Envoi impossible: une histoire copiée depuis une Lunii ne peut pas être envoyée vers ce modèle.",
+        "Envoi impossible: une histoire copiée depuis l'appareil ne peut pas être envoyée vers ce modèle.",
         "Envoie l'histoire depuis sa source d'origine (archive .zip, page web ou flux RSS).",
     )
     .with_details(serde_json::json!({ "source": "story_pack", "cause": "device_pack" }))

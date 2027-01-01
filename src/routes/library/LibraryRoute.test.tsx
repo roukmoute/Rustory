@@ -8000,7 +8000,7 @@ describe("<LibraryRoute />", () => {
       "Envoi indisponible: une option de l'histoire ne mène à aucun nœud",
     );
     expect(reason("devicePack")).toBe(
-      "Envoi indisponible: histoire copiée depuis une Lunii, non convertible pour ce modèle",
+      "Envoi indisponible: histoire copiée depuis l'appareil, non convertible pour ce modèle",
     );
     expect(reason("empty")).toBe(
       "Envoi indisponible: l'histoire n'a aucun épisode",
@@ -9217,9 +9217,9 @@ describe("<LibraryRoute />", () => {
       });
     } else {
       // Not round-trippable: the archive engine's gate answers for the
-      // story — the devicePack blocker, like on any Lunii.
+      // story — the devicePack blocker, like on any receiving family.
       await waitFor(() => expect(document.getElementById(send.getAttribute("aria-describedby")!))
-        .toHaveTextContent(/copiée depuis une Lunii, non convertible pour ce modèle/i));
+        .toHaveTextContent(/copiée depuis l'appareil, non convertible pour ce modèle/i));
       expect(send).toHaveAttribute("aria-disabled", "true");
       expect(mockStartTransfer).not.toHaveBeenCalled();
       expect(mockSendPack).not.toHaveBeenCalled();
