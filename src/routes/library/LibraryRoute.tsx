@@ -628,9 +628,9 @@ export function LibraryRoute(): React.JSX.Element {
       ? effectiveDevice.deviceIdentifier
       : null;
   // The device whose WRITE gate is open: a supported device that is
-  // write-authorized (Lunii V1/V2 in MVP; V3 and recognized FLAM stay
-  // non-writable — the authoritative capability matrix decides, never
-  // the cohort or family name). `null` ⇒ no write target.
+  // write-authorized (Lunii V1/V2 and the recognized FLAM — the
+  // authoritative capability matrix decides, never the cohort or family
+  // name). `null` ⇒ no write target.
   const writableDeviceId =
     effectiveDevice &&
     effectiveDevice.kind === "supported" &&
@@ -638,9 +638,9 @@ export function LibraryRoute(): React.JSX.Element {
       ? effectiveDevice.deviceIdentifier
       : null;
   // The device that may RECEIVE a pack archive (.zip): the DEDICATED
-  // `sendArchive` capability (Lunii V1/V2/V3), independent of `writeStory`
-  // — the authoritative matrix decides, never the cohort name. `null` ⇒
-  // the send panel is not rendered.
+  // `sendArchive` capability (Lunii V1/V2/V3 and the recognized FLAM),
+  // independent of `writeStory` — the authoritative matrix decides, never
+  // the cohort name. `null` ⇒ the send panel is not rendered.
   const sendableDeviceId =
     effectiveDevice &&
     effectiveDevice.kind === "supported" &&
@@ -789,7 +789,6 @@ export function LibraryRoute(): React.JSX.Element {
           writableDeviceId !== null,
           sendableDeviceId !== null,
           upToDateStoryIds,
-          deviceFamily,
         )
       : null;
   // Two durable facts of the selected card, read straight from the overview (no
@@ -812,8 +811,10 @@ export function LibraryRoute(): React.JSX.Element {
   // a story that owns a device-format pack on a writable device takes the
   // round-trip (`storyTransfer`) — the safest write, the byte copy of what
   // the device held; every other send goes through the archive engine
-  // (`devicePackSend`). V1/V2 open BOTH gates, V3 only the archive one —
-  // the capability matrix decides, never the cohort name.
+  // (`devicePackSend`). The capability matrix decides which gates a device
+  // opens, never the cohort name: V1/V2 and the FLAM open BOTH (on the
+  // FLAM the round-trip is its own backups, the archive engine the
+  // sendable stories), V3 only the archive one.
   // Scope the archive send status to the card it belongs to (like the
   // delete/import statuses): selecting another card never shows this one's
   // terminal.
@@ -855,7 +856,6 @@ export function LibraryRoute(): React.JSX.Element {
         selectedStorySendable,
         selectedStorySendBlocker,
         singleSelectedStoryId !== null && upToDateStoryIds.has(singleSelectedStoryId),
-        deviceFamily,
       )
     : mapTransferView(
         storyTransfer.state,
@@ -864,7 +864,6 @@ export function LibraryRoute(): React.JSX.Element {
         deviceState,
         writableDeviceId !== null,
         selectedStoryTransferable,
-        flamPreview,
       );
   // The details panel shows the SAME gate as the bar: with several stories
   // selected it is the batch's — its send CTA then starts the batch, or
@@ -910,7 +909,6 @@ export function LibraryRoute(): React.JSX.Element {
       return;
     }
     if (!singleSelectedStoryId) return;
-    if (flamPreview && !selectedStoryTransferable) return;
     if (writableDeviceId && (selectedStoryTransferable || storyTransferActive)) {
       // A device-pack story on a writable device (V1/V2): the round-trip —
       // the byte copy of what the device held, the safest write there is.
@@ -934,9 +932,10 @@ export function LibraryRoute(): React.JSX.Element {
     if (scopedSendStatus.kind !== "idle") devicePackSend.dismissStatus();
     else storyTransfer.dismiss();
   };
+  // A retry re-runs the backend the dispatch would pick now: it is
+  // possible when at least one write gate is open on the connected device.
   const canRetrySend =
-    (writableDeviceId !== null && (!flamPreview || selectedStoryTransferable)) ||
-    sendableDeviceId !== null;
+    writableDeviceId !== null || sendableDeviceId !== null;
 
   // Re-hydrate the durable transfer memory for the selected story (Transfer Resume
   // Contract / AC2): on selecting a story, re-offer any remembered NON-success
@@ -1804,11 +1803,9 @@ export function LibraryRoute(): React.JSX.Element {
     activeSection === "device" && sendableDeviceId !== null;
   deviceBusyRef.current = deviceMutationInFlight;
   const setDropDeviceTarget = useDropShell((s) => s.setDeviceTarget);
-  const dropDeviceTarget = !dropTargetsDevice
-    ? null
-    : deviceFamily === "flam"
-      ? "other"
-      : "lunii";
+  // The overlay copy is family-flat, like the rest of the send surface:
+  // any family that receives pack archives reads the Lunii's wording.
+  const dropDeviceTarget = dropTargetsDevice ? "lunii" : null;
   useEffect(() => {
     setDropDeviceTarget(dropDeviceTarget);
     return () => setDropDeviceTarget(null);
@@ -2379,10 +2376,8 @@ export function LibraryRoute(): React.JSX.Element {
               onConsultSupportProfile={openSupportProfile}
               dropHint={
                 sendableDeviceId !== null
-                  ? deviceDropHint(deviceFamily)
-                  : deviceFamily === "flam" && writableDeviceId
-                    ? "Tu peux restaurer les histoires copiées depuis ce FLAM dans Ma bibliothèque. La copie par USB peut prendre plusieurs minutes. Les fichiers ZIP ne sont pas compatibles."
-                    : undefined
+                  ? deviceDropHint()
+                  : undefined
               }
               collectionProps={{
                 state: shownDeviceLibraryState,
@@ -2517,13 +2512,8 @@ export function LibraryRoute(): React.JSX.Element {
                           // many it will send, like the bulk copy does.
                           label:
                             bulkSendGate.kind === "ready"
-                              ? bulkSendLabel(
-                                  bulkSendGate.stories.length,
-                                  deviceFamily,
-                                )
-                              : deviceFamily === "flam"
-                                ? "Restaurer sur le FLAM"
-                                : "Ajouter à la Lunii",
+                              ? bulkSendLabel(bulkSendGate.stories.length)
+                              : "Ajouter à la Lunii",
                           onClick: handleSendSelected,
                           disabled:
                             deviceMutationInFlight ||
@@ -2535,10 +2525,7 @@ export function LibraryRoute(): React.JSX.Element {
                               : undefined,
                         }
                       : {
-                          label:
-                            deviceFamily === "flam"
-                              ? "Restaurer sur le FLAM"
-                              : "Ajouter à la Lunii",
+                          label: "Ajouter à la Lunii",
                           onClick: handleSendSelected,
                           disabled:
                             deviceMutationInFlight ||
@@ -2584,7 +2571,6 @@ export function LibraryRoute(): React.JSX.Element {
                         onDeviceStoryIds.has(s.id),
                       ).length,
                       bulkSendGate.upToDate,
-                      deviceFamily,
                     )
                   ) : activeSection !== "device" &&
                     bulkSendGate === null &&
@@ -2595,7 +2581,7 @@ export function LibraryRoute(): React.JSX.Element {
                     // ONE story, already on the device, that nothing vouches
                     // for: its send is offered, and the bar says what it
                     // will do — compare, and write only what differs.
-                    <p>{sendReplaceNote(deviceFamily)}</p>
+                    <p>{sendReplaceNote()}</p>
                   ) : activeSection === "device" &&
                   multipleDeviceSelection &&
                   canImportDeviceStory && (
@@ -2965,7 +2951,6 @@ export function LibraryRoute(): React.JSX.Element {
       deviceDrop.status.kind === "review" ? (
         <SendDroppedArchivesDialog
           status={deviceDrop.status}
-          deviceFamily={deviceFamily}
           unavailableReason={deviceDropUnavailableReason}
           onAnswer={handleDeviceDropAnswer}
           onAbandon={handleDeviceDropAbandon}
@@ -3161,13 +3146,15 @@ export function mapStoryValidationToView(
  * (cause `deviceChanged`), surfaced in-context.
  */
 /**
- * Map the V3 archive-send status (+ selection gating) into the SAME
+ * Map the archive-send status (+ selection gating) into the SAME
  * `TransferView` the round-trip uses, so the single "Envoyer vers la Lunii"
- * CTA renders both backends uniformly. The status is assumed already SCOPED to
- * the selected story by the caller. A settled/in-flight send takes precedence
- * over gating (its terminal stays visible for the selected story); otherwise
- * the gate decides `ready` vs a standardized `unavailable` reason. The success
- * is `sent` (NOT `verified`): the V3 write is not re-read.
+ * CTA renders both backends uniformly — and every FAMILY of receiving device
+ * renders the send the same way (V3, V1/V2 and the FLAM archive engine all
+ * feed this one mapper). The status is assumed already SCOPED to the selected
+ * story by the caller. A settled/in-flight send takes precedence over gating
+ * (its terminal stays visible for the selected story); otherwise the gate
+ * decides `ready` vs a standardized `unavailable` reason. The success is
+ * `sent` (NOT `verified`): the archive write is not re-read.
  */
 export function mapArchiveSendToTransferView(
   status: DevicePackSendStatus,
@@ -3178,7 +3165,6 @@ export function mapArchiveSendToTransferView(
   /** The device already holds the selected story as it is now (Rust's
    *  `upToDate` stamp): there is nothing to send. */
   upToDate = false,
-  family?: SupportedFamilyDto | null,
 ): TransferView {
   switch (status.kind) {
     case "sending":
@@ -3228,35 +3214,32 @@ export function mapArchiveSendToTransferView(
     return { kind: "unavailable", reason: sendBlockerReason(sendBlocker) };
   }
   if (upToDate) {
-    return { kind: "unavailable", reason: sendNeedlessReason(family) };
+    return { kind: "unavailable", reason: sendNeedlessReason() };
   }
   return { kind: "ready" };
 }
 
 /** The pre-click reason for a story the device already holds as it is: a
  *  send would write nothing new. `Envoi inutile`, not `indisponible` — the
- *  device could take it, there is simply nothing to send. */
-export function sendNeedlessReason(
-  family: SupportedFamilyDto | null | undefined,
-): string {
-  return `Envoi inutile: déjà à jour ${family === "flam" ? "sur l'appareil" : "sur la Lunii"}`;
+ *  device could take it, there is simply nothing to send. The send copy is
+ *  family-flat on purpose: a send to the FLAM shows the SAME surface as a
+ *  send to a Lunii (the device keeps naming itself in the chip and the
+ *  stamps, the gesture is one and the same). */
+export function sendNeedlessReason(): string {
+  return "Envoi inutile: déjà à jour sur la Lunii";
 }
 
 /** Said on the device's screen when it receives packs: a pack archive
  *  dropped there is bound for the device. */
-export function deviceDropHint(
-  family: SupportedFamilyDto | null | undefined,
-): string {
-  return `Dépose une archive d'histoire dans cette fenêtre pour l'ajouter ${family === "flam" ? "à l'appareil" : "à la Lunii"}.`;
+export function deviceDropHint(): string {
+  return "Dépose une archive d'histoire dans cette fenêtre pour l'ajouter à la Lunii.";
 }
 
 /** What the send of ONE story the device already holds — and that nothing
  *  vouches for — will do, said under the bar before the click: the story is
  *  compared with the device's, and written only when they differ. */
-export function sendReplaceNote(
-  family: SupportedFamilyDto | null | undefined,
-): string {
-  return `Déjà ${family === "flam" ? "sur l'appareil" : "sur la Lunii"} : elle ne sera remplacée que si elle est différente`;
+export function sendReplaceNote(): string {
+  return "Déjà sur la Lunii : elle ne sera remplacée que si elle est différente";
 }
 
 /** Stamp the comparison of the selected story with Rust's `upToDate`: the
@@ -3299,7 +3282,6 @@ export function mapTransferView(
   deviceState: LuniiDeviceState,
   writable: boolean,
   transferable: boolean,
-  flamPreview?: ReturnType<typeof useTransferPreview>["state"],
 ): TransferView {
   // The active / failure terminal is shown in the panel ONLY for the SELECTED
   // target story. The StoryCard badge is the persistent anchor across selection
@@ -3370,17 +3352,6 @@ export function mapTransferView(
   if (!writable) {
     return { kind: "unavailable", reason: formatSendDeviceReason(deviceState) };
   }
-  if (!transferable && flamPreview) {
-    const reason =
-      flamPreview.kind === "ready"
-        ? flamPreview.onDevice
-          ? "Cette histoire est déjà sur le FLAM."
-          : "Seule une histoire copiée depuis ce FLAM peut être restaurée."
-        : flamPreview.kind === "error"
-          ? "Impossible de vérifier l’origine de cette histoire. Réessaie."
-          : "Vérification de la sauvegarde…";
-    return { kind: "unavailable", reason };
-  }
   if (!transferable) {
     return {
       kind: "unavailable",
@@ -3410,11 +3381,11 @@ export type BulkSendGate =
 /**
  * The gate of the batch send — pure, like the single send's mappers. A
  * batch goes through the pack engine only (`sendable`: a device that
- * receives packs): the round-trip of a writable V1/V2 takes ONE story at a
- * time and keeps its `sélection multiple` reason. The batch sends every
- * selected story that can become a pack AND that the device does not already
- * hold as it is (`upToDateIds`, Rust's stamp); it is unavailable when none
- * can be sent, and when there is nothing left to send.
+ * receives packs): the round-trip of a writable V1/V2 or FLAM takes ONE
+ * story at a time and keeps its `sélection multiple` reason. The batch sends
+ * every selected story that can become a pack AND that the device does not
+ * already hold as it is (`upToDateIds`, Rust's stamp); it is unavailable
+ * when none can be sent, and when there is nothing left to send.
  */
 export function mapBulkSendGate(
   selected: readonly { id: string; title: string; sendable?: boolean }[],
@@ -3422,16 +3393,13 @@ export function mapBulkSendGate(
   writable: boolean,
   sendable: boolean,
   upToDateIds: ReadonlySet<string> = EMPTY_STORY_ID_SET,
-  family?: SupportedFamilyDto | null,
 ): BulkSendGate {
   if (!sendable) {
     return {
       kind: "unavailable",
       reason: !writable
         ? formatSendDeviceReason(deviceState)
-        : family === "flam"
-          ? "Sélectionne une seule histoire à restaurer sur ce FLAM."
-          : "Envoi indisponible: sélection multiple",
+        : "Envoi indisponible: sélection multiple",
     };
   }
   const sendableStories = selected.filter((story) => story.sendable === true);
@@ -3449,7 +3417,8 @@ export function mapBulkSendGate(
   if (stories.length === 0) {
     return {
       kind: "unavailable",
-      reason: `Envoi inutile: les histoires sélectionnées sont déjà à jour ${family === "flam" ? "sur l'appareil" : "sur la Lunii"}`,
+      reason:
+        "Envoi inutile: les histoires sélectionnées sont déjà à jour sur la Lunii",
     };
   }
   return { kind: "ready", stories, upToDate };
@@ -3457,12 +3426,8 @@ export function mapBulkSendGate(
 
 /** `Ajouter 3 histoires à la Lunii` — the batch names how many stories it
  *  sends, like the bulk copy names how many it copies. */
-export function bulkSendLabel(
-  count: number,
-  family: SupportedFamilyDto | null | undefined,
-): string {
-  const where = family === "flam" ? "à l'appareil" : "à la Lunii";
-  return `Ajouter ${count} ${count > 1 ? "histoires" : "histoire"} ${where}`;
+export function bulkSendLabel(count: number): string {
+  return `Ajouter ${count} ${count > 1 ? "histoires" : "histoire"} à la Lunii`;
 }
 
 /** What the batch will NOT do as asked, said before the click: the selected
@@ -3475,10 +3440,9 @@ function bulkSendNote(
   leftOut: number,
   alreadyOnDevice: number,
   upToDate: number,
-  family: SupportedFamilyDto | null | undefined,
 ): React.JSX.Element | null {
   const parts: string[] = [];
-  const where = family === "flam" ? "sur l'appareil" : "sur la Lunii";
+  const where = "sur la Lunii";
   if (upToDate > 0) {
     parts.push(
       `${upToDate} déjà à jour ${where}, ${upToDate > 1 ? "elles ne seront pas renvoyées" : "elle ne sera pas renvoyée"}`,

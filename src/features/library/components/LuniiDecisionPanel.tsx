@@ -173,11 +173,13 @@ export interface LuniiDecisionPanelProps {
    *  is satisfied. Omitted on non-idle states. */
   supportedOperations?: SupportedOperationsDto;
   /** Family of the detected supported device. Drives ONLY the
-   *  family-correct labels: the transfer capability line and the send
-   *  CTA (Lunii keeps `Transfert vers la Lunii` / `Envoyer vers la
-   *  Lunii`; FLAM reads `Transfert vers l'appareil` /
-   *  `Restaurer sur le FLAM`). Eligibility NEVER branches on it —
-   *  the recognized-vs-ready rule derives from the capabilities. */
+   *  family-correct labels that NAME the device: the recognized chip,
+   *  the transfer capability line (Lunii keeps `Transfert vers la
+   *  Lunii`; FLAM reads `Transfert vers l'appareil`) and the
+   *  comparison / validation copy. The SEND CTA is flat on purpose —
+   *  a send to the FLAM shows the same surface as a send to a Lunii.
+   *  Eligibility NEVER branches on it — the recognized-vs-ready rule
+   *  derives from the capabilities. */
   deviceFamily?: SupportedFamilyDto;
   /** Number of selected stories in the library. Drives the Éditer
    *  CTA's enabled state. */
@@ -334,8 +336,7 @@ export function LuniiDecisionPanel({
   }, [selectedCount]);
 
   const sendDisabledReason =
-    deviceReason ??
-    formatSendReason(deviceState, hasAnyCapability, deviceFamily);
+    deviceReason ?? formatSendReason(deviceState, hasAnyCapability);
 
   const isScanning = deviceState === "scanning";
 
@@ -510,7 +511,7 @@ export function LuniiDecisionPanel({
           // CTA lives here, disabled, with its standardized reason.
           <>
             <Button aria-disabled="true" aria-describedby={deviceReasonId}>
-              {formatSendCtaLabel(deviceFamily)}
+              {formatSendCtaLabel()}
             </Button>
             <p id={deviceReasonId} className="lunii-panel__reason">
               {sendDisabledReason}
@@ -683,7 +684,7 @@ function renderTransfer(
       return (
         <>
           <Button aria-disabled="true" aria-describedby={reasonId}>
-            {formatSendCtaLabel(deviceFamily)}
+            {formatSendCtaLabel()}
           </Button>
           <p id={reasonId} className="lunii-panel__reason">
             {view.reason}
@@ -691,15 +692,17 @@ function renderTransfer(
         </>
       );
     case "ready":
-      // The route proved the story and target eligible. On FLAM this gesture
-      // restores an opaque copy to its original device; it is not ZIP creation.
+      // The route proved the story and target eligible, and the dispatch
+      // picked the backend: a round-trip for a device-pack story (the byte
+      // copy the device held, including the FLAM's own backups) or the
+      // archive engine for everything else — the CTA never says which.
       return (
         <Button
           onClick={onSend}
           aria-disabled={actionsDisabled || undefined}
           aria-describedby={actionsDisabled ? busyReasonId : undefined}
         >
-          {formatSendCtaLabel(deviceFamily)}
+          {formatSendCtaLabel()}
         </Button>
       );
     case "transferring": {
@@ -709,6 +712,14 @@ function renderTransfer(
       // terminal, F6). No redundant status chip and no "Consulter le détail"
       // disclosure that only restated the phase: the label says it once, clearly.
       // Explicit cancel is out of scope.
+      // The phase copy NAMES THE DEVICE on purpose: a round-trip to the
+      // FLAM is a restoration of its own copies ("restauration"), to a
+      // Lunii a send ("envoi"). The `compare` phase means the device seems
+      // to hold the very story: it is read back and compared, and nothing
+      // is written meanwhile. The `prepare` phase (local re-assembly,
+      // before any device write) AND the optimistic window before the 1st
+      // job:progress both name a NEUTRAL "preparing" phase — never the
+      // wrong "envoi en cours" (C2/AC1).
       const phaseLabel =
         view.phase === "preflight"
           ? deviceFamily === "flam"
@@ -719,15 +730,10 @@ function renderTransfer(
               ? "Restauration en cours…"
               : "Envoi en cours…"
             : view.phase === "compare"
-              ? // The device seems to hold the very story: it is read back
-                // and compared, and nothing is written meanwhile.
-                deviceFamily === "flam"
+              ? deviceFamily === "flam"
                 ? "Comparaison avec le FLAM…"
                 : "Comparaison avec la Lunii…"
-              : // The `prepare` phase (local re-assembly, before any device write) AND
-                // the optimistic window before the 1st job:progress both name a NEUTRAL
-                // "preparing" phase — never the wrong "envoi en cours" (C2/AC1).
-                deviceFamily === "flam"
+              : deviceFamily === "flam"
                 ? "Préparation de la restauration…"
                 : "Préparation de l'envoi…";
       const percent =
@@ -1080,16 +1086,12 @@ function formatFamilyLabel(family: SupportedFamilyDto): string {
   }
 }
 
-/** Family-correct send CTA label (product-language.md Change Control):
- *  a Lunii panel keeps `Envoyer vers la Lunii` VERBATIM; FLAM restores a
- *  copy from that device. `undefined` (legacy callers
- *  without a family) keeps the historical Lunii copy — the same rule as
- *  the transfer capability line. */
-function formatSendCtaLabel(family: SupportedFamilyDto | undefined): string {
-  if (family === "flam") return "Restaurer sur le FLAM";
-  return family === undefined || family === "lunii"
-    ? "Envoyer vers la Lunii"
-    : "Envoyer vers l'appareil";
+/** The send CTA label, flat across families on purpose: a send to the
+ *  FLAM shows the SAME surface as a send to a Lunii — the device keeps
+ *  naming itself in the chip and the stamps, the gesture is one and the
+ *  same. */
+function formatSendCtaLabel(): string {
+  return "Envoyer vers la Lunii";
 }
 
 /** Family-correct heading of the `deviceProfile` blocker group: a Lunii
@@ -1191,26 +1193,7 @@ function formatSupportedOperationLabels(
 function formatSendReason(
   state: LuniiDeviceState,
   hasAnyCapability: boolean,
-  deviceFamily: SupportedFamilyDto | undefined,
 ): string {
-  if (deviceFamily === "flam") {
-    switch (state) {
-      case "absent":
-        return "Branche ton FLAM pour restaurer une histoire.";
-      case "idle":
-        return hasAnyCapability
-          ? "Sélectionne une copie provenant de ce FLAM."
-          : "Ce modèle ne prend pas en charge la restauration.";
-      case "unsupported":
-        return "Ce modèle ne prend pas en charge la restauration.";
-      case "ambiguous":
-        return "Branche un seul FLAM pour restaurer une histoire.";
-      case "scanning":
-        return "Détection du FLAM en cours…";
-      case "error":
-        return "Impossible de détecter le FLAM.";
-    }
-  }
   switch (state) {
     case "absent":
       // Distinct from "appareil non supporté" so the user knows
@@ -1220,14 +1203,10 @@ function formatSendReason(
       return "Envoi indisponible: aucun appareil connecté";
     case "idle":
       // The "MVP Phase 1" copy PROMISES a future transfer and stays
-      // exclusive to write-planned Lunii cohorts: a zero-capability
-      // profile AND any capability-bearing non-Lunii family (FLAM —
-      // read capabilities active, write not planned) both follow the
-      // EXISTING capability-closed path (the V3 pattern) instead.
+      // exclusive to capability-bearing profiles: a zero-capability
+      // profile follows the EXISTING capability-closed path (the V3
+      // pattern) instead.
       if (!hasAnyCapability) {
-        return "Envoi indisponible: profil non supporté";
-      }
-      if (deviceFamily !== undefined && deviceFamily !== "lunii") {
         return "Envoi indisponible: profil non supporté";
       }
       // MVP Phase 1: even a supported device cannot accept a transfer

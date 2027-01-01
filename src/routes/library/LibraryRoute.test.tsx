@@ -3493,6 +3493,8 @@ describe("<LibraryRoute />", () => {
     expect(mockGet).toHaveBeenCalledTimes(1);
   });
 
+  // The FLAM row is the matrix's most complete line: every operation,
+  // the archive send included, is open (the proven import pipeline).
   const supportedFlam = {
     kind: "supported",
     family: "flam",
@@ -3504,12 +3506,12 @@ describe("<LibraryRoute />", () => {
       importStory: true,
       writeStory: true,
       deleteStory: true,
-      sendArchive: false,
+      sendArchive: true,
       reorderStories: true,
     },
   } as const;
 
-  it("shows FLAM content and explains the backup-only transfer", async () => {
+  it("shows FLAM content and receives pack archives like a Lunii screen", async () => {
     mockGet.mockResolvedValueOnce({
       stories: [{ id: "s1", title: "Le soleil" }],
     });
@@ -3538,7 +3540,13 @@ describe("<LibraryRoute />", () => {
     });
     // The enclosing screen names the detected family beside its inventory.
     expect(await within(main).findByText("FLAM")).toBeInTheDocument();
-    expect(within(main).getByText(/les fichiers ZIP ne sont pas compatibles/i)).toBeInTheDocument();
+    // The FLAM screen receives pack archives: the SAME drop hint as a
+    // Lunii's — the send surface is flat across families.
+    expect(
+      within(main).getByText(
+        /dépose une archive d'histoire dans cette fenêtre pour l'ajouter à la lunii/i,
+      ),
+    ).toBeInTheDocument();
     const deviceRegion = await within(main).findByRole("region", {
       name: /bibliothèque de l'appareil/i,
     });
@@ -6936,7 +6944,7 @@ describe("<LibraryRoute />", () => {
     // A story the device already holds as it is, is left out: there is
     // nothing to send.
     expect(
-      mapBulkSendGate(selected, "idle", false, true, new Set(["s1"]), "lunii"),
+      mapBulkSendGate(selected, "idle", false, true, new Set(["s1"])),
     ).toEqual({
       kind: "ready",
       stories: [{ id: "s3", title: "La mer" }],
@@ -6944,25 +6952,11 @@ describe("<LibraryRoute />", () => {
     });
     // …and when every sendable story is up to date, nothing is left to send.
     expect(
-      mapBulkSendGate(
-        selected,
-        "idle",
-        false,
-        true,
-        new Set(["s1", "s3"]),
-        "lunii",
-      ),
+      mapBulkSendGate(selected, "idle", false, true, new Set(["s1", "s3"])),
     ).toEqual({
       kind: "unavailable",
       reason:
         "Envoi inutile: les histoires sélectionnées sont déjà à jour sur la Lunii",
-    });
-    expect(
-      mapBulkSendGate(selected, "idle", false, true, new Set(["s1", "s3"]), "flam"),
-    ).toEqual({
-      kind: "unavailable",
-      reason:
-        "Envoi inutile: les histoires sélectionnées sont déjà à jour sur l'appareil",
     });
     // A story that cannot be sent at all is not "up to date".
     expect(
@@ -6978,7 +6972,9 @@ describe("<LibraryRoute />", () => {
       reason:
         "Envoi indisponible: aucune des histoires sélectionnées ne peut être envoyée",
     });
-    // The round-trip of a writable V1/V2 takes ONE story at a time.
+    // The round-trip of a writable V1/V2 or FLAM takes ONE story at a
+    // time: a writable-but-not-receiving device keeps its `sélection
+    // multiple` reason (the batch goes through the pack engine only).
     expect(mapBulkSendGate(selected, "idle", true, false)).toEqual({
       kind: "unavailable",
       reason: "Envoi indisponible: sélection multiple",
@@ -6994,10 +6990,12 @@ describe("<LibraryRoute />", () => {
     });
   });
 
-  it("bulkSendLabel names how many stories the batch sends, family-correct", () => {
-    expect(bulkSendLabel(3, "lunii")).toBe("Ajouter 3 histoires à la Lunii");
-    expect(bulkSendLabel(1, undefined)).toBe("Ajouter 1 histoire à la Lunii");
-    expect(bulkSendLabel(2, "flam")).toBe("Ajouter 2 histoires à l'appareil");
+  it("bulkSendLabel names how many stories the batch sends, family-flat", () => {
+    // The batch label is flat across families on purpose: a FLAM batch
+    // reads the same copy as a Lunii batch (the send surface never names
+    // the device differently).
+    expect(bulkSendLabel(3)).toBe("Ajouter 3 histoires à la Lunii");
+    expect(bulkSendLabel(1)).toBe("Ajouter 1 histoire à la Lunii");
   });
 
   it("sends SEVERAL selected stories to a V3 in one gesture, each presenting the identifier the previous send handed back", async () => {
@@ -8028,15 +8026,13 @@ describe("<LibraryRoute />", () => {
     const idle = { kind: "idle" } as const;
     // Sendable, but there is nothing to send: `inutile`, not `indisponible`.
     expect(
-      mapArchiveSendToTransferView(idle, "s1", 1, true, undefined, true, "lunii"),
+      mapArchiveSendToTransferView(idle, "s1", 1, true, undefined, true),
     ).toEqual({
       kind: "unavailable",
       reason: "Envoi inutile: déjà à jour sur la Lunii",
     });
-    expect(sendNeedlessReason("flam")).toBe(
-      "Envoi inutile: déjà à jour sur l'appareil",
-    );
-    expect(sendNeedlessReason(undefined)).toBe(
+    // The reason is family-flat: a FLAM reads the same copy as a Lunii.
+    expect(sendNeedlessReason()).toBe(
       "Envoi inutile: déjà à jour sur la Lunii",
     );
     // A story that cannot be sent keeps ITS reason: it is not "up to date".
@@ -9191,10 +9187,14 @@ describe("<LibraryRoute />", () => {
     { source: "this FLAM", transferable: true, onDevice: false, allowed: true },
     { source: "a different device", transferable: false, onDevice: false, allowed: false },
     { source: "an installed pack", transferable: false, onDevice: true, allowed: false },
-  ])("offers restoration only for a missing original FLAM backup ($source)", async ({ transferable, onDevice, allowed }) => {
+  ])("offers the round-trip only for a missing original FLAM backup ($source)", async ({ transferable, onDevice, allowed }) => {
     const user = userEvent.setup();
+    // The FLAM's own backup, as imported in the library: round-trippable
+    // to its origin, never sendable as a pack archive.
     mockGet.mockResolvedValue({
-      stories: [{ id: "s1", title: "Le soleil", transferable: true }],
+      stories: [
+        { id: "s1", title: "Le soleil", transferable: true, sendable: false, sendBlocker: "devicePack" },
+      ],
     });
     mockDevice.mockResolvedValue(supportedFlam);
     mockTransferPreview.mockResolvedValue({
@@ -9205,18 +9205,24 @@ describe("<LibraryRoute />", () => {
     });
     renderLibrary();
     await user.click(await screen.findByRole("button", { name: "Le soleil" }));
-    const restore = await screen.findByRole("button", { name: "Restaurer sur le FLAM" });
+    // The selection bar's single CTA is family-flat, like a Lunii's.
+    const send = await screen.findByRole("button", { name: "Ajouter à la Lunii" });
     if (allowed) {
-      await waitFor(() => expect(restore).not.toHaveAttribute("aria-disabled", "true"));
-      await user.click(restore);
+      // A missing original backup takes the round-trip: the byte copy
+      // the FLAM held, the same gesture as a Lunii restore.
+      await waitFor(() => expect(send).not.toHaveAttribute("aria-disabled", "true"));
+      await user.click(send);
       expect(mockStartTransfer).toHaveBeenCalledWith({
         storyId: "s1", deviceIdentifier: supportedFlam.deviceIdentifier,
       });
     } else {
-      await waitFor(() => expect(document.getElementById(restore.getAttribute("aria-describedby")!))
-        .toHaveTextContent(onDevice ? /déjà sur le FLAM/i : /copiée depuis ce FLAM/i));
-      expect(restore).toHaveAttribute("aria-disabled", "true");
+      // Not round-trippable: the archive engine's gate answers for the
+      // story — the devicePack blocker, like on any Lunii.
+      await waitFor(() => expect(document.getElementById(send.getAttribute("aria-describedby")!))
+        .toHaveTextContent(/copiée depuis une Lunii, non convertible pour ce modèle/i));
+      expect(send).toHaveAttribute("aria-disabled", "true");
       expect(mockStartTransfer).not.toHaveBeenCalled();
+      expect(mockSendPack).not.toHaveBeenCalled();
     }
     expect(mockReadTransfer).not.toHaveBeenCalled();
   });

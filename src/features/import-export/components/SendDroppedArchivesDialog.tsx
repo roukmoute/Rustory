@@ -2,7 +2,6 @@ import type React from "react";
 import { useEffect, useId, useRef } from "react";
 
 import { Button, Dialog, ProgressIndicator } from "../../../shared/ui";
-import type { SupportedFamilyDto } from "../../../shared/ipc-contracts/device";
 import type {
   ArchiveBatchItem,
   ArchiveBatchStatus,
@@ -17,8 +16,6 @@ export interface SendDroppedArchivesDialogProps {
   /** The pack archives dropped on the device's screen: being analyzed, or
    *  analyzed and waiting for the answer. */
   status: Extract<ArchiveBatchStatus, { kind: "analyzing" | "review" }>;
-  /** Family of the device they are bound for — it only words the copy. */
-  deviceFamily?: SupportedFamilyDto | null;
   /** Why the stories cannot be sent right now (the device is gone, another
    *  operation runs on it), as a sentence. Absent: they can. */
   unavailableReason?: string;
@@ -48,7 +45,6 @@ function storyTitle(item: ArchiveBatchItem): string | null {
  */
 export function SendDroppedArchivesDialog({
   status,
-  deviceFamily,
   unavailableReason,
   onAnswer,
   onAbandon,
@@ -56,9 +52,11 @@ export function SendDroppedArchivesDialog({
   const questionId = useId();
   const reasonId = useId();
   const keepRef = useRef<HTMLButtonElement | null>(null);
-  const flam = deviceFamily === "flam";
-  const onDevice = flam ? "sur l'appareil" : "sur la Lunii";
-  const title = flam ? "Ajouter à l'appareil" : "Ajouter à la Lunii";
+  // The send copy is flat across families on purpose: a drop on the FLAM's
+  // screen shows the SAME dialog as a drop on a Lunii's — the device keeps
+  // naming itself in its chip, the gesture is one and the same.
+  const onDevice = "sur la Lunii";
+  const title = "Ajouter à la Lunii";
 
   // The dialog focuses its first answer when it OPENS on the question. A
   // batch opens on its analysis instead, where only the cross can be

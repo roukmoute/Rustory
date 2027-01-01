@@ -50,7 +50,7 @@ function analyzed(index: number, name: string, title: string | null): ArchiveBat
 
 function renderDialog(
   status: Shown,
-  extra: { deviceFamily?: "lunii" | "flam"; unavailableReason?: string } = {},
+  extra: { unavailableReason?: string } = {},
 ) {
   const onAnswer = vi.fn();
   const onAbandon = vi.fn();
@@ -312,17 +312,16 @@ describe("<SendDroppedArchivesDialog />", () => {
     ).toHaveFocus();
   });
 
-  it("words everything for a device that is no Lunii", () => {
-    renderDialog(
-      { kind: "review", items: [analyzed(0, "renard.zip", "Le renard")] },
-      { deviceFamily: "flam" },
-    );
-    const dialog = screen.getByRole("dialog", { name: "Ajouter à l'appareil" });
+  it("words the FLAM's send like the Lunii's: the family no longer enters the copy", () => {
+    // The send copy is flat across families on purpose: a drop on the
+    // FLAM's screen shows the SAME dialog as a drop on a Lunii's.
+    renderDialog({ kind: "review", items: [analyzed(0, "renard.zip", "Le renard")] });
+    const dialog = screen.getByRole("dialog", { name: "Ajouter à la Lunii" });
     expect(
-      within(dialog).getByText("« Le renard » sera envoyée sur l'appareil."),
+      within(dialog).getByText("« Le renard » sera envoyée sur la Lunii."),
     ).toBeInTheDocument();
     expect(
-      within(dialog).getByRole("button", { name: "Non, seulement sur l'appareil" }),
+      within(dialog).getByRole("button", { name: "Non, seulement sur la Lunii" }),
     ).toBeInTheDocument();
   });
 });

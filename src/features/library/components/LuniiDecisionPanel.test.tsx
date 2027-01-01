@@ -472,13 +472,15 @@ describe("<LuniiDecisionPanel />", () => {
   });
 
   describe("FLAM panel (restoration of its own copies)", () => {
+    // The FLAM row is the matrix's most complete line: every operation,
+    // the archive send included, is open.
     const flamCapabilities = {
       readLibrary: true,
       inspectStory: true,
       importStory: true,
       writeStory: true,
       deleteStory: true,
-      sendArchive: false,
+      sendArchive: true,
       reorderStories: true,
     };
 
@@ -513,7 +515,9 @@ describe("<LuniiDecisionPanel />", () => {
       ).toBeNull();
     });
 
-    it("asks for a copy from this FLAM when no restoration view is supplied", () => {
+    it("keeps the standard Lunii send copy when no view is supplied", () => {
+      // The send surface is flat across families: a FLAM with no story in
+      // view shows the SAME CTA and the SAME reason as a Lunii panel.
       render(
         <LuniiDecisionPanel
           deviceState="idle"
@@ -524,17 +528,16 @@ describe("<LuniiDecisionPanel />", () => {
         />,
       );
       const cta = screen.getByRole("button", {
-        name: "Restaurer sur le FLAM",
+        name: "Envoyer vers la Lunii",
       });
       const reasonId = cta.getAttribute("aria-describedby");
       const reason = document.getElementById(reasonId as string);
       expect(reason).toHaveTextContent(
-        /sélectionne une copie provenant de ce FLAM/i,
+        /transfert pas encore activé \(mvp phase 1\)/i,
       );
-      expect(screen.queryByText(/mvp phase 1/i)).toBeNull();
     });
 
-    it("names the unavailable FLAM action as restoration and keeps the supplied refusal", () => {
+    it("names the unavailable FLAM action as a send and keeps the supplied refusal", () => {
       render(
         <LuniiDecisionPanel
           deviceState="idle"
@@ -549,10 +552,9 @@ describe("<LuniiDecisionPanel />", () => {
         />,
       );
       const cta = screen.getByRole("button", {
-        name: "Restaurer sur le FLAM",
+        name: "Envoyer vers la Lunii",
       });
       expect(cta).toHaveAttribute("aria-disabled", "true");
-      expect(screen.queryByText(/envoyer vers la lunii/i)).toBeNull();
       // A story-specific backend/route refusal is never rewritten by the panel.
       const reasonId = cta.getAttribute("aria-describedby");
       const reason = document.getElementById(reasonId as string);
@@ -601,10 +603,10 @@ describe("<LuniiDecisionPanel />", () => {
         onSend,
       };
       const { rerender } = render(<LuniiDecisionPanel {...props} />);
-      await user.click(screen.getByRole("button", { name: "Restaurer sur le FLAM" }));
+      await user.click(screen.getByRole("button", { name: "Envoyer vers la Lunii" }));
       expect(onSend).toHaveBeenCalledOnce();
       rerender(<LuniiDecisionPanel {...props} actionsDisabled />);
-      const restore = screen.getByRole("button", { name: "Restaurer sur le FLAM" });
+      const restore = screen.getByRole("button", { name: "Envoyer vers la Lunii" });
       expect(restore).toHaveAttribute("aria-disabled", "true");
       await user.click(restore);
       expect(onSend).toHaveBeenCalledOnce();
