@@ -41,6 +41,7 @@ use crate::domain::shared::AppError;
 use crate::infrastructure::diagnostics::jsonl::io_kind_label;
 
 use super::cipher::{v3_decipher_in_place, v3_story_key_iv};
+use super::lif::decode_flam_thumbnail_lif;
 use super::system::{is_real_directory, read_bounded_no_follow_with_max};
 
 /// Upper bound on a cover source file read (a device entry BMP is a few kB;
@@ -298,7 +299,13 @@ fn read_flam_library(mount_path: &Path, budget: Duration) -> Result<DeviceLibrar
         if !seen.insert(*bytes) {
             continue;
         }
-        entries.push(flam_entry(bytes, false, &visible_content_root));
+        entries.push(flam_entry(
+            bytes,
+            false,
+            &visible_content_root,
+            started,
+            budget,
+        ));
     }
 
     // The hidden index is OPTIONAL and best-effort, like `.pi.hidden`:
@@ -317,7 +324,13 @@ fn read_flam_library(mount_path: &Path, budget: Duration) -> Result<DeviceLibrar
             if !seen.insert(*bytes) {
                 continue;
             }
-            entries.push(flam_entry(bytes, true, &hidden_content_root));
+            entries.push(flam_entry(
+                bytes,
+                true,
+                &hidden_content_root,
+                started,
+                budget,
+            ));
         }
     }
 
@@ -341,18 +354,46 @@ fn flam_markers_still_present(mount_path: &Path) -> bool {
         && is_real_directory(&mount_path.join(FLAM_CONFIG_DIR))
 }
 
-fn flam_entry(bytes: &[u8; 16], hidden: bool, content_root: &Path) -> DeviceStoryEntry {
+fn flam_entry(
+    bytes: &[u8; 16],
+    hidden: bool,
+    content_root: &Path,
+    started: Instant,
+    budget: Duration,
+) -> DeviceStoryEntry {
     let uuid = format_pack_uuid(bytes);
     // The story payload is the REAL directory `str/<uuid>/` (or
     // `str.hidden/<uuid>/`), probed no-follow — a symlink does not count.
-    let content_present = is_real_directory(&content_root.join(&uuid));
+    let content_dir = content_root.join(&uuid);
+    let content_present = is_real_directory(&content_dir);
+    // Best-effort cover, like the Lunii path: the FLAM pack carries its
+    // cover RAW (unciphered) as `img/thumbnail.lif` — the picture the
+    // device itself shows for the story. Any failure folds to None, and
+    // the wall-clock deadline stands between two entries.
+    let cover_png = if content_present && started.elapsed() < budget {
+        extract_flam_cover_png(&content_dir)
+    } else {
+        None
+    };
     DeviceStoryEntry {
         uuid,
         short_id: pack_short_id(bytes),
         hidden,
         content_present,
-        cover_png: None,
+        cover_png,
     }
+}
+
+/// The cover of a FLAM pack: the RAW (unciphered) `img/thumbnail.lif` the
+/// FLAM library shows for the story — decoded to PNG bytes for the webview.
+/// Bounded read; a cover is pure decoration, so any failure (absent,
+/// oversize, undecodable) folds to `None`, never an error.
+fn extract_flam_cover_png(pack_dir: &Path) -> Option<Vec<u8>> {
+    let lif = read_capped(
+        &pack_dir.join("img").join("thumbnail.lif"),
+        MAX_COVER_SOURCE_BYTES,
+    )?;
+    decode_flam_thumbnail_lif(&lif)
 }
 
 /// Outcome of one FLAM index read.
@@ -706,6 +747,66 @@ mod tests {
         let lib = read_flam(&mount, budget()).expect("read");
         assert_eq!(lib.entries.len(), 1);
         assert!(!lib.entries[0].content_present);
+    }
+
+    /// A 2×1 red/white PNG, LIF-encoded — the fixture `img/thumbnail.lif`.
+    fn fixture_flam_thumbnail_lif() -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(2, 1, image::Rgb([255, 0, 0]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("png");
+        crate::infrastructure::device::lif::encode_flam_thumbnail_lif(&png.into_inner())
+            .expect("lif")
+    }
+
+    #[test]
+    fn flam_pack_cover_is_read_from_its_raw_thumbnail_lif() {
+        let (_guard, mount) =
+            temp_flam_mount_with_library(&[FlamLibraryEntry::visible(FLAM_UUID_A)]);
+        let img = mount.join(FLAM_STORY_DIR).join(FLAM_UUID_A).join("img");
+        std::fs::create_dir_all(&img).expect("mk img");
+        std::fs::write(img.join("thumbnail.lif"), fixture_flam_thumbnail_lif()).expect("write");
+
+        let lib = read_flam(&mount, budget()).expect("read");
+        assert_eq!(lib.entries.len(), 1);
+        let cover = lib.entries[0].cover_png.clone().expect("the cover is read");
+        let decoded = image::load_from_memory(&cover).expect("png").to_rgb8();
+        assert_eq!(decoded.get_pixel(0, 0), &image::Rgb([255, 0, 0]));
+    }
+
+    #[test]
+    fn flam_pack_without_a_thumbnail_lif_has_no_cover() {
+        // The opaque fixture payload has no `img/` — no cover, no error,
+        // the entry stands.
+        let (_guard, mount) =
+            temp_flam_mount_with_library(&[FlamLibraryEntry::visible(FLAM_UUID_A)]);
+        let lib = read_flam(&mount, budget()).expect("read");
+        assert_eq!(lib.entries.len(), 1);
+        assert!(lib.entries[0].content_present);
+        assert!(lib.entries[0].cover_png.is_none());
+    }
+
+    #[test]
+    fn flam_pack_with_a_corrupt_thumbnail_lif_has_no_cover_not_an_error() {
+        let (_guard, mount) =
+            temp_flam_mount_with_library(&[FlamLibraryEntry::visible(FLAM_UUID_A)]);
+        let img = mount.join(FLAM_STORY_DIR).join(FLAM_UUID_A).join("img");
+        std::fs::create_dir_all(&img).expect("mk img");
+        std::fs::write(img.join("thumbnail.lif"), b"not-a-lif-at-all").expect("write");
+
+        let lib = read_flam(&mount, budget()).expect("read");
+        assert_eq!(lib.entries.len(), 1);
+        assert!(lib.entries[0].content_present);
+        assert!(lib.entries[0].cover_png.is_none());
+    }
+
+    #[test]
+    fn flam_orphan_entry_never_reads_a_cover() {
+        let (_guard, mount) =
+            temp_flam_mount_with_library(&[FlamLibraryEntry::orphan(FLAM_UUID_A)]);
+        let lib = read_flam(&mount, budget()).expect("read");
+        assert_eq!(lib.entries.len(), 1);
+        assert!(lib.entries[0].cover_png.is_none());
     }
 
     #[cfg(unix)]

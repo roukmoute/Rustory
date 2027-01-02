@@ -31,6 +31,14 @@
 //! The pure function here takes PNG BYTES: the send engine hands it the
 //! source's `thumbnail.png` and writes the result verbatim (no ciphering —
 //! on the FLAM the thumbnail, like `info` and `key`, is a RAW file).
+//!
+//! The inverse — [`decode_flam_thumbnail_lif`] — decodes a RAW
+//! `img/thumbnail.lif` back to PNG bytes for the device library inventory
+//! (the cover the webview shows for a FLAM story): the full chunk grammar
+//! over RGB565 (run, literal, history index, the three diff classes),
+//! the end marker optional (a pixel-count-bounded stream still decodes),
+//! and ANY shape violation folding to `None` — a cover is pure
+//! decoration, never an error.
 
 use image::{imageops, imageops::FilterType, load_from_memory, RgbaImage};
 
@@ -96,6 +104,135 @@ pub fn encode_flam_thumbnail_lif(png: &[u8]) -> Result<Vec<u8>, LifError> {
     // The end marker: seven zero bytes, then one.
     out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
     Ok(out)
+}
+
+/// Decode a FLAM `thumbnail.lif` back to PNG bytes — what the device
+/// library reads to draw a story's cover. A Rustory send writes the
+/// all-literal stream above; a store-synced story may compress the SAME
+/// chunk set, so this decodes the full grammar: the QOI chunk classes over
+/// RGB565 pixels,
+///
+/// - `0xFF` + count — a run of `1 + (count & 0x3F)` repeats of the
+///   PREVIOUS pixel (a stream cannot open with a run);
+/// - `0xFE` + two LSB-first bytes — an RGB565 literal, expanded to 8-bit
+///   RGB the way the encoder truncates back (top bits replicated down);
+/// - `0xFC` + index — a pixel from the 64-entry history (the QOI index
+///   recipe `(r*3)^(g*5)^(b*7)^(a*11)`, alpha 255 — the reference's);
+/// - `0xFB` + two bytes — all three channels: `dr = b2 - 32`,
+///   `db = b1 & 0x0F - 2`, `dg = b1 >> 4 - 2`;
+/// - `0xF7` + one byte — `dg = b >> 4`, `dr = dg`, `db = b & 0x0F - 2`;
+/// - `0xF6` + one byte — `dr = b - 32` only;
+///
+/// with mod-256 channel wrap, as the QOI reference. Any shape violation
+/// (bad magic, an unknown channel byte, an unknown tag, a chunk that
+/// overruns the stream) yields `None`: a cover is pure decoration, and a
+/// broken one is no cover, never a wrong one. The 8-byte end marker is
+/// stripped when present at the tail; a stream without it decodes by its
+/// pixel count alone.
+pub fn decode_flam_thumbnail_lif(lif: &[u8]) -> Option<Vec<u8>> {
+    let head = lif.get(..13)?;
+    if &head[0..4] != b"liff" || head[12] != LIF_CHANNEL_RGB565 {
+        return None;
+    }
+    let width = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    let height = u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize;
+    let total = width.checked_mul(height)?;
+    if total == 0 {
+        return None;
+    }
+    let mut body = &lif[13..];
+    if body.len() >= 8
+        && body[body.len() - 8..body.len() - 1] == [0u8; 7]
+        && body.last() == Some(&1)
+    {
+        body = &body[..body.len() - 8];
+    }
+
+    let mut rgb = image::RgbImage::new(width as u32, height as u32);
+    let mut color = [0u8; 3];
+    let mut history: [image::Rgb<u8>; 64] = [image::Rgb::<u8>([0; 3]); 64];
+    let mut emitted = 0usize;
+    let mut pos = 0usize;
+    while emitted < total {
+        let tag = *body.get(pos)?;
+        pos += 1;
+        let pixel = match tag {
+            0xFF => {
+                let count = 1 + (*body.get(pos)? & 0x3F) as usize;
+                pos += 1;
+                if emitted == 0 || count > total - emitted {
+                    return None;
+                }
+                let repeat = image::Rgb(color);
+                for _ in 0..count {
+                    rgb.put_pixel((emitted % width) as u32, (emitted / width) as u32, repeat);
+                    emitted += 1;
+                }
+                // The run repeats the PREVIOUS pixel: the history already
+                // holds it, and a run never updates the index.
+                continue;
+            }
+            0xFE => {
+                let lo = *body.get(pos)? as u16;
+                let hi = *body.get(pos + 1)? as u16;
+                pos += 2;
+                let value = lo | (hi << 8);
+                let r5 = (value >> 11) & 0x1F;
+                let g6 = (value >> 5) & 0x3F;
+                let b5 = value & 0x1F;
+                image::Rgb([
+                    ((r5 << 3) | (r5 >> 2)) as u8,
+                    ((g6 << 2) | (g6 >> 4)) as u8,
+                    ((b5 << 3) | (b5 >> 2)) as u8,
+                ])
+            }
+            0xFC => {
+                let index = (*body.get(pos)? & 0x3F) as usize;
+                pos += 1;
+                history[index]
+            }
+            0xFB => {
+                let b1 = *body.get(pos)?;
+                let b2 = *body.get(pos + 1)?;
+                pos += 2;
+                color[0] = (color[0] as i16 + b2 as i16 - 32).rem_euclid(256) as u8;
+                color[1] = (color[1] as i16 + (b1 >> 4) as i16 - 2).rem_euclid(256) as u8;
+                color[2] = (color[2] as i16 + (b1 & 0x0F) as i16 - 2).rem_euclid(256) as u8;
+                image::Rgb(color)
+            }
+            0xF7 => {
+                let b = *body.get(pos)?;
+                pos += 1;
+                let dg = (b >> 4) as i16;
+                color[0] = (color[0] as i16 + dg).rem_euclid(256) as u8;
+                color[1] = (color[1] as i16 + dg).rem_euclid(256) as u8;
+                color[2] = (color[2] as i16 + (b & 0x0F) as i16 - 2).rem_euclid(256) as u8;
+                image::Rgb(color)
+            }
+            0xF6 => {
+                let dr = *body.get(pos)? as i16 - 32;
+                pos += 1;
+                color[0] = (color[0] as i16 + dr).rem_euclid(256) as u8;
+                image::Rgb(color)
+            }
+            _ => return None,
+        };
+        rgb.put_pixel((emitted % width) as u32, (emitted / width) as u32, pixel);
+        emitted += 1;
+        // Every non-run pixel becomes the CURRENT one: the next diff class
+        // builds on it (an index chunk fetches the previous color back in).
+        color = [pixel.0[0], pixel.0[1], pixel.0[2]];
+        let idx = (((pixel.0[0] as u32) * 3)
+            ^ ((pixel.0[1] as u32) * 5)
+            ^ ((pixel.0[2] as u32) * 7)
+            ^ (255u32 * 11))
+            & 0x3F;
+        history[idx as usize] = pixel;
+    }
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    rgb.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
 }
 
 #[cfg(test)]
@@ -214,6 +351,144 @@ mod tests {
         assert_eq!(
             encode_flam_thumbnail_lif(b"liff-not-really-a-png"),
             Err(LifError::UnreadableImage)
+        );
+    }
+
+    // ---------------- decode ----------------
+
+    /// The QOI history index of an 8-bit RGB pixel (alpha 255 — the
+    /// reference's recipe, the channel byte carries no alpha).
+    fn history_index(rgb: image::Rgb<u8>) -> usize {
+        let v = ((rgb.0[0] as u32) * 3)
+            ^ ((rgb.0[1] as u32) * 5)
+            ^ ((rgb.0[2] as u32) * 7)
+            ^ (255u32 * 11);
+        (v & 0x3F) as usize
+    }
+
+    fn decoded_image(lif: &[u8]) -> Option<image::RgbImage> {
+        Some(
+            decode_flam_thumbnail_lif(lif)
+                .and_then(|png| image::load_from_memory(&png).ok())?
+                .to_rgb8(),
+        )
+    }
+
+    #[test]
+    fn decodes_an_all_literal_stream_back_to_the_source_image() {
+        // The corner cases ride the 5/6/5 planes losslessly (255 → 31/63
+        // bits → 255), so the round trip is exact.
+        let lif = encode_flam_thumbnail_lif(&png_of(&corner_case_image())).expect("encodes");
+        let decoded = decoded_image(&lif).expect("decodes");
+        assert_eq!(decoded.width(), 2);
+        assert_eq!(decoded.height(), 2);
+        assert_eq!(decoded.get_pixel(0, 0), &image::Rgb([255, 0, 0]));
+        assert_eq!(decoded.get_pixel(1, 0), &image::Rgb([0, 255, 0]));
+        assert_eq!(decoded.get_pixel(0, 1), &image::Rgb([0, 0, 255]));
+        assert_eq!(decoded.get_pixel(1, 1), &image::Rgb([0, 0, 0]));
+    }
+
+    #[test]
+    fn decodes_a_compressed_stream_with_runs_index_and_diffs() {
+        // 1×6, hand-crafted over the QOI grammar:
+        //   black literal, black run ×1, blue literal, then three
+        //   diff-class chunks (0xF7 dg=1/db=-2, 0xFC index→blue,
+        //   0xF6 dr=+1).
+        let blue = image::Rgb([0, 0, 255]);
+        let stream = [
+            0xFE,
+            0x00,
+            0x00, // black literal (value 0)
+            0xFF,
+            0x00, // run: 1 repeat of the previous pixel
+            0xFE,
+            0x1F,
+            0x00, // blue literal: b5=31 → value 0x001F
+            0xF7,
+            0x10, // dg=1, dr=dg=1, db=-2 → (1, 1, 253)
+            0xFC,
+            history_index(blue) as u8, // index → blue again
+            0xF6,
+            32 + 1, // dr=+1 → (1, 0, 255)
+        ];
+        let mut lif = b"liff".to_vec();
+        lif.extend_from_slice(&1u32.to_be_bytes());
+        lif.extend_from_slice(&6u32.to_be_bytes());
+        lif.push(LIF_CHANNEL_RGB565);
+        lif.extend_from_slice(&stream);
+        lif.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+
+        let decoded = decoded_image(&lif).expect("decodes");
+        assert_eq!(decoded.width(), 1);
+        assert_eq!(decoded.height(), 6);
+        assert_eq!(decoded.get_pixel(0, 0), &image::Rgb([0, 0, 0]));
+        assert_eq!(decoded.get_pixel(0, 1), &image::Rgb([0, 0, 0]));
+        assert_eq!(decoded.get_pixel(0, 2), &blue);
+        assert_eq!(decoded.get_pixel(0, 3), &image::Rgb([1, 1, 253]));
+        assert_eq!(decoded.get_pixel(0, 4), &blue);
+        assert_eq!(decoded.get_pixel(0, 5), &image::Rgb([1, 0, 255]));
+    }
+
+    #[test]
+    fn decodes_a_stream_without_its_end_marker_by_its_pixel_count() {
+        let mut lif = encode_flam_thumbnail_lif(&png_of(&corner_case_image())).expect("encodes");
+        lif.truncate(lif.len() - 8); // no end marker
+        let decoded = decoded_image(&lif).expect("still decodes");
+        assert_eq!(decoded.get_pixel(0, 0), &image::Rgb([255, 0, 0]));
+    }
+
+    #[test]
+    fn the_decoder_refuses_streams_that_do_not_hold_their_shape() {
+        let good = encode_flam_thumbnail_lif(&png_of(&corner_case_image())).expect("encodes");
+
+        let mut bad_magic = good.clone();
+        bad_magic[0] = b'x';
+        assert!(decoded_image(&bad_magic).is_none());
+
+        let mut wrong_channel = good.clone();
+        wrong_channel[12] = 0x01;
+        assert!(decoded_image(&wrong_channel).is_none());
+
+        let mut zero_width = good.clone();
+        zero_width[4..8].copy_from_slice(&0u32.to_be_bytes());
+        assert!(decoded_image(&zero_width).is_none());
+
+        // A chunk that overruns the stream (header promises 4 pixels,
+        // the body carries two).
+        let mut truncated = good.clone();
+        truncated.truncate(13 + 6);
+        assert!(decoded_image(&truncated).is_none());
+
+        // A stream that OPENS with a run has no previous pixel.
+        let mut run_first = b"liff".to_vec();
+        run_first.extend_from_slice(&1u32.to_be_bytes());
+        run_first.extend_from_slice(&1u32.to_be_bytes());
+        run_first.push(LIF_CHANNEL_RGB565);
+        run_first.extend_from_slice(&[0xFF, 0x01]);
+        assert!(decoded_image(&run_first).is_none());
+
+        // An unknown tag byte.
+        let mut unknown_tag = good.clone();
+        unknown_tag[13] = 0x55;
+        assert!(decoded_image(&unknown_tag).is_none());
+    }
+
+    #[test]
+    #[ignore = "manual: set RUSTORY_TEST_FLAM_LIF"]
+    fn decodes_a_real_flam_thumbnail_when_one_is_provided() {
+        // Optional smoke: decode a store-synced `thumbnail.lif` straight
+        // off a real FLAM (RUSTORY_TEST_FLAM_LIF). The device reads it, so
+        // our decoder must too — and the result must be a sane image.
+        let lif =
+            std::fs::read(std::env::var("RUSTORY_TEST_FLAM_LIF").expect("RUSTORY_TEST_FLAM_LIF"))
+                .expect("read lif");
+        let decoded = decoded_image(&lif).expect("the real stream decodes");
+        assert!(decoded.width() >= 1 && decoded.width() <= 104);
+        assert!(decoded.height() >= 1 && decoded.height() <= 104);
+        eprintln!(
+            "[lif-smoke] real thumbnail decodes to {}×{} ✓",
+            decoded.width(),
+            decoded.height()
         );
     }
 }
