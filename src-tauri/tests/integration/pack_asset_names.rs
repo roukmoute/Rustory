@@ -293,6 +293,7 @@ fn a_pack_archive_whose_media_names_end_alike_puts_every_media_on_its_own_device
         &SendArchiveRequest {
             device_identifier: device_identifier(&scanner),
             archive_path: archive,
+            story_title: None,
         },
         Duration::from_secs(30),
         &|_| {},
@@ -598,6 +599,7 @@ fn a_pack_archive_whose_media_names_are_no_device_names_puts_every_media_on_a_fi
         &SendArchiveRequest {
             device_identifier: device_identifier(&scanner),
             archive_path: retained,
+            story_title: None,
         },
         Duration::from_secs(30),
         &|_| {},

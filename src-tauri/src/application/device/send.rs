@@ -131,6 +131,13 @@ pub struct SendProgress {
 pub struct SendArchiveRequest {
     pub device_identifier: String,
     pub archive_path: PathBuf,
+    /// The story's title as the LIBRARY names it, when the archive belongs
+    /// to a library story that has one: the FLAM `info` line rides it
+    /// instead of the archive's own (an import without a title ships none,
+    /// and the library's name is the one the device must show). `None` for
+    /// a bare archive file with no library story behind it — its
+    /// `story.json` title stands as is.
+    pub story_title: Option<String>,
 }
 
 /// Input of [`send_story_pack_to_device`]: the pack SYNTHESIZED from a library
@@ -270,8 +277,9 @@ pub fn send_archive_unless_held(
     let story_json = source
         .read_descriptor()
         .ok_or_else(|| archive_error("descriptor_missing"))?;
-    let pack: StudioStoryPack =
+    let mut pack: StudioStoryPack =
         serde_json::from_slice(&story_json).map_err(|_| archive_error("descriptor_invalid"))?;
+    apply_story_title(&mut pack, request.story_title.as_deref());
 
     let mut sent = send_pack(
         writer,
@@ -344,12 +352,16 @@ fn identifier_once_settled(
 }
 
 /// The fingerprint of the pack archive at `archive_path` as a send would
-/// build it — what [`send_archive_unless_held`] compares. `None` when the
-/// archive cannot be read as a pack (its send would be refused anyway).
-pub fn archive_send_fingerprint(archive_path: &Path) -> Option<String> {
+/// build it — what [`send_archive_unless_held`] compares. `story_title`
+/// rides the fingerprint exactly as the send rides it onto the pack (the
+/// FLAM `info` line — see [`SendArchiveRequest::story_title`]): the same
+/// source with a different library title is a different send. `None` when
+/// the archive cannot be read as a pack (its send would be refused anyway).
+pub fn archive_send_fingerprint(archive_path: &Path, story_title: Option<&str>) -> Option<String> {
     let mut source = ArchiveSource::open(archive_path).ok()?;
     let story_json = source.read_descriptor()?;
-    let pack: StudioStoryPack = serde_json::from_slice(&story_json).ok()?;
+    let mut pack: StudioStoryPack = serde_json::from_slice(&story_json).ok()?;
+    apply_story_title(&mut pack, story_title);
     pack_send_fingerprint(&pack, &mut source)
 }
 
@@ -366,6 +378,20 @@ fn pack_send_fingerprint(
 ) -> Option<String> {
     let transcoded = transcode_pack(pack).ok()?;
     source_fingerprint(pack, &transcoded, source)
+}
+
+/// The FLAM `info` line of a library send: the title as the LIBRARY names
+/// the story, when it has one. The archive's own `story.json` title is
+/// what the source shipped — an import without a title ships none, and a
+/// renamed story ships the old one — so the library's name is the one the
+/// device must show. A blank title is no title: the pack keeps its own.
+/// Ridden onto the pack AND its fingerprint, in both directions of the
+/// comparison (see [`archive_send_fingerprint`]).
+fn apply_story_title(pack: &mut StudioStoryPack, story_title: Option<&str>) {
+    let Some(title) = story_title.map(str::trim).filter(|t| !t.is_empty()) else {
+        return;
+    };
+    pack.title = Some(title.to_string());
 }
 
 /// Bumped whenever the SAME source would be WRITTEN DIFFERENTLY — a change
@@ -1450,6 +1476,7 @@ mod tests {
         let req = SendArchiveRequest {
             device_identifier: "0123456789abcdef0123456789abcdef".into(),
             archive_path: PathBuf::from("/nonexistent.zip"),
+            story_title: None,
         };
         let err =
             send_archive_to_device(&scanner, &writer, &req, Duration::from_millis(200), &|_| {})
@@ -1477,6 +1504,7 @@ mod tests {
         let req = SendArchiveRequest {
             device_identifier: mock_identifier(),
             archive_path: PathBuf::from("/nonexistent.zip"),
+            story_title: None,
         };
         let err =
             send_archive_to_device(&scanner, &writer, &req, Duration::from_millis(200), &|_| {})
@@ -1501,6 +1529,7 @@ mod tests {
         let req = SendArchiveRequest {
             device_identifier: mock_identifier(),
             archive_path: PathBuf::from("/nonexistent.zip"),
+            story_title: None,
         };
         let err =
             send_archive_to_device(&scanner, &writer, &req, Duration::from_millis(200), &|_| {})
@@ -1586,6 +1615,7 @@ mod tests {
             &SendArchiveRequest {
                 device_identifier: profile.device_identifier,
                 archive_path: zip,
+                story_title: None,
             },
             Duration::from_secs(300),
             &|_| {},
@@ -1682,6 +1712,7 @@ mod tests {
             &SendArchiveRequest {
                 device_identifier: profile.device_identifier,
                 archive_path: retained,
+                story_title: None,
             },
             Duration::from_secs(300),
             &|_| {},
@@ -2991,23 +3022,31 @@ mod tests {
             path
         };
         let original = archive("a.zip", &descriptor, None);
-        let fingerprint = archive_send_fingerprint(&original).expect("a fingerprint");
+        let fingerprint = archive_send_fingerprint(&original, None).expect("a fingerprint");
         assert_ne!(
-            archive_send_fingerprint(&archive("b.zip", &titled, None)),
+            archive_send_fingerprint(&archive("b.zip", &titled, None), None),
             Some(fingerprint.clone())
         );
         assert_ne!(
-            archive_send_fingerprint(&archive("c.zip", &descriptor, Some(b"une couverture"))),
+            archive_send_fingerprint(
+                &archive("c.zip", &descriptor, Some(b"une couverture")),
+                None
+            ),
             Some(fingerprint.clone())
         );
         // A cover of the same name with other bytes: the archive's own
         // checksum of the entry tells them apart.
         assert_ne!(
-            archive_send_fingerprint(&archive(
-                "d.zip",
-                &descriptor,
-                Some(b"une autre couverture")
-            )),
+            archive_send_fingerprint(
+                &archive("d.zip", &descriptor, Some(b"une autre couverture")),
+                None
+            ),
+            Some(fingerprint.clone())
+        );
+        // The library title of the story riding the archive: a different
+        // line for the FLAM `info` file, a different fingerprint.
+        assert_ne!(
+            archive_send_fingerprint(&original, Some("un titre de bibliothèque")),
             Some(fingerprint)
         );
     }
@@ -3041,23 +3080,23 @@ mod tests {
             path
         };
         let original = archive("a.zip", b"un premier son", &descriptor);
-        let fingerprint = archive_send_fingerprint(&original).expect("a fingerprint");
+        let fingerprint = archive_send_fingerprint(&original, None).expect("a fingerprint");
         assert_eq!(fingerprint.len(), 64);
         // The same archive written again: the same fingerprint.
         assert_eq!(
-            archive_send_fingerprint(&archive("b.zip", b"un premier son", &descriptor)),
+            archive_send_fingerprint(&archive("b.zip", b"un premier son", &descriptor), None),
             Some(fingerprint.clone())
         );
         // A sound of the SAME size and name with other bytes: the archive's
         // own checksum of the entry tells them apart.
         assert_ne!(
-            archive_send_fingerprint(&archive("c.zip", b"un deuxiEme son", &descriptor)),
+            archive_send_fingerprint(&archive("c.zip", b"un deuxiEme son", &descriptor), None),
             Some(fingerprint.clone())
         );
         // Another story around the same sound.
         let other_story = descriptor.replace(STORY_ID, "01a06ed9-2040-77c1-9e03-b8f429f4e955");
         assert_ne!(
-            archive_send_fingerprint(&archive("d.zip", b"un premier son", &other_story)),
+            archive_send_fingerprint(&archive("d.zip", b"un premier son", &other_story), None),
             Some(fingerprint)
         );
 
@@ -3065,10 +3104,10 @@ mod tests {
         // fingerprint — such a send is refused anyway, never skipped.
         let missing = dir.path().join("e.zip");
         write_zip(&missing, &[("story.json", descriptor.as_bytes())]);
-        assert_eq!(archive_send_fingerprint(&missing), None);
+        assert_eq!(archive_send_fingerprint(&missing, None), None);
         // Not an archive at all.
         assert_eq!(
-            archive_send_fingerprint(&dir.path().join("absent.zip")),
+            archive_send_fingerprint(&dir.path().join("absent.zip"), None),
             None
         );
     }
@@ -3342,6 +3381,7 @@ mod tests {
             &SendArchiveRequest {
                 device_identifier,
                 archive_path: zip,
+                story_title: None,
             },
             Duration::from_millis(500),
             &|_| {},
@@ -3380,6 +3420,7 @@ mod tests {
                 &SendArchiveRequest {
                     device_identifier,
                     archive_path: zip.clone(),
+                    story_title: None,
                 },
                 known,
                 Duration::from_millis(500),
@@ -3429,6 +3470,7 @@ mod tests {
             &SendArchiveRequest {
                 device_identifier,
                 archive_path: zip.to_path_buf(),
+                story_title: None,
             },
             known,
             Duration::from_millis(500),
@@ -3697,6 +3739,7 @@ mod tests {
                 &SendArchiveRequest {
                     device_identifier,
                     archive_path: zip,
+                    story_title: None,
                 },
                 Duration::from_millis(500),
                 &|_| {},
@@ -3766,6 +3809,7 @@ mod tests {
             &SendArchiveRequest {
                 device_identifier,
                 archive_path: present,
+                story_title: None,
             },
             Duration::from_millis(500),
             &|_| {},
@@ -3786,6 +3830,7 @@ mod tests {
             &SendArchiveRequest {
                 device_identifier,
                 archive_path: missing,
+                story_title: None,
             },
             Duration::from_millis(500),
             &|_| {},

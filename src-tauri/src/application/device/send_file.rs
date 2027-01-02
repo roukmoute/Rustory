@@ -103,6 +103,9 @@ pub fn send_archive_file_to_device(
         &SendArchiveRequest {
             device_identifier: request.device_identifier.clone(),
             archive_path: ready.archive_path.clone(),
+            // A bare archive file: no library story behind it, so the
+            // pack's own `story.json` title stands as is.
+            story_title: None,
         },
         budget,
         &forward,

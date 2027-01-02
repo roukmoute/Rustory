@@ -77,6 +77,7 @@ fn engine_send(volume: &Path, archive: &Path) {
         &SendArchiveRequest {
             device_identifier: detected_identifier(volume),
             archive_path: archive.to_path_buf(),
+            story_title: None,
         },
         Duration::from_secs(30),
         &|_| {},

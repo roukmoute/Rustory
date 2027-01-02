@@ -101,7 +101,11 @@ pub fn unchanged_sends(
             // archive when there is one, the story's own pack otherwise.
             let archive_path = resolve_source_archive_path(app_data_dir, &story_id);
             if archive_path.is_file() {
-                archived.push((archive_path, known));
+                // The title the send rides onto the archive (the FLAM
+                // `info` line) must ride the fingerprint here too, or
+                // every archived story with a library title would read as
+                // changed since its send.
+                archived.push((archive_path, library_story_title(&db, &story_id), known));
                 continue;
             }
             let current = plan_story_pack(&db, &story_id)
@@ -112,14 +116,28 @@ pub fn unchanged_sends(
             }
         }
     }
-    for (archive_path, known) in archived {
-        if archive_send_fingerprint(&archive_path).as_deref()
+    for (archive_path, story_title, known) in archived {
+        if archive_send_fingerprint(&archive_path, story_title.as_deref()).as_deref()
             == Some(known.source_fingerprint.as_str())
         {
             unchanged.push(known);
         }
     }
     unchanged
+}
+
+/// The title the library gives a story, read under the lock this runs in —
+/// the line a send rides onto the archive (see
+/// [`crate::application::device::send::SendArchiveRequest::story_title`]).
+/// A story row that is gone is a title that is not there.
+pub(crate) fn library_story_title(db: &DbHandle, story_id: &str) -> Option<String> {
+    db.conn()
+        .query_row(
+            "SELECT title FROM stories WHERE id = ?1",
+            rusqlite::params![story_id],
+            |row| row.get(0),
+        )
+        .ok()
 }
 
 /// The packs the device mounted at `mount_path` holds EXACTLY as this

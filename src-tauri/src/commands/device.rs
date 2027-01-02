@@ -14,7 +14,7 @@ use crate::application::device::send::{
 };
 use crate::application::device::send_file::SendArchiveFileRequest;
 use crate::application::device::send_record::{
-    forget_sends_of_pack, known_sends, packs_held_as_sent, record_send,
+    forget_sends_of_pack, known_sends, library_story_title, packs_held_as_sent, record_send,
 };
 use crate::application::device::story_pack::plan_story_pack;
 use crate::application::device::title::{
@@ -856,12 +856,20 @@ pub async fn send_pack_to_device(
     // lets the engine recognize a device that already holds it as it is.
     // Best-effort — a record that cannot be read is a record that is not
     // there, and the send goes ahead.
-    let known = {
+    let (known, story_title) = {
         let db = state
             .db
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        known_sends(&db, &input.story_id)
+        (
+            known_sends(&db, &input.story_id),
+            // The FLAM `info` line of an archive send: the title as the
+            // library names the story (the archive's own `story.json`
+            // title is what the source shipped, not what the library
+            // shows). The synthesized branch already rides it via the
+            // planner.
+            library_story_title(&db, &input.story_id),
+        )
     };
 
     let scanner = state.device_scanner.clone();
@@ -887,6 +895,7 @@ pub async fn send_pack_to_device(
                 &SendArchiveRequest {
                     device_identifier,
                     archive_path,
+                    story_title,
                 },
                 &known,
                 SEND_PACK_TO_DEVICE_BUDGET,

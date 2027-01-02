@@ -234,6 +234,7 @@ fn send_retained_archive(library: &Library, volume: &Path, story_id: &str) -> Se
         &SendArchiveRequest {
             device_identifier: device_identifier(&scanner),
             archive_path: resolve_source_archive_path(library.app_data.path(), story_id),
+            story_title: None,
         },
         Duration::from_secs(30),
         &|_| {},

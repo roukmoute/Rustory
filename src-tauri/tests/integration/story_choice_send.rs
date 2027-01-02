@@ -565,6 +565,7 @@ fn a_collection_created_from_a_pack_whose_archive_is_gone_is_sent_as_that_pack()
         &SendArchiveRequest {
             device_identifier: device_identifier(&scanner),
             archive_path: retained.clone(),
+            story_title: None,
         },
         Duration::from_secs(30),
         &|_| {},
