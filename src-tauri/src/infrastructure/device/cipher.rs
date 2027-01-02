@@ -94,10 +94,9 @@ pub fn v3_forge_bt(md: &[u8]) -> Option<[u8; 32]> {
 /// content, and the story key/IV.
 ///
 /// Byte layout of `.mdf` (validated on a real FLAM, fw 2.4.2):
-/// - `2..0x32`    — NUL-padded ASCII firmware block: `main: <ver>-<hash>` and
-///                  `comm: <ver>-<hash>` lines; the `main: ` / `comm: `
-///                  prefixes are OPTIONAL (the live 2.4.2 device carries a
-///                  bare `2.4.2-bc9881da`);
+/// - `2..0x32` — NUL-padded ASCII firmware block: `main: <ver>-<hash>` and
+///   `comm: <ver>-<hash>` lines; the `main: ` / `comm: ` prefixes are
+///   OPTIONAL (the live 2.4.2 device carries a bare `2.4.2-bc9881da`);
 /// - `0x32..0x4A` — the SNU as NUL-padded ASCII hex (14 chars = 7 bytes);
 /// - `0x4A..0x4C` — VID, little-endian; `0x4C..0x4E` — PID, little-endian;
 /// - **fw 1** (`1.*`): `0x4E..0x6E` is the RAW 32-byte `key` file, and the
@@ -217,7 +216,7 @@ pub fn parse_flam_mdf(mdf: &[u8]) -> Option<FlamMdf> {
 /// Decode an ASCII hex string into bytes; `None` for an odd length or a
 /// non-hex character (the inverse of [`hexlify`]).
 fn unhexlify(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);

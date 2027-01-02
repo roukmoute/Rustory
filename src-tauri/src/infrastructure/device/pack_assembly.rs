@@ -1242,8 +1242,8 @@ mod tests {
         mdf[0x32..0x40].copy_from_slice(b"30526040005530");
         mdf[0x4A..0x4C].copy_from_slice(&[0x3a, 0x30]); // vid 0x303a LE
         mdf[0x4C..0x4E].copy_from_slice(&[0x9e, 0x81]); // pid 0x819e LE
-        mdf[0x4E..0x5E].copy_from_slice(&(0..16u8).collect::<Vec<u8>>().as_slice());
-        mdf[0x5E..0x6E].copy_from_slice(&(16..32u8).collect::<Vec<u8>>().as_slice());
+        mdf[0x4E..0x5E].copy_from_slice((0..16u8).collect::<Vec<u8>>().as_slice());
+        mdf[0x5E..0x6E].copy_from_slice((16..32u8).collect::<Vec<u8>>().as_slice());
         mdf
     }
 
