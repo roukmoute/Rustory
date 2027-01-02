@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::domain::device::pack_transcode::ni_entry_image_index;
 use crate::domain::device::{
     check_device_space, format_device_bytes, transcode_pack, DeviceFamily, DeviceProfile,
     DeviceSpaceVerdict, FirmwareCohort, FlamFirmwareCohort, LuniiFirmwareCohort, StudioStoryPack,
@@ -591,6 +592,47 @@ impl PackAssembler {
     }
 }
 
+/// The FLAM cover bytes of a pack's source: the declared `thumbnail.png`
+/// when the source offers one, else the entry stage's own picture — an
+/// import without a `thumbnail.png` still ships a story the FLAM can show
+/// a face for. `Ok(None)` when the source offers neither (a story without
+/// a picture still plays); the OVERSIZE refusal is the source's own, like
+/// for any other asset.
+fn flam_cover_asset(
+    source: &mut dyn PackAssetSource,
+    transcoded: &TranscodedPack,
+) -> Result<Option<Vec<u8>>, AppError> {
+    match source.read_asset(THUMBNAIL_PNG_NAME) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(AssetUnavailable::Missing) => {
+            let Some(entry_ref) = entry_image_source_ref(transcoded) else {
+                return Ok(None);
+            };
+            match source.read_asset(entry_ref) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(AssetUnavailable::Missing) => Ok(None),
+                Err(AssetUnavailable::Oversize) => {
+                    Err(source.unavailable_asset_error(entry_ref, AssetUnavailable::Oversize))
+                }
+            }
+        }
+        Err(AssetUnavailable::Oversize) => {
+            Err(source.unavailable_asset_error(THUMBNAIL_PNG_NAME, AssetUnavailable::Oversize))
+        }
+    }
+}
+
+/// The source reference of the entry stage's picture, when it has one:
+/// the first field of the first `ni` stage record is its image index into
+/// `ri` (`-1` = no picture), and `images[i]` is the asset at index `i`.
+fn entry_image_source_ref(transcoded: &TranscodedPack) -> Option<&str> {
+    let index = ni_entry_image_index(&transcoded.ni)?;
+    transcoded
+        .images
+        .get(index)
+        .map(|asset| asset.source_ref.as_str())
+}
+
 /// The engine proper, from a parsed pack + its asset source to the device.
 fn send_pack(
     writer: &dyn DeviceV3PackWriter,
@@ -676,22 +718,18 @@ fn send_pack(
     };
     // The identity the FLAM writes onto the device (its `info` file and
     // `img/thumbnail.lif`): the pack's declared title/author — the planner
-    // rides the library title onto synthesized packs — and the source's
-    // `thumbnail.png`, when it has one. The other families ignore it. An
-    // absent thumbnail is skipped (a story without a picture still plays);
-    // an OVERSIZE one is refused like any other asset of the source.
+    // rides the library title onto synthesized packs — and the cover: the
+    // source's `thumbnail.png` when it has one, else the entry stage's own
+    // picture (the picture the library shows for the story — an import
+    // without a `thumbnail.png` would otherwise ship a story the FLAM
+    // cannot name: "No data"). The other families ignore it. An absent
+    // cover is skipped (a story without a picture still plays); an OVERSIZE
+    // one is refused like any other asset of the source.
     let identity = match &assembler {
         PackAssembler::Flam(_) => PackIdentity {
             title: pack.title.clone(),
             author: pack.author.clone(),
-            thumbnail: match source.read_asset(THUMBNAIL_PNG_NAME) {
-                Ok(bytes) => Some(bytes),
-                Err(AssetUnavailable::Missing) => None,
-                Err(AssetUnavailable::Oversize) => {
-                    return Err(source
-                        .unavailable_asset_error(THUMBNAIL_PNG_NAME, AssetUnavailable::Oversize))
-                }
-            },
+            thumbnail: flam_cover_asset(source, &transcoded)?,
         },
         _ => PackIdentity::default(),
     };
@@ -1991,6 +2029,260 @@ mod tests {
             file("sf/000/1234ABCD").bytes.as_slice(),
             expected_mp3.as_slice(),
             "the audio is device-format, head ciphered, length unchanged"
+        );
+    }
+
+    // ===== FLAM: the `info` title + the `img/thumbnail.lif` cover =====
+
+    /// A parseable fw2 FLAM `.mdf` (the layout the parser reads: firmware
+    /// block, 7-byte SNU hex, VID/PID, story key/IV).
+    fn scratch_flam_mdf() -> Vec<u8> {
+        let mut mdf = vec![0u8; 126];
+        mdf[0..2].copy_from_slice(&[1, 0]);
+        mdf[2..16].copy_from_slice(b"2.4.2-bc9881da");
+        mdf[0x32..0x40].copy_from_slice(b"30526040005530");
+        mdf[0x4A..0x4C].copy_from_slice(&[0x3a, 0x30]);
+        mdf[0x4C..0x4E].copy_from_slice(&[0x9e, 0x81]);
+        mdf[0x4E..0x5E].copy_from_slice((0..16u8).collect::<Vec<u8>>().as_slice());
+        mdf[0x5E..0x6E].copy_from_slice((16..32u8).collect::<Vec<u8>>().as_slice());
+        mdf
+    }
+
+    /// A scratch FLAM mount: the `.mdf` + `str/` + `etc/` on a temp dir and
+    /// a mock scanner report pointing at it — the whole send engine (gate →
+    /// FLAM assembly → writer) without hardware.
+    fn scratch_flam_mount() -> (tempfile::TempDir, MockDeviceScanner, String) {
+        use crate::infrastructure::device::{CandidateFacts, DeviceCandidate, DeviceScanReport};
+
+        let dir = tempfile::tempdir().expect("mount dir");
+        let mdf = scratch_flam_mdf();
+        std::fs::write(dir.path().join(FLAM_PRIMARY_MARKER), &mdf).expect(".mdf");
+        std::fs::create_dir(dir.path().join("str")).expect("mkdir str");
+        std::fs::create_dir(dir.path().join("etc")).expect("mkdir etc");
+        let scanner = MockDeviceScanner::new();
+        scanner.enqueue(Ok(DeviceScanReport {
+            candidates: vec![DeviceCandidate {
+                mount_path: dir.path().to_path_buf(),
+                volume_serial: Some("FLAM_SERIAL".into()),
+                facts: CandidateFacts::Flam {
+                    mdf_payload: mdf.clone(),
+                    has_str_dir: true,
+                    has_etc_dir: true,
+                },
+            }],
+            elapsed: Duration::from_millis(2),
+            truncated_due_to_timeout: false,
+        }));
+        (
+            dir,
+            scanner,
+            compute_device_identifier(&mdf, Some("FLAM_SERIAL")),
+        )
+    }
+
+    /// One stage, one picture, one sound — no `title` in the descriptor and
+    /// no `thumbnail.png` entry: the shape of an import that shipped neither
+    /// (the Brigade case).
+    fn coverless_descriptor(image: &str, audio: &str) -> String {
+        format!(
+            r#"{{"version":1,"nightModeAvailable":false,"actionNodes":[],"stageNodes":[
+              {{"uuid":"{STORY_ID}","squareOne":true,"image":"{image}","audio":"{audio}",
+                "okTransition":null,"homeTransition":null,
+                "controlSettings":{{"wheel":true,"ok":true,"home":false,"pause":false,"autoplay":false}}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn flam_archive_send_rides_the_library_title_and_the_entry_image_cover() {
+        use crate::infrastructure::device::lif::decode_flam_thumbnail_lif;
+        use crate::infrastructure::device::pack_assembly::FLAM_INFO_NO_AUTHOR;
+
+        let (_mount, scanner, device_identifier) = scratch_flam_mount();
+        let (media, audio_name, image_name) = scratch_media_store();
+        let png = std::fs::read(media.path().join(&image_name)).expect("png");
+        let wav = std::fs::read(media.path().join(&audio_name)).expect("wav");
+        let dir = tempfile::tempdir().expect("dir");
+        let zip = dir.path().join("coverless.zip");
+        write_zip(
+            &zip,
+            &[
+                (
+                    "story.json",
+                    coverless_descriptor(&image_name, &audio_name).as_bytes(),
+                ),
+                (&format!("assets/{image_name}"), png.as_slice()),
+                (&format!("assets/{audio_name}"), wav.as_slice()),
+            ],
+        );
+
+        // No `title` in the archive, no `thumbnail.png`: the library's name
+        // rides the `info` file, and the entry stage's picture becomes the
+        // cover.
+        let writer = RecordingWriter::default();
+        let out = send_archive_unless_held(
+            &scanner,
+            &writer,
+            &SendArchiveRequest {
+                device_identifier,
+                archive_path: zip,
+                story_title: Some("7+ Brigade Anti-Monstres".into()),
+            },
+            &[],
+            Duration::from_millis(500),
+            &|_| {},
+        )
+        .expect("the FLAM send completes");
+        assert_eq!(out.pack_uuid, STORY_ID);
+
+        let files = writer.last_files.lock().unwrap().clone();
+        let file = |path: &str| files.iter().find(|f| f.rel_path == path).expect(path);
+
+        // The `info` line: the library title, unidecoded, Lunii.QT's layout.
+        let title = "7+ Brigade Anti-Monstres";
+        assert_eq!(
+            file("info").bytes,
+            format!("{title}\n{title}\n0\n{title}\n{FLAM_INFO_NO_AUTHOR}").into_bytes()
+        );
+
+        // The cover: the entry picture, LIF-encoded, RAW on the device.
+        let lif = file("img/thumbnail.lif").bytes.clone();
+        let cover =
+            image::load_from_memory(&decode_flam_thumbnail_lif(&lif).expect("the cover decodes"))
+                .expect("png");
+        assert_eq!(
+            (cover.width(), cover.height()),
+            (64, 48),
+            "the entry picture, unresized"
+        );
+    }
+
+    #[test]
+    fn flam_archive_send_without_a_library_title_keeps_the_unknown_story_line() {
+        use crate::infrastructure::device::pack_assembly::{
+            FLAM_INFO_NO_AUTHOR, FLAM_INFO_UNKNOWN_TITLE,
+        };
+
+        let (_mount, scanner, device_identifier) = scratch_flam_mount();
+        let (media, audio_name, image_name) = scratch_media_store();
+        let dir = tempfile::tempdir().expect("dir");
+        let zip = dir.path().join("coverless.zip");
+        write_zip(
+            &zip,
+            &[
+                (
+                    "story.json",
+                    coverless_descriptor(&image_name, &audio_name).as_bytes(),
+                ),
+                (
+                    &format!("assets/{image_name}"),
+                    std::fs::read(media.path().join(&image_name))
+                        .expect("png")
+                        .as_slice(),
+                ),
+                (
+                    &format!("assets/{audio_name}"),
+                    std::fs::read(media.path().join(&audio_name))
+                        .expect("wav")
+                        .as_slice(),
+                ),
+            ],
+        );
+
+        let writer = RecordingWriter::default();
+        let out = send_archive_unless_held(
+            &scanner,
+            &writer,
+            &SendArchiveRequest {
+                device_identifier,
+                archive_path: zip,
+                story_title: None,
+            },
+            &[],
+            Duration::from_millis(500),
+            &|_| {},
+        )
+        .expect("the FLAM send completes");
+        assert_eq!(out.pack_uuid, STORY_ID);
+
+        let files = writer.last_files.lock().unwrap().clone();
+        let file = |path: &str| files.iter().find(|f| f.rel_path == path).expect(path);
+        // The archive declares no title and the library gives none: the
+        // exact Lunii.QT unknown-story text, and the cover still rides the
+        // entry picture.
+        assert_eq!(
+            file("info").bytes,
+            format!(
+                "{FLAM_INFO_UNKNOWN_TITLE}\n{FLAM_INFO_UNKNOWN_TITLE}\n0\n{FLAM_INFO_UNKNOWN_TITLE}\n{FLAM_INFO_NO_AUTHOR}"
+            )
+            .into_bytes()
+        );
+        assert!(file("img/thumbnail.lif").bytes.len() > 13);
+    }
+
+    #[test]
+    fn flam_archive_send_prefers_the_declared_thumbnail_over_the_entry_image() {
+        use crate::infrastructure::device::lif::decode_flam_thumbnail_lif;
+
+        let (_mount, scanner, device_identifier) = scratch_flam_mount();
+        let (media, audio_name, image_name) = scratch_media_store();
+        // A 2×1 red thumbnail: unmistakably not the 64×48 entry picture.
+        let mut thumb = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(2, 1, image::Rgb([255, 0, 0]))
+            .write_to(&mut thumb, image::ImageFormat::Png)
+            .expect("png");
+        let thumb = thumb.into_inner();
+
+        let dir = tempfile::tempdir().expect("dir");
+        let zip = dir.path().join("thumbed.zip");
+        write_zip(
+            &zip,
+            &[
+                (
+                    "story.json",
+                    coverless_descriptor(&image_name, &audio_name).as_bytes(),
+                ),
+                ("thumbnail.png", thumb.as_slice()),
+                (
+                    &format!("assets/{image_name}"),
+                    std::fs::read(media.path().join(&image_name))
+                        .expect("png")
+                        .as_slice(),
+                ),
+                (
+                    &format!("assets/{audio_name}"),
+                    std::fs::read(media.path().join(&audio_name))
+                        .expect("wav")
+                        .as_slice(),
+                ),
+            ],
+        );
+
+        let writer = RecordingWriter::default();
+        let out = send_archive_unless_held(
+            &scanner,
+            &writer,
+            &SendArchiveRequest {
+                device_identifier,
+                archive_path: zip,
+                story_title: Some("un titre".into()),
+            },
+            &[],
+            Duration::from_millis(500),
+            &|_| {},
+        )
+        .expect("the FLAM send completes");
+        assert_eq!(out.pack_uuid, STORY_ID);
+
+        let files = writer.last_files.lock().unwrap().clone();
+        let file = |path: &str| files.iter().find(|f| f.rel_path == path).expect(path);
+        let cover = image::load_from_memory(
+            &decode_flam_thumbnail_lif(&file("img/thumbnail.lif").bytes).expect("decodes"),
+        )
+        .expect("png");
+        assert_eq!(
+            (cover.width(), cover.height()),
+            (2, 1),
+            "the declared thumbnail wins, unresized"
         );
     }
 

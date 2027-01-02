@@ -251,17 +251,23 @@ impl V1V2PackAssembler {
 }
 
 /// The identity a sent pack may carry ONTO the device: its title and
-/// author (the FLAM `info` file) and, when the source offers one, the
-/// source's `thumbnail.png` (the FLAM `img/thumbnail.lif`). V3 and V1/V2
-/// packs carry neither — their assemblers ignore it.
+/// author (the FLAM `info` file) and its cover (the FLAM
+/// `img/thumbnail.lif`). V3 and V1/V2 packs carry neither — their
+/// assemblers ignore it.
 #[derive(Debug, Clone, Default)]
 pub struct PackIdentity {
-    /// The story title, as the source names it.
+    /// The story title, as the send names it: the archive's own
+    /// `story.json` title, ridden onto by the LIBRARY's name for a
+    /// library story that has one (an import without a title ships none,
+    /// and a renamed story ships the old one — the device must show the
+    /// name the library shows).
     pub title: Option<String>,
     /// The story author, as the source names it (rarely declared).
     pub author: Option<String>,
-    /// The raw PNG bytes of the source's `thumbnail.png`, when the source
-    /// has one.
+    /// The raw PNG bytes of the cover: the source's `thumbnail.png` when
+    /// it has one, else the entry stage's own picture (the send resolves
+    /// the fallback — an import without a `thumbnail.png` would otherwise
+    /// ship a story the FLAM shows as a "No data" tile).
     pub thumbnail: Option<Vec<u8>>,
 }
 
